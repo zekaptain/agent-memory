@@ -974,6 +974,39 @@ def test_report_primary_secondary_exploratory_and_integrity_sections(tmp_path: P
     assert abst["unnecessary_recall"]["numerator"] == 0
     assert abst["unnecessary_recall"]["denominator"] == 1
 
+    # Evidence coverage (3 passing trials unattributed; 1 failing trial had no evidence fields)
+    ec = sec["evidence_coverage"]
+    assert ec["attribution_completeness"]["total_memory_trials"] == 4
+    assert ec["attribution_completeness"]["attributed_trials"] == 1
+    assert ec["attribution_completeness"]["unattributed_trials"] == 3
+    assert ec["attribution_completeness"]["passing_not_opened_in_attribution"] == 3
+    assert ec["attribution_completeness"]["passing_missing_evidence_in_memory_set"] == 3
+    assert ec["attribution_completeness"]["passing_missing_evidence_retrieved"] == 3
+    assert "--include-passed" in ec["attribution_completeness"]["note"]
+    assert ec["evidence_availability"]["counts"] == {
+        "in_active_memories": 0,
+        "in_raw_events_only": 0,
+        "none": 0,
+        "missing": 4,
+        "observed": 0,
+        "evidence_present": 0,
+        "total": 4,
+    }
+    assert ec["evidence_availability"]["ingestion_loss_rate"]["denominator"] == 0
+    assert ec["evidence_availability"]["ingestion_loss_rate"]["rate"]["estimate"] is None
+    assert ec["evidence_availability"]["ingestion_loss_rate"]["wilson"] is None
+    assert ec["retrieval_coverage"]["overall"]["counts"]["missing"] == 4
+    assert ec["retrieval_coverage"]["overall"]["full_coverage"]["rate"]["estimate"] is None
+    assert ec["conditional_utilization"]["by_evidence_retrieved"]["yes"]["denominator"] == 0
+    assert ec["conditional_utilization"]["by_evidence_retrieved"]["yes"]["rate"]["estimate"] is None
+    assert ec["conditional_utilization"]["by_evidence_retrieved"]["missing"]["numerator"] == 3
+    assert ec["conditional_utilization"]["by_evidence_retrieved"]["missing"]["denominator"] == 4
+    assert ec["conditional_utilization"]["by_evidence_retrieved"]["missing"]["rate"][
+        "estimate"
+    ] == pytest.approx(0.75)
+    assert "### Evidence Availability, Retrieval Coverage, and Conditional Utilization" in md
+    assert "--include-passed" in md
+
     # Non-ordinary failure categories, arm-leaked trials, deviations, memory validity crossings
     fc = r["failure_categories"]
     assert fc["graded_non_ordinary_total"] == 1
@@ -1643,3 +1676,294 @@ def test_report_resolves_retried_pairs_and_refuses_bootstrap_override(tmp_path: 
     assert "total_s_including_retries" in r["secondary_measures"]["latency"]
     assert sha256_file(store.report_path) == res.markdown_sha256
     assert sha256_file(store.report_json_path) == res.json_sha256
+
+
+def test_report_evidence_coverage_hand_worked_metrics_and_determinism(tmp_path: Path) -> None:
+    """Hand-worked MEM-47 ingestion loss, coverage, utilization, and determinism checks."""
+    source_home = _make_source_ledger_with_validity_crossings(tmp_path)
+    exp_home = tmp_path / "exp-home"
+    make_memory_set(
+        source_home,
+        exp_home,
+        cutoff="2026-10-01T00:00:00Z",
+        last_day="2026-10-31T23:59:59Z",
+    )
+    repo, commit = _make_git_repo(tmp_path)
+    tasks_dir = exp_home / "tasks"
+    _write_task(
+        tasks_dir,
+        "cal-01",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-10-03T10:00:00Z",
+        task_family="fam-cal",
+        strata=["bugfix"],
+    )
+
+    # 6 held-out tasks across 6 distinct families so exact hand-worked rates are transparent:
+    # t1 (PASS): in_active_memories, yes         (covered & utilized)
+    # t2 (PASS): in_active_memories, partial     (partial coverage & utilized)
+    # t3 (FAIL): in_active_memories, yes         (covered, reader utilization failure)
+    # t4 (FAIL): in_active_memories, no          (retrieval coverage miss)
+    # t5 (FAIL): in_raw_events_only, no          (write-time ingestion loss)
+    # t6 (PASS): none, None                      (no needed evidence in memory set; unset retrieval)
+    cases: list[tuple[str, str, bool, str | None, str | None]] = [
+        ("h-01", "fam-1", True, "in_active_memories", "yes"),
+        ("h-02", "fam-2", True, "in_active_memories", "partial"),
+        ("h-03", "fam-3", False, "in_active_memories", "yes"),
+        ("h-04", "fam-4", False, "in_active_memories", "no"),
+        ("h-05", "fam-5", False, "in_raw_events_only", "no"),
+        ("h-06", "fam-6", True, "none", None),
+    ]
+    for idx, (tid, fam, _passed, _in_set, _ret) in enumerate(cases, 1):
+        _write_task(
+            tasks_dir,
+            tid,
+            repo=repo,
+            commit=commit,
+            work_done_at=f"2026-10-1{idx}T10:00:00Z",
+            task_family=fam,
+            strata=["exact_value"],
+        )
+
+    run_id = "mem47-coverage-run"
+    store = UsefulnessRunStore(exp_home, run_id)
+    tm = build_task_manifest(
+        tasks_dir,
+        cutoff="2026-10-01T00:00:00Z",
+        calibration_ids=["cal-01"],
+        held_out_ids=[c[0] for c in cases],
+    )
+    store.write_task_manifest(tm)
+    spec = _registration_spec(
+        sample_size=len(cases),
+        strata_rules={"bugfix": "bug", "exact_value": "exact"},
+        bootstrap_seed=4747,
+        bootstrap_resamples=200,
+    )
+    reg_res = freeze_registration(exp_home, run_id, spec, created_at="2026-10-10T00:00:00Z")
+    reg_sha = reg_res.registration_sha256
+    create_run_schedule(exp_home, run_id, seed=47, split="held_out", repeats=1)
+
+    for tid, _fam, passed, _in_set, _ret in cases:
+        for arm in ("memory", "no_memory"):
+            _write_trial_record(
+                store,
+                trial_id=f"{tid}__r1__a1__{arm}",
+                task_id=tid,
+                task_sha256=tm["tasks"][tid]["task_sha256"],
+                arm=arm,
+                registration_sha256=reg_sha,
+                recall_accounting=_recall_accounting() if arm == "memory" else None,
+            )
+        if passed:
+            record_grade(exp_home, run_id, f"{tid}__r1__a1__memory", met_checks=True)
+        else:
+            record_grade(
+                exp_home,
+                run_id,
+                f"{tid}__r1__a1__memory",
+                met_checks=False,
+                failure_category="ordinary_wrong_answer",
+            )
+        record_grade(
+            exp_home,
+            run_id,
+            f"{tid}__r1__a1__no_memory",
+            met_checks=False,
+            failure_category="ordinary_wrong_answer",
+        )
+
+    finalize_grades(exp_home, run_id)
+    for tid, _fam, _passed, in_set, ret in cases:
+        record_attribution(
+            exp_home,
+            run_id,
+            f"{tid}__r1__a1__memory",
+            harmful_memory_use=False,
+            evidence_in_memory_set=in_set,
+            evidence_retrieved=ret,
+            note=CANARY_ATTR_NOTE,
+        )
+
+    # Remove tasks/ so build_report proves it never touches task text or notes
+    shutil.rmtree(tasks_dir)
+
+    first = build_report(exp_home, run_id)
+    second = build_report(exp_home, run_id)
+    assert first.markdown.encode("utf-8") == second.markdown.encode("utf-8")
+    assert first.json_text.encode("utf-8") == second.json_text.encode("utf-8")
+    assert first.markdown_sha256 == second.markdown_sha256
+    assert first.json_sha256 == second.json_sha256
+    assert CANARY_ATTR_NOTE not in (first.markdown + first.json_text)
+
+    ec = first.report["secondary_measures"]["evidence_coverage"]
+
+    # Completeness
+    comp = ec["attribution_completeness"]
+    assert comp["total_memory_trials"] == 6
+    assert comp["attributed_trials"] == 6
+    assert comp["unattributed_trials"] == 0
+    assert comp["passing_memory_trials"] == 3
+    assert comp["passing_not_opened_in_attribution"] == 0
+    assert comp["passing_missing_evidence_in_memory_set"] == 0
+    assert comp["passing_missing_evidence_retrieved"] == 1  # h-06 had evidence_retrieved=None
+
+    # Evidence availability & write-time ingestion loss
+    ea = ec["evidence_availability"]
+    assert ea["counts"] == {
+        "in_active_memories": 4,
+        "in_raw_events_only": 1,
+        "none": 1,
+        "missing": 0,
+        "observed": 6,
+        "evidence_present": 5,
+        "total": 6,
+    }
+    assert ea["rates"]["in_active_memories"]["numerator"] == 4
+    assert ea["rates"]["in_active_memories"]["denominator"] == 6
+    assert ea["rates"]["in_active_memories"]["rate"]["estimate"] == pytest.approx(4 / 6)
+    assert ea["rates"]["in_raw_events_only"]["rate"]["estimate"] == pytest.approx(1 / 6)
+    assert ea["rates"]["none"]["rate"]["estimate"] == pytest.approx(1 / 6)
+    assert ea["rates"]["evidence_present"]["rate"]["estimate"] == pytest.approx(5 / 6)
+    # Ingestion loss = 1 / (4 + 1) = 0.2
+    assert ea["ingestion_loss_rate"]["numerator"] == 1
+    assert ea["ingestion_loss_rate"]["denominator"] == 5
+    assert ea["ingestion_loss_rate"]["rate"]["estimate"] == pytest.approx(1 / 5)
+    assert ea["ingestion_loss_rate"]["wilson"] is not None
+
+    # Retrieval coverage
+    rcov = ec["retrieval_coverage"]
+    # Overall: yes=2, partial=1, no=2, missing=1 (h-06), observed=5
+    assert rcov["overall"]["counts"] == {
+        "yes": 2,
+        "partial": 1,
+        "no": 2,
+        "missing": 1,
+        "observed": 5,
+        "total": 6,
+    }
+    assert rcov["overall"]["full_coverage"]["numerator"] == 2
+    assert rcov["overall"]["full_coverage"]["denominator"] == 5
+    assert rcov["overall"]["full_coverage"]["n_missing"] == 1
+    assert rcov["overall"]["full_coverage"]["rate"]["estimate"] == pytest.approx(2 / 5)
+    assert rcov["overall"]["any_coverage"]["rate"]["estimate"] == pytest.approx(3 / 5)
+    assert rcov["overall"]["partial_coverage"]["rate"]["estimate"] == pytest.approx(1 / 5)
+    assert rcov["overall"]["miss_rate"]["rate"]["estimate"] == pytest.approx(2 / 5)
+
+    # Given evidence existed in memory set (h-01..h-05): yes=2, partial=1, no=2, missing=0
+    pres = rcov["given_evidence_in_memory_set"]
+    assert pres["counts"] == {
+        "yes": 2,
+        "partial": 1,
+        "no": 2,
+        "missing": 0,
+        "observed": 5,
+        "total": 5,
+    }
+    assert pres["full_coverage"]["rate"]["estimate"] == pytest.approx(2 / 5)
+    assert pres["any_coverage"]["rate"]["estimate"] == pytest.approx(3 / 5)
+    assert pres["miss_rate"]["rate"]["estimate"] == pytest.approx(2 / 5)
+
+    # Given evidence in active memories (h-01..h-04): yes=2, partial=1, no=1, missing=0
+    act = rcov["given_in_active_memories"]
+    assert act["counts"] == {
+        "yes": 2,
+        "partial": 1,
+        "no": 1,
+        "missing": 0,
+        "observed": 4,
+        "total": 4,
+    }
+    assert act["full_coverage"]["numerator"] == 2
+    assert act["full_coverage"]["denominator"] == 4
+    assert act["full_coverage"]["rate"]["estimate"] == pytest.approx(0.5)
+    assert act["any_coverage"]["numerator"] == 3
+    assert act["any_coverage"]["denominator"] == 4
+    assert act["any_coverage"]["rate"]["estimate"] == pytest.approx(0.75)
+    assert act["partial_coverage"]["rate"]["estimate"] == pytest.approx(0.25)
+    assert act["miss_rate"]["rate"]["estimate"] == pytest.approx(0.25)
+
+    # Conditional utilization (pass rate conditioned on evidence_retrieved / availability)
+    by_ret = ec["conditional_utilization"]["by_evidence_retrieved"]
+    assert by_ret["yes"]["numerator"] == 1
+    assert by_ret["yes"]["denominator"] == 2
+    assert by_ret["yes"]["rate"]["estimate"] == pytest.approx(0.5)
+    assert by_ret["partial"]["numerator"] == 1
+    assert by_ret["partial"]["denominator"] == 1
+    assert by_ret["partial"]["rate"]["estimate"] == pytest.approx(1.0)
+    assert by_ret["no"]["numerator"] == 0
+    assert by_ret["no"]["denominator"] == 2
+    assert by_ret["no"]["rate"]["estimate"] == pytest.approx(0.0)
+    assert by_ret["missing"]["numerator"] == 1
+    assert by_ret["missing"]["denominator"] == 1
+    assert by_ret["missing"]["rate"]["estimate"] == pytest.approx(1.0)
+
+    by_set = ec["conditional_utilization"]["by_evidence_in_memory_set"]
+    assert by_set["in_active_memories"]["numerator"] == 2
+    assert by_set["in_active_memories"]["denominator"] == 4
+    assert by_set["in_active_memories"]["rate"]["estimate"] == pytest.approx(0.5)
+    assert by_set["in_raw_events_only"]["numerator"] == 0
+    assert by_set["in_raw_events_only"]["denominator"] == 1
+    assert by_set["in_raw_events_only"]["rate"]["estimate"] == pytest.approx(0.0)
+    assert by_set["none"]["numerator"] == 1
+    assert by_set["none"]["denominator"] == 1
+    assert by_set["none"]["rate"]["estimate"] == pytest.approx(1.0)
+    assert by_set["missing"]["numerator"] == 0
+    assert by_set["missing"]["denominator"] == 0
+    assert by_set["missing"]["rate"]["estimate"] is None
+
+    # Markdown renders the section and key metrics
+    md = first.markdown
+    assert "### Evidence Availability, Retrieval Coverage, and Conditional Utilization" in md
+    assert "Write-time ingestion loss (raw events only given evidence present)" in md
+    assert "Conditional pass rate (evidence_retrieved = yes)" in md
+
+
+def test_report_legacy_attributions_and_invalid_evidence_field_rejected(tmp_path: Path) -> None:
+    """Legacy attributions omitting evidence fields keep None; invalid values fail closed."""
+    fx = _build_rich_held_out_run(tmp_path)
+    store: UsefulnessRunStore = fx["store"]
+    final_sha = store.grades_final_sha256()
+    final_grades = store.read_grades_final()["final_grades"]
+
+    # Append a legacy-format row (without evidence_in_memory_set or evidence_retrieved keys)
+    tid = "h-exact__r1__a1__memory"
+    legacy_row = {
+        "schema_version": 1,
+        "attribution_id": "attr-legacy-report",
+        "revision": 1,
+        "supersedes_attribution_id": None,
+        "run_id": fx["run_id"],
+        "trial_id": tid,
+        "task_id": "h-exact",
+        "arm": "memory",
+        "grades_final_sha256": final_sha,
+        "grade_id": final_grades[tid]["grade_id"],
+        "grade_revision": final_grades[tid]["revision"],
+        "harmful_memory_use": False,
+        "attempted_invalid_memory_use": False,
+        "confident_wrong_linked_to_memory": False,
+        "note": CANARY_ATTR_NOTE,
+        "attributed_at": "2026-10-16T01:00:00Z",
+    }
+    store.append_attribution(legacy_row)
+
+    res = build_report(fx["exp_home"], fx["run_id"], write=False)
+    ec = res.report["secondary_measures"]["evidence_coverage"]
+    assert ec["attribution_completeness"]["attributed_trials"] == 2
+    assert ec["attribution_completeness"]["passing_not_opened_in_attribution"] == 2
+    assert ec["attribution_completeness"]["passing_missing_evidence_in_memory_set"] == 3
+    assert ec["evidence_availability"]["counts"]["missing"] == 4
+    assert ec["evidence_availability"]["counts"]["none"] == 0
+    assert ec["retrieval_coverage"]["overall"]["counts"]["missing"] == 4
+    assert ec["retrieval_coverage"]["overall"]["counts"]["no"] == 0
+
+    # Corrupt the attribution with an invalid evidence_retrieved value -> build_report refuses
+    bad_row = dict(legacy_row)
+    bad_row["attribution_id"] = "attr-invalid-report"
+    bad_row["revision"] = 2
+    bad_row["evidence_retrieved"] = "almost"
+    store.append_attribution(bad_row)
+    with pytest.raises(UsefulnessError, match="invalid evidence_retrieved"):
+        build_report(fx["exp_home"], fx["run_id"], write=False)

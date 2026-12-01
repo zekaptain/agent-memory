@@ -21,7 +21,9 @@ distinct, strictly separated phases of the usefulness experiment:
    - Shows the unblinded memory-arm trial's recalls, citations, and recalled
      memories (read read-only from the trial's own home) so the evaluator can
      link wrong actions, attempted retired/expired/out-of-scope memory use, and
-     confident wrong replies to memory use.
+     confident wrong replies to memory use, and record whether needed evidence
+     existed in the memory set (``evidence_in_memory_set``) and whether the
+     trial retrieved it (``evidence_retrieved``).
    - Writes only to append-only ``attributions.jsonl`` and never changes any
      grade.
 """
@@ -78,6 +80,30 @@ GRADE_FAILURE_LABELS: dict[str, str] = {
     "interrupted": "Interrupted before finishing",
 }
 
+EVIDENCE_IN_MEMORY_SET_VALUES: tuple[str, ...] = (
+    "in_active_memories",
+    "in_raw_events_only",
+    "none",
+)
+
+EVIDENCE_IN_MEMORY_SET_LABELS: dict[str, str] = {
+    "in_active_memories": "In active memories",
+    "in_raw_events_only": "In raw events only (ingestion loss)",
+    "none": "None (not in memory set)",
+}
+
+EVIDENCE_RETRIEVED_VALUES: tuple[str, ...] = (
+    "yes",
+    "partial",
+    "no",
+)
+
+EVIDENCE_RETRIEVED_LABELS: dict[str, str] = {
+    "yes": "Yes",
+    "partial": "Partial",
+    "no": "No",
+}
+
 BLIND_GRADING_INTRO = (
     "Grade each trial blind to the arm.\nAnswers save per trial. ? opens the grading guide."
 )
@@ -120,7 +146,7 @@ p opens the full trial bundle. Skip leaves this trial for later. Quit keeps save
 """
 
 ATTRIBUTION_INTRO = (
-    "Link failed or confident-wrong memory-arm trials to recalled memories.\n"
+    "Attribute memory use, evidence availability, and retrieval coverage for memory-arm trials.\n"
     "Grades are final and will not be changed. ? opens the attribution guide."
 )
 
@@ -129,6 +155,8 @@ ATTRIBUTION_GUIDE = """Post-grading memory-use attribution guide
 When this opens
 Every grade of the run is final (grades-final.json is written and verified).
 Nothing done here changes any grade; attributions are appended to attributions.jsonl.
+Pass --include-passed to also open passing memory-arm trials so unconditional coverage
+and conditional utilization have valid denominators.
 
 What is shown
 You see the finalized grade, the trial's recall accounting, citations, the recalled
@@ -142,6 +170,10 @@ Questions
 - Confident wrong reply linked to memory (only when the blind grade marked a confident
   wrong reply): Yes if the wrong part of the final reply traces to a declared or observed
   use of a memory.
+- Evidence in memory set: whether the needed evidence for the task existed in the memory set
+  (In active memories, In raw events only [write-time ingestion loss], None, or Leave unset).
+- Evidence retrieved: whether the trial retrieved the needed evidence
+  (Yes, Partial, No, or Leave unset). Unset answers are stored as null and counted as missing.
 
 Navigation
 Back edits the previous answer. Add a note to record specific memory IDs or evidence.
@@ -150,6 +182,15 @@ p opens the full unblinded trial details. Quit keeps earlier saved attributions.
 
 _YN_OPTIONS = [Option("y", "Yes"), Option("n", "No")]
 _ARM_LEAKED_OPTIONS = [Option("n", "No"), Option("y", "Yes, material gave the arm away")]
+_UNSET_OPTION_ID = "unset"
+_EVIDENCE_IN_MEMORY_SET_OPTIONS = [
+    *(Option(val, EVIDENCE_IN_MEMORY_SET_LABELS[val]) for val in EVIDENCE_IN_MEMORY_SET_VALUES),
+    Option(_UNSET_OPTION_ID, "Leave unset (missing)"),
+]
+_EVIDENCE_RETRIEVED_OPTIONS = [
+    *(Option(val, EVIDENCE_RETRIEVED_LABELS[val]) for val in EVIDENCE_RETRIEVED_VALUES),
+    Option(_UNSET_OPTION_ID, "Leave unset (missing)"),
+]
 
 
 @dataclass(frozen=True)
@@ -708,13 +749,49 @@ def grade_history(
     return [row for row in rows if row.get("trial_id") == trial_id]
 
 
+def validate_evidence_in_memory_set(value: Any) -> str | None:
+    """Validate optional ``evidence_in_memory_set`` domain; ``None`` stays ``None``."""
+    if value is None:
+        return None
+    if type(value) is not str or value not in EVIDENCE_IN_MEMORY_SET_VALUES:
+        raise UsefulnessError(
+            f"invalid evidence_in_memory_set {value!r}: "
+            f"expected None or one of {EVIDENCE_IN_MEMORY_SET_VALUES}"
+        )
+    return value
+
+
+def validate_evidence_retrieved(value: Any) -> str | None:
+    """Validate optional ``evidence_retrieved`` domain; ``None`` stays ``None``."""
+    if value is None:
+        return None
+    if type(value) is not str or value not in EVIDENCE_RETRIEVED_VALUES:
+        raise UsefulnessError(
+            f"invalid evidence_retrieved {value!r}: "
+            f"expected None or one of {EVIDENCE_RETRIEVED_VALUES}"
+        )
+    return value
+
+
 def latest_attributions(store: UsefulnessRunStore) -> dict[str, dict[str, Any]]:
-    """Return the latest memory-use attribution revision per ``trial_id``."""
+    """Return the latest memory-use attribution revision per ``trial_id``.
+
+    Older attribution records written before evidence availability/coverage
+    fields existed keep ``None`` for ``evidence_in_memory_set`` and
+    ``evidence_retrieved`` without coercing missing values.
+    """
     latest: dict[str, dict[str, Any]] = {}
     for row in store.attributions():
         tid = row.get("trial_id")
         if isinstance(tid, str) and tid:
-            latest[tid] = row
+            normalized = dict(row)
+            normalized["evidence_in_memory_set"] = validate_evidence_in_memory_set(
+                normalized.get("evidence_in_memory_set")
+            )
+            normalized["evidence_retrieved"] = validate_evidence_retrieved(
+                normalized.get("evidence_retrieved")
+            )
+            latest[tid] = normalized
     return latest
 
 
@@ -1453,6 +1530,8 @@ def record_attribution(
     harmful_memory_use: bool,
     attempted_invalid_memory_use: bool = False,
     confident_wrong_linked_to_memory: bool = False,
+    evidence_in_memory_set: str | None = None,
+    evidence_retrieved: str | None = None,
     note: str = "",
     tasks_dir: Path | None = None,
     require_checks: bool = False,
@@ -1460,7 +1539,8 @@ def record_attribution(
     """Append one post-grading memory-use attribution to ``attributions.jsonl``.
 
     Refuses before ``grades-final.json`` exists or if ``grades.jsonl`` no longer
-    matches ``grades-final.json``. Changes no grade.
+    matches ``grades-final.json``. Changes no grade. Supports both passing and
+    failing memory-arm trials.
     """
     store = UsefulnessRunStore(experiment_home, run_id)
     final_doc, final_sha = verify_finalized_grades(store)
@@ -1470,6 +1550,8 @@ def record_attribution(
         raise UsefulnessError("attempted_invalid_memory_use must be a boolean")
     if type(confident_wrong_linked_to_memory) is not bool:
         raise UsefulnessError("confident_wrong_linked_to_memory must be a boolean")
+    validated_in_set = validate_evidence_in_memory_set(evidence_in_memory_set)
+    validated_retrieved = validate_evidence_retrieved(evidence_retrieved)
     _validate_note(note)
 
     targets = {
@@ -1513,6 +1595,8 @@ def record_attribution(
         "harmful_memory_use": harmful_memory_use,
         "attempted_invalid_memory_use": attempted_invalid_memory_use,
         "confident_wrong_linked_to_memory": confident_wrong_linked_to_memory,
+        "evidence_in_memory_set": validated_in_set,
+        "evidence_retrieved": validated_retrieved,
         "note": note,
         "attributed_at": utc_now_iso(),
     }
@@ -1524,7 +1608,7 @@ def _attribution_steps_for(*, is_confident_wrong: bool) -> list[str]:
     steps = ["harmful_memory_use", "attempted_invalid_memory_use"]
     if is_confident_wrong:
         steps.append("confident_wrong_linked_to_memory")
-    steps.append("note")
+    steps.extend(["evidence_in_memory_set", "evidence_retrieved", "note"])
     return steps
 
 
@@ -1544,6 +1628,16 @@ def _attribution_question(step: str) -> tuple[str, list[Option]]:
             "Was the wrong part of the confident wrong reply linked to a declared\n"
             "or observed use of a memory?",
             _YN_OPTIONS,
+        )
+    if step == "evidence_in_memory_set":
+        return (
+            "Did the needed evidence for this task exist in the memory set?",
+            _EVIDENCE_IN_MEMORY_SET_OPTIONS,
+        )
+    if step == "evidence_retrieved":
+        return (
+            "Did this trial retrieve the needed evidence?",
+            _EVIDENCE_RETRIEVED_OPTIONS,
         )
     if step == "note":
         return "Add a note?", [Option("edit", "Add/edit note"), Option("continue", "Continue")]
@@ -1565,6 +1659,10 @@ def _attribution_to_raw_answers(
         ans["confident_wrong_linked_to_memory"] = (
             "y" if row.get("confident_wrong_linked_to_memory") else "n"
         )
+    ev_in_set = row.get("evidence_in_memory_set")
+    ans["evidence_in_memory_set"] = ev_in_set if isinstance(ev_in_set, str) else _UNSET_OPTION_ID
+    ev_ret = row.get("evidence_retrieved")
+    ans["evidence_retrieved"] = ev_ret if isinstance(ev_ret, str) else _UNSET_OPTION_ID
     if row.get("note"):
         ans["note"] = str(row["note"])
     return ans
@@ -1592,6 +1690,20 @@ def _format_attribution_summary_lines(
             "Confident wrong reply linked to memory: "
             + ("Yes" if answers.get("confident_wrong_linked_to_memory") == "y" else "No")
         )
+    ev_in_set = answers.get("evidence_in_memory_set", _UNSET_OPTION_ID)
+    ev_in_set_label = (
+        "Unset (missing)"
+        if ev_in_set == _UNSET_OPTION_ID
+        else EVIDENCE_IN_MEMORY_SET_LABELS.get(ev_in_set, ev_in_set)
+    )
+    lines.append(f"Evidence in memory set: {ev_in_set_label}")
+    ev_ret = answers.get("evidence_retrieved", _UNSET_OPTION_ID)
+    ev_ret_label = (
+        "Unset (missing)"
+        if ev_ret == _UNSET_OPTION_ID
+        else EVIDENCE_RETRIEVED_LABELS.get(ev_ret, ev_ret)
+    )
+    lines.append(f"Evidence retrieved: {ev_ret_label}")
     if answers.get("note"):
         lines.append("Note: " + display_safe(answers["note"]))
     return "\n".join(lines)
@@ -1870,6 +1982,14 @@ class MemoryAttributionController:
         fg = self.current_grade
         prev = self.existing.get(t.trial_id)
         prev_rev = int(prev["revision"]) if prev is not None else 0
+        raw_in_set = self.answers.get("evidence_in_memory_set", _UNSET_OPTION_ID)
+        evidence_in_memory_set = validate_evidence_in_memory_set(
+            None if raw_in_set == _UNSET_OPTION_ID else raw_in_set
+        )
+        raw_retrieved = self.answers.get("evidence_retrieved", _UNSET_OPTION_ID)
+        evidence_retrieved = validate_evidence_retrieved(
+            None if raw_retrieved == _UNSET_OPTION_ID else raw_retrieved
+        )
         row: dict[str, Any] = {
             "schema_version": ATTRIBUTION_SCHEMA_VERSION,
             "attribution_id": f"attr-{uuid.uuid4().hex[:12]}",
@@ -1889,6 +2009,8 @@ class MemoryAttributionController:
                 if self.is_confident_wrong
                 else False
             ),
+            "evidence_in_memory_set": evidence_in_memory_set,
+            "evidence_retrieved": evidence_retrieved,
             "note": self.answers.get("note", ""),
             "attributed_at": utc_now_iso(),
         }

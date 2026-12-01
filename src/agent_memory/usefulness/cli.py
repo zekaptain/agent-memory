@@ -915,7 +915,10 @@ def attribute_command(
         bool,
         typer.Option(
             "--include-passed",
-            help="Also open passing memory-arm trials (not only failed / confident-wrong ones).",
+            help=(
+                "Also open passing memory-arm trials (needed for unconditional coverage "
+                "and conditional utilization denominators)."
+            ),
         ),
     ] = False,
     plain: Annotated[
@@ -930,7 +933,7 @@ def attribute_command(
         ),
     ] = None,
 ) -> None:
-    """Link wrong actions or confident wrong replies to memory use after grades are final."""
+    """Attribute memory use, evidence availability, and coverage after grades are final."""
     cfg = command_config(ctx)
     attribution_session(
         cfg,

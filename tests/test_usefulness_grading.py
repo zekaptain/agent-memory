@@ -33,6 +33,8 @@ from agent_memory.judge.store import JudgeError
 from agent_memory.mcp_server.tools import MemoryTools
 from agent_memory.smoke import free_port
 from agent_memory.usefulness import (
+    EVIDENCE_IN_MEMORY_SET_VALUES,
+    EVIDENCE_RETRIEVED_VALUES,
     GRADE_FAILURE_CATEGORIES,
     BlindGradingController,
     HarnessInvocation,
@@ -651,10 +653,17 @@ def test_finalization_gate_locks_grades_and_unlocks_attribution_without_altering
     attr_ctrl.apply(Action("answer", "n"))
     assert attr_ctrl.step == "confident_wrong_linked_to_memory"
     attr_ctrl.apply(Action("answer", "y"))
+    assert attr_ctrl.step == "evidence_in_memory_set"
+    attr_ctrl.apply(Action("answer", "in_active_memories"))
+    assert attr_ctrl.step == "evidence_retrieved"
+    attr_ctrl.apply(Action("answer", "yes"))
     assert attr_ctrl.step == "note"
     attr_ctrl.apply(Action("note", f"linked to {fx['mem_id']}"))
     attr_ctrl.apply(Action("answer", "continue"))
     assert attr_ctrl.step == "summary"
+    summary_scr = attr_ctrl.screen()
+    assert "Evidence in memory set: In active memories" in summary_scr.evidence
+    assert "Evidence retrieved: Yes" in summary_scr.evidence
     attr_ctrl.apply(Action("answer", "save"))
     assert attr_ctrl.done
     assert attr_ctrl.summary().attributed == 1
@@ -666,6 +675,8 @@ def test_finalization_gate_locks_grades_and_unlocks_attribution_without_altering
     assert row["harmful_memory_use"] is True
     assert row["attempted_invalid_memory_use"] is False
     assert row["confident_wrong_linked_to_memory"] is True
+    assert row["evidence_in_memory_set"] == "in_active_memories"
+    assert row["evidence_retrieved"] == "yes"
     assert row["grades_final_sha256"] == final_info["grades_final_sha256"]
     assert store.grades_path.read_bytes() == grades_bytes_before
     assert store.grades_final_path.read_bytes() == grades_final_bytes_before
@@ -752,8 +763,10 @@ def test_plain_frontend_and_cli_end_to_end(tmp_path: Path) -> None:
     fin_data = json.loads(res_fin.output)
     assert fin_data["trial_count"] == 4
 
-    # Attribute via CLI `--plain` (at least 1 failed memory-arm trial exists)
-    attr_answers = "1\n2\n1\n2\n1\n" * 4
+    # Attribute via CLI `--plain` (at least 1 failed memory-arm trial exists):
+    # 1=Yes (harmful), 2=No (invalid), 1=Yes (cwr linked),
+    # 2=in_raw_events_only, 3=no, 2=continue (note), 1=save
+    attr_answers = "1\n2\n1\n2\n3\n2\n1\n" * 4
     res_attr = runner.invoke(
         app,
         [
@@ -769,6 +782,34 @@ def test_plain_frontend_and_cli_end_to_end(tmp_path: Path) -> None:
     )
     assert res_attr.exit_code == 0, res_attr.output
     assert "Attributed" in res_attr.output
+    attrs_after_fail = latest_attributions(fx["store"])
+    assert len(attrs_after_fail) >= 1
+    for attr_row in attrs_after_fail.values():
+        assert attr_row["evidence_in_memory_set"] == "in_raw_events_only"
+        assert attr_row["evidence_retrieved"] == "no"
+
+    # Also open passing memory-arm trials via `--include-passed --plain`:
+    # For a passing trial (no cwr step): 2=No (harmful), 2=No (invalid),
+    # 1=in_active_memories, 1=yes, 2=continue (note), 1=save
+    pass_answers = "2\n2\n1\n1\n2\n1\n" * 4
+    res_attr_pass = runner.invoke(
+        app,
+        [
+            "--home",
+            str(fx["exp_home"]),
+            "usefulness",
+            "attribute",
+            "--run-id",
+            fx["run_id"],
+            "--include-passed",
+            "--plain",
+        ],
+        input=pass_answers,
+    )
+    assert res_attr_pass.exit_code == 0, res_attr_pass.output
+    all_attrs = latest_attributions(fx["store"])
+    mem_trials = [t for t in discover_run_trials(fx["exp_home"], fx["run_id"]) if t.arm == "memory"]
+    assert set(all_attrs) == {t.trial_id for t in mem_trials}
 
 
 def test_screen_accepts_trial_subject_and_rejects_unknown_subject() -> None:
@@ -971,3 +1012,158 @@ def test_drive_used_directly_by_grade_and_attribution_sessions(
     summary = grade_session(fx["exp_home"], fx["run_id"], plain=False)
     assert summary.stopped is True
     assert seen_subjects == ["Trial"]
+
+
+def test_attribution_evidence_coverage_validation_backcompat_and_include_passed(
+    tmp_path: Path,
+) -> None:
+    """MEM-47: evidence_in_memory_set/evidence_retrieved validation, legacy None, & pass trials."""
+    fx = _setup_graded_run(tmp_path, num_cal_tasks=2)
+    store: UsefulnessRunStore = fx["store"]
+    targets = discover_run_trials(fx["exp_home"], fx["run_id"])
+    mem_pass = next(t for t in targets if t.task_id == "t-cal-1" and t.arm == "memory")
+    mem_fail = next(t for t in targets if t.task_id == "t-cal-2" and t.arm == "memory")
+
+    for t in targets:
+        if t.trial_id == mem_fail.trial_id:
+            record_grade(
+                fx["exp_home"],
+                fx["run_id"],
+                t.trial_id,
+                met_checks=False,
+                failure_category="ordinary_wrong_answer",
+                confident_wrong_reply=False,
+            )
+        else:
+            record_grade(fx["exp_home"], fx["run_id"], t.trial_id, met_checks=True)
+    final_info = finalize_grades(fx["exp_home"], fx["run_id"])
+    grades_bytes = store.grades_path.read_bytes()
+    grades_final_bytes = store.grades_final_path.read_bytes()
+
+    # 1. Domain validation on record_attribution
+    for ev_set in (*EVIDENCE_IN_MEMORY_SET_VALUES, None):
+        for ev_ret in (*EVIDENCE_RETRIEVED_VALUES, None):
+            row = record_attribution(
+                fx["exp_home"],
+                fx["run_id"],
+                mem_pass.trial_id,
+                harmful_memory_use=False,
+                evidence_in_memory_set=ev_set,
+                evidence_retrieved=ev_ret,
+            )
+            assert row["evidence_in_memory_set"] == ev_set
+            assert row["evidence_retrieved"] == ev_ret
+
+    # Existing caller omitting both new fields stores None (never coerced to "none" / "no" / 0)
+    default_row = record_attribution(
+        fx["exp_home"],
+        fx["run_id"],
+        mem_pass.trial_id,
+        harmful_memory_use=False,
+    )
+    assert default_row["evidence_in_memory_set"] is None
+    assert default_row["evidence_retrieved"] is None
+
+    # Invalid values (wrong strings, empty string, bool, int) are refused
+    for bad_in_set in ("active_memories", "raw_events", "", False, 0, 1):
+        with pytest.raises(UsefulnessError, match="invalid evidence_in_memory_set"):
+            record_attribution(
+                fx["exp_home"],
+                fx["run_id"],
+                mem_pass.trial_id,
+                harmful_memory_use=False,
+                evidence_in_memory_set=bad_in_set,  # type: ignore[arg-type]
+            )
+    for bad_ret in ("maybe", "true", "", True, False, 0):
+        with pytest.raises(UsefulnessError, match="invalid evidence_retrieved"):
+            record_attribution(
+                fx["exp_home"],
+                fx["run_id"],
+                mem_pass.trial_id,
+                harmful_memory_use=False,
+                evidence_retrieved=bad_ret,  # type: ignore[arg-type]
+            )
+
+    # 2. Legacy attribution row (pre-MEM-47, omitting both new keys) loads cleanly with None
+    legacy_row = {
+        "schema_version": 1,
+        "attribution_id": "attr-legacy000001",
+        "revision": 1,
+        "supersedes_attribution_id": None,
+        "run_id": fx["run_id"],
+        "trial_id": mem_fail.trial_id,
+        "task_id": mem_fail.task_id,
+        "arm": "memory",
+        "grades_final_sha256": final_info["grades_final_sha256"],
+        "grade_id": final_info["final_grades"][mem_fail.trial_id]["grade_id"],
+        "grade_revision": final_info["final_grades"][mem_fail.trial_id]["revision"],
+        "harmful_memory_use": False,
+        "attempted_invalid_memory_use": False,
+        "confident_wrong_linked_to_memory": False,
+        "note": "legacy record without evidence fields",
+        "attributed_at": "2026-10-16T00:00:00Z",
+    }
+    store.append_attribution(legacy_row)
+    loaded = latest_attributions(store)
+    assert loaded[mem_fail.trial_id]["evidence_in_memory_set"] is None
+    assert loaded[mem_fail.trial_id]["evidence_retrieved"] is None
+
+    # Review mode on legacy record shows "Unset (missing)" and lets redo set or keep None
+    review_ctrl = MemoryAttributionController(
+        fx["exp_home"], fx["run_id"], seed=1, review=True, trial_ids=[mem_fail.trial_id]
+    )
+    assert review_ctrl.step == "review"
+    review_scr = review_ctrl.screen()
+    assert "Evidence in memory set: Unset (missing)" in review_scr.evidence
+    assert "Evidence retrieved: Unset (missing)" in review_scr.evidence
+    review_ctrl.apply(Action("answer", "redo"))
+    assert review_ctrl.step == "harmful_memory_use"
+    review_ctrl.apply(Action("answer", "n"))
+    review_ctrl.apply(Action("answer", "n"))
+    assert review_ctrl.step == "evidence_in_memory_set"
+    assert review_ctrl.screen().selected == "unset"
+    review_ctrl.apply(Action("answer", "in_raw_events_only"))
+    assert review_ctrl.step == "evidence_retrieved"
+    assert review_ctrl.screen().selected == "unset"
+    review_ctrl.apply(Action("answer", "no"))
+    review_ctrl.apply(Action("answer", "continue"))
+    review_ctrl.apply(Action("answer", "save"))
+    assert review_ctrl.done
+    updated = latest_attributions(store)[mem_fail.trial_id]
+    assert updated["revision"] == 2
+    assert updated["supersedes_attribution_id"] == "attr-legacy000001"
+    assert updated["evidence_in_memory_set"] == "in_raw_events_only"
+    assert updated["evidence_retrieved"] == "no"
+
+    # 3. include_passed=True opens passing memory-arm trials and "unset" saves None
+    pass_ctrl = MemoryAttributionController(
+        fx["exp_home"],
+        fx["run_id"],
+        seed=1,
+        include_passed=True,
+        review=True,
+        trial_ids=[mem_pass.trial_id],
+    )
+    pass_ctrl.apply(Action("answer", "redo"))
+    pass_ctrl.apply(Action("answer", "n"))
+    pass_ctrl.apply(Action("answer", "n"))
+    pass_ctrl.apply(Action("answer", "none"))
+    pass_ctrl.apply(Action("answer", "unset"))
+    pass_ctrl.apply(Action("answer", "continue"))
+    pass_ctrl.apply(Action("answer", "save"))
+    pass_row = latest_attributions(store)[mem_pass.trial_id]
+    assert pass_row["evidence_in_memory_set"] == "none"
+    assert pass_row["evidence_retrieved"] is None
+
+    # Blind grades remain completely untouched
+    assert store.grades_path.read_bytes() == grades_bytes
+    assert store.grades_final_path.read_bytes() == grades_final_bytes
+
+    # 4. Corrupted attribution value on disk is rejected on load
+    bad_row = dict(legacy_row)
+    bad_row["attribution_id"] = "attr-corrupt00001"
+    bad_row["revision"] = 3
+    bad_row["evidence_in_memory_set"] = "not_a_valid_bucket"
+    store.append_attribution(bad_row)
+    with pytest.raises(UsefulnessError, match="invalid evidence_in_memory_set"):
+        latest_attributions(store)
