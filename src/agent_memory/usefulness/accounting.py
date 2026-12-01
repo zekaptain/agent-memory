@@ -39,7 +39,7 @@ RecallSource = Literal["transcript_and_ledger", "transcript", "transcript_only",
 TranscriptImportStatus = Literal["imported", "empty", "missing", "failed", "skipped"]
 
 DEFAULT_SERVER_NAME = "agent-memory"
-_RECALL_OPERATIONS = ("recall", "graph")
+_RECALL_OPERATIONS = ("recall", "graph", "sources")
 _CHUNK_SIZE = 500
 
 type LedgerSource = MemoryClient | duckdb.DuckDBPyConnection
@@ -741,12 +741,13 @@ def _account_from_source(
         ret_count = int(row["returned"])
         outcome = "returned" if ret_count > 0 else "miss"
         strategy_str = str(row["strategy"]) if row["strategy"] is not None else None
-        op_guess = (
-            "graph"
-            if strategy_str
-            and ("graph" in strategy_str.lower() or "relation" in strategy_str.lower())
-            else "recall"
-        )
+        strategy_lower = strategy_str.lower() if strategy_str else ""
+        if "graph" in strategy_lower or "relation" in strategy_lower:
+            op_guess = "graph"
+        elif "source" in strategy_lower:
+            op_guess = "sources"
+        else:
+            op_guess = "recall"
         latency = float(row["latency_ms"]) if row["latency_ms"] is not None else None
         recalls.append(
             RecallCallRecord(

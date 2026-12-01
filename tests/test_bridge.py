@@ -13,11 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from agent_memory.bridge import BridgeServer, run_bridge
-from agent_memory.capture import attribution, ids
+from agent_memory.capture import attribution, blobs, ids
 from agent_memory.capture.attribution import evidence_from_records, reconcile_answers
 from agent_memory.capture.observations import covering
 from agent_memory.capture.pipeline import deliver, replay_spool
-from agent_memory.capture.record import Record
+from agent_memory.capture.record import Record, SessionInfo
 from agent_memory.cli import main
 from agent_memory.db import MemoryClient, MemoryServer, sql_literal
 from agent_memory.mcp_server import MemoryTools, ranking
@@ -962,3 +962,169 @@ def test_corvus_native_tool_attribution_unit_and_reconcile(live_cfg, live_client
         f"WHERE placeholder_event_id = {sql_literal(cited['answer_event_id'])}",
     )
     assert bindings == [(reply_id, "unique_captured_turn", [recall["retrieval_id"]])]
+
+
+def test_mem_bridge_recall_claims_and_sources_op(live_cfg, live_client):
+    hsid = "omp-sources-1"
+    ts0 = datetime(2026, 11, 28, 15, 0, tzinfo=UTC)
+    recs = [
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id=hsid,
+            kind="user_msg",
+            ts=ts0,
+            source_key="u1",
+            role="user",
+            content="Use uv sync before running pytest.",
+            session=SessionInfo(project="bridge-src", scope="global"),
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id=hsid,
+            kind="tool_result",
+            ts=ts0 + timedelta(seconds=1),
+            source_key="tr1",
+            role="tool",
+            content="Resolved 42 packages in 0.2s",
+            session=SessionInfo(project="bridge-src", scope="global"),
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id=hsid,
+            kind="assistant_msg",
+            ts=ts0 + timedelta(seconds=2),
+            source_key="a1",
+            role="assistant",
+            content="Synced dependencies with uv sync.",
+            session=SessionInfo(project="bridge-src", scope="global"),
+        ),
+    ]
+    assert not deliver(live_cfg, recs, deadline=10).failed_paths
+    u1_id = ids.event_id("oh-my-pi", hsid, "user_msg", "u1")
+    tr1_id = ids.event_id("oh-my-pi", hsid, "tool_result", "tr1")
+    a1_id = ids.event_id("oh-my-pi", hsid, "assistant_msg", "a1")
+    sid = ids.session_id("oh-my-pi", hsid)
+
+    claims = [{"text": "Run uv sync before pytest in bridge-src.", "cited": [1, 3]}]
+    mid = live_client.new_ids()[0]
+    content = "Run uv sync before pytest in bridge-src"
+    live_client.insert(
+        {
+            "memories": [
+                {
+                    "memory_id": mid,
+                    "scope": "bridge-src",
+                    "type": "procedure",
+                    "key": None,
+                    "content": content,
+                    "content_hash": blobs.content_hash(content),
+                    "confidence": 0.9,
+                    "importance": 0.85,
+                    "trust_level": "user",
+                    "supersedes": None,
+                    "valid_from": None,
+                    "valid_to": None,
+                    "expires_at": None,
+                    "created_by_session": sid,
+                    "metadata": {"lesson": {"kind": "procedure", "claims": claims}},
+                }
+            ],
+            "memory_sources": [
+                {"memory_id": mid, "event_id": eid, "relation": "derived_from"}
+                for eid in (u1_id, tr1_id, a1_id)
+            ],
+        }
+    )
+
+    requests = [
+        json.dumps(
+            {
+                "id": "rec-claims",
+                "op": "recall",
+                "harness_session_id": hsid,
+                "project": "bridge-src",
+                "args": {"query": "uv sync pytest"},
+            }
+        ),
+        json.dumps(
+            {
+                "id": "src-default",
+                "op": "sources",
+                "harness_session_id": hsid,
+                "project": "bridge-src",
+                "args": {"memory_id": mid},
+            }
+        ),
+        json.dumps(
+            {
+                "id": "src-tools",
+                "op": "sources",
+                "harness_session_id": hsid,
+                "project": "bridge-src",
+                "args": {"memory_id": mid, "include_tools": True, "max_events": 10},
+            }
+        ),
+        json.dumps(
+            {
+                "id": "src-bad-bool",
+                "op": "sources",
+                "harness_session_id": hsid,
+                "project": "bridge-src",
+                "args": {"memory_id": mid, "include_tools": "yes"},
+            }
+        ),
+        json.dumps(
+            {
+                "id": "src-bad-uuid",
+                "op": "sources",
+                "harness_session_id": hsid,
+                "project": "bridge-src",
+                "args": {"memory_id": "not-a-uuid"},
+            }
+        ),
+        json.dumps(
+            {
+                "id": "src-other-proj",
+                "op": "sources",
+                "harness_session_id": "omp-other-proj",
+                "project": "other-proj",
+                "args": {"memory_id": mid},
+            }
+        ),
+    ]
+    proc = _bridge_proc(live_cfg.home, live_cfg.port, requests)
+    assert proc.returncode == 0
+    assert proc.stderr == ""
+    by_id = {r["id"]: r for r in (json.loads(line) for line in proc.stdout.splitlines())}
+
+    rec = by_id["rec-claims"]
+    assert rec["ok"] is True
+    item = rec["result"]["items"][0]
+    assert item["memory_id"] == mid
+    assert item["source_event_ids"] == sorted([u1_id, tr1_id, a1_id])
+    assert item["claims"] == claims
+
+    src_def = by_id["src-default"]
+    assert src_def["ok"] is True
+    assert src_def["result"]["strategy"] == ranking.MEMORY_SOURCES_STRATEGY
+    assert src_def["result"]["found"] is True
+    assert [ev["event_id"] for ev in src_def["result"]["events"]] == [u1_id, a1_id]
+    assert src_def["result"]["omitted_tool_events"] == 1
+
+    src_tools = by_id["src-tools"]
+    assert src_tools["ok"] is True
+    assert [ev["event_id"] for ev in src_tools["result"]["events"]] == [u1_id, tr1_id, a1_id]
+    tool_ev = src_tools["result"]["events"][1]
+    assert tool_ev["untrusted"] is True
+    assert tool_ev["content"].startswith(ranking.UNTRUSTED_TOOL_HEADER)
+    assert tool_ev["content"].endswith(ranking.UNTRUSTED_TOOL_FOOTER)
+
+    assert by_id["src-bad-bool"]["ok"] is False
+    assert by_id["src-bad-bool"]["error"]["code"] == "invalid_args"
+    assert by_id["src-bad-uuid"]["ok"] is False
+    assert by_id["src-bad-uuid"]["error"]["code"] == "validation_error"
+
+    other = by_id["src-other-proj"]
+    assert other["ok"] is True
+    assert other["result"]["found"] is False
+    assert other["result"]["events"] == []

@@ -326,18 +326,32 @@ If you changed the database home or port, include `AGENT_MEMORY_HOME` and
 
 | Tool | What it does |
 |---|---|
-| `recall` | Search active memories with full-text ranking and log what was retrieved. |
+| `recall` | Search active memories with full-text ranking, returning recorded `source_event_ids`, structured lesson `claims` (when present), and a `retrieval_id` for `cite`. |
 | `remember` | Store a memory. Identical content is confirmed, not duplicated. |
 | `cite` | Record which retrieved memories a reply used. |
 | `review` | Quarantine, retire, confirm, or flag a contradiction. It refuses to approve. |
 | `relate` | Record a relation between two entities. |
 | `graph` | Retrieve relations around an entity. |
+| `sources` | Read a bounded, quarantine-screened slice of the recorded source events behind an active memory. |
 | `status` | Check the server connection, the spool, and rejected records. |
 
 `recall` matches whole words, and a word is a run of letters and digits:
 `0009` finds a memory about migration 0009, and `python` does not find
 `python3`. A home that has not had migration 0010 finds nothing by a
 number (see [Migration safety](#migration-safety)).
+
+`sources` expands the linked events behind an active memory through the
+recorded recall path (`strategy = "memory_sources_v1"`), returning a
+`retrieval_id` for `cite`. By default it returns `user_msg` and
+`assistant_msg` events only; `tool_call` and `tool_result` events require
+`include_tools=true` and are framed as untrusted data. Every raw event
+passes `quarantine.screen_text` before return (flagged text is replaced
+with a quarantine placeholder), content spilled to `blobs/` is named by
+reference rather than inlined, truncation is reported when `max_events` or
+`max_chars` is reached, and project scopes default to `["global",
+<project>]` so events from another project are withheld unless explicitly
+requested. `mem bridge` exposes the same `recall` fields and `sources`
+operation over NDJSON stdio.
 
 Memories derived from tools start quarantined. Only a human approves one,
 with `mem review` (see

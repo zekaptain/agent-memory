@@ -22,7 +22,9 @@ DEFAULT_BRIDGE_AGENT = "oh-my-pi"
 DEFAULT_CACHE_SIZE = 32
 BRIDGE = Observed("mem-bridge", "record", "mem_bridge_v1", ())
 CONTEXT = Observed("mem context", "record", "mem_cli_v1")
-SUPPORTED_OPS = frozenset({"recall", "remember", "cite", "review", "status", "session_context"})
+SUPPORTED_OPS = frozenset(
+    {"recall", "remember", "cite", "review", "sources", "status", "session_context"}
+)
 
 _RECALL_KEYS = frozenset({"query", "scopes", "limit", "types"})
 _REMEMBER_KEYS = frozenset(
@@ -43,6 +45,7 @@ _REMEMBER_KEYS = frozenset(
 )
 _CITE_KEYS = frozenset({"retrieval_id", "memory_ids", "context_event_ids", "answer_event_id"})
 _REVIEW_KEYS = frozenset({"action", "memory_id", "reason", "related_memory_id"})
+_SOURCES_KEYS = frozenset({"memory_id", "scopes", "include_tools", "max_events", "max_chars"})
 _STATUS_KEYS: frozenset[str] = frozenset()
 _SESSION_CONTEXT_KEYS = frozenset({"scopes", "max_items", "max_chars", "types"})
 
@@ -131,6 +134,15 @@ def _opt_int(args: Mapping[str, Any], key: str, default: int) -> int:
     return value
 
 
+def _opt_bool(args: Mapping[str, Any], key: str, default: bool) -> bool:
+    value = args.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise _BridgeArgError(f"{key} must be a boolean")
+    return value
+
+
 def _opt_float(args: Mapping[str, Any], key: str, default: float) -> float:
     value = args.get(key)
     if value is None:
@@ -183,6 +195,15 @@ def _dispatch(tools: MemoryTools, op: str, args: Mapping[str, Any]) -> dict[str,
             memory_id=_req_str(args, "memory_id"),
             reason=_req_str(args, "reason"),
             related_memory_id=_opt_str(args, "related_memory_id"),
+        )
+    if op == "sources":
+        _check_allowed_keys(args, _SOURCES_KEYS, op)
+        return tools.sources(
+            memory_id=_req_str(args, "memory_id"),
+            scopes=_opt_str_list(args, "scopes"),
+            include_tools=_opt_bool(args, "include_tools", False),
+            max_events=_opt_int(args, "max_events", ranking.SOURCES_DEFAULT_MAX_EVENTS),
+            max_chars=_opt_int(args, "max_chars", ranking.SOURCES_DEFAULT_MAX_CHARS),
         )
     if op == "status":
         _check_allowed_keys(args, _STATUS_KEYS, op)
