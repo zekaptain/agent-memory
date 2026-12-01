@@ -18,7 +18,7 @@ from . import approver
 from .examples import import_labels
 from .fit import fit_approver
 from .ledger import ADMISSION_AGENT
-from .report import admission_report
+from .report import admission_report, render_yield_audit, yield_audit
 from .review import review_day
 from .run import DEFAULT_DRAFTER, run_day
 from .store import AdmissionStore
@@ -164,6 +164,51 @@ def report_command(
     """Report daily exact-value check counts and retirement rates over examples."""
     cfg = _config(ctx)
     print(json.dumps(admission_report(cfg, day=day), indent=2, sort_keys=True))
+
+
+@admit_app.command("yield")
+def yield_command(
+    ctx: typer.Context,
+    day: Annotated[
+        str | None, typer.Option(help="UTC admission day; omit to include every day.")
+    ] = None,
+    run_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--run",
+            help="Specific admission day or judge experiment run directory to audit.",
+        ),
+    ] = None,
+    direct: Annotated[
+        bool,
+        typer.Option(
+            "--direct",
+            help="Read the stopped database file directly (read-only) instead of mem serve.",
+        ),
+    ] = False,
+    no_ledger: Annotated[
+        bool,
+        typer.Option(
+            "--no-ledger",
+            help="Audit run files only without querying the ledger database.",
+        ),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Print machine-readable JSON instead of Rich tables."),
+    ] = False,
+) -> None:
+    """Measure projection clipping loss, exact-value failures, and admission yield read-only."""
+    if day is not None and run_dir is not None:
+        raise typer.BadParameter("pass at most one of --day or --run")
+    if direct and no_ledger:
+        raise typer.BadParameter("choose at most one of --direct or --no-ledger")
+    cfg = command_config(ctx)
+    report = yield_audit(cfg, day=day, run_dir=run_dir, direct=direct, no_ledger=no_ledger)
+    if as_json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        render_yield_audit(report)
 
 
 @admit_app.command("review")
