@@ -1109,6 +1109,52 @@ from a run's structured files without publishing anything:
   produces identical bytes for `report.md` and `report.json` when rebuilt
   from the same files.
 
+### Evidence availability, ingestion loss, and coverage attribution (`usefulness/grading.py`, `usefulness/report.py`, `usefulness/cli.py`, 2026-11-29, MEM-47)
+
+Post-grading memory-use attribution and the local aggregate run report
+record whether needed evidence existed in the memory set and whether
+the trial retrieved it, separating write-time ingestion loss, retrieval
+coverage misses, and conditional reader utilization without altering
+blind grading or the trial runner:
+
+- **Structured attribution fields:** `record_attribution` and
+  `MemoryAttributionController` append optional `evidence_in_memory_set`
+  (`in_active_memories`, `in_raw_events_only`, `none`, or `None`) and
+  `evidence_retrieved` (`yes`, `partial`, `no`, or `None`) alongside the
+  existing harm fields in append-only `runs/<run_id>/attributions.jsonl`
+  after `grades-final.json` is verified. Legacy attribution records that
+  omit these keys keep `None` on load, invalid non-`None` values are
+  refused with `UsefulnessError`, and interactive attribution offers a
+  `Leave unset (missing)` choice that stores `null` rather than coercing
+  missing values to `"none"`, `"no"`, or `0`.
+- **Passing memory-arm trials:** `record_attribution`,
+  `MemoryAttributionController(..., include_passed=True)`, and
+  `mem --home <exp_home> usefulness attribute --include-passed` cover
+  passing memory-arm trials alongside failed and confident-wrong trials
+  so unconditional coverage and conditional utilization have valid
+  denominators, without modifying `grades.jsonl` or `grades-final.json`.
+- **Aggregate report summary:** `report.py` adds
+  `secondary_measures.evidence_coverage` (and a matching Markdown
+  section `Evidence Availability, Retrieval Coverage, and Conditional
+  Utilization`) computed strictly from structured attribution fields and
+  finalized grades (never transcripts, trial ledgers, or notes) with
+  byte-identical deterministic output:
+  - *Evidence availability & ingestion loss:* counts and rates for
+    `in_active_memories`, `in_raw_events_only`, `none`, and `missing`,
+    plus write-time `ingestion_loss_rate`
+    (`in_raw_events_only / (in_active_memories + in_raw_events_only)`,
+    `None` when denominator is 0).
+  - *Retrieval coverage:* counts and full/any/partial/miss rates for
+    `evidence_retrieved` (`yes`, `partial`, `no`, `missing`) overall,
+    conditioned on trials where evidence existed in the memory set
+    (`in_active_memories` or `in_raw_events_only`), and conditioned on
+    `in_active_memories`.
+  - *Conditional utilization:* pass rates (`met_checks`) conditioned on
+    each `evidence_retrieved` and `evidence_in_memory_set` value
+    (including `missing`), plus explicit `attribution_completeness`
+    counts and a denominator warning whenever passing memory-arm trials
+    are unattributed or missing evidence fields.
+
 ## Runs
 
 None yet. A run is listed here with the SHA-256 of its registration when

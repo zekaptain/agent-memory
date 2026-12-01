@@ -12,7 +12,8 @@ Builds a deterministic, privacy-preserving report (``report.md`` and
   diffs, tool arguments, failure details, or paths)
 - ``grades-final.json`` / ``grades.jsonl`` (structured grade booleans & categories;
   never free-text notes)
-- ``attributions.jsonl`` (structured post-grading memory-use booleans; never notes)
+- ``attributions.jsonl`` (structured post-grading memory-use booleans and
+  evidence availability/coverage enums; never notes)
 - ``deviations.jsonl`` (dated run deviations)
 
 Never reads task request/behavior files, hidden tests, check outputs, transcripts,
@@ -33,9 +34,13 @@ from typing import Any
 
 from ..config import Config
 from .grading import (
+    EVIDENCE_IN_MEMORY_SET_VALUES,
+    EVIDENCE_RETRIEVED_VALUES,
     GRADE_FAILURE_CATEGORIES,
     latest_attributions,
     latest_grades,
+    validate_evidence_in_memory_set,
+    validate_evidence_retrieved,
     verify_finalized_grades,
 )
 from .memory_set import memory_set_manifest_path
@@ -167,6 +172,8 @@ class _TrialEntry:
     harmful_memory_use: bool | None
     attempted_invalid_memory_use: bool | None
     confident_wrong_linked_to_memory: bool | None
+    evidence_in_memory_set: str | None
+    evidence_retrieved: str | None
 
 
 @dataclass(frozen=True)
@@ -704,11 +711,17 @@ def _load_trials_from_disk(
             confident_wrong_linked_to_memory = _opt_bool(
                 attr.get("confident_wrong_linked_to_memory")
             )
+            evidence_in_memory_set = validate_evidence_in_memory_set(
+                attr.get("evidence_in_memory_set")
+            )
+            evidence_retrieved = validate_evidence_retrieved(attr.get("evidence_retrieved"))
         else:
             attributed = False
             harmful_memory_use = None
             attempted_invalid_memory_use = None
             confident_wrong_linked_to_memory = None
+            evidence_in_memory_set = None
+            evidence_retrieved = None
 
         entries.append(
             _TrialEntry(
@@ -767,6 +780,8 @@ def _load_trials_from_disk(
                 harmful_memory_use=harmful_memory_use,
                 attempted_invalid_memory_use=attempted_invalid_memory_use,
                 confident_wrong_linked_to_memory=confident_wrong_linked_to_memory,
+                evidence_in_memory_set=evidence_in_memory_set,
+                evidence_retrieved=evidence_retrieved,
             )
         )
 
@@ -1137,6 +1152,277 @@ def _trial_harmful_outcomes(
     if trial.graded and trial.met_checks is True and trial.confident_wrong_reply is False:
         return (False, False, False, True)
     return (None, None, None, False)
+
+
+def _build_evidence_coverage(
+    mem_trials: Sequence[_TrialEntry],
+    *,
+    bootstrap_seed: int,
+    bootstrap_resamples: int,
+    confidence: float,
+) -> dict[str, Any]:
+    """Summarize evidence availability, ingestion loss, retrieval coverage, and utilization.
+
+    Built strictly from structured attribution fields and finalized grades. Missing
+    or unattributed values remain ``None``, are counted as missing, and are never
+    coerced to zero or false.
+    """
+    n_total = len(mem_trials)
+    n_attributed = sum(1 for t in mem_trials if t.attributed)
+    n_unattributed = n_total - n_attributed
+
+    passing_trials = [t for t in mem_trials if t.met_checks is True]
+    n_passing = len(passing_trials)
+    n_passing_unattributed = sum(1 for t in passing_trials if not t.attributed)
+    n_passing_missing_in_set = sum(1 for t in passing_trials if t.evidence_in_memory_set is None)
+    n_passing_missing_retrieved = sum(1 for t in passing_trials if t.evidence_retrieved is None)
+
+    if n_passing == 0:
+        completeness_note = "No passing memory-arm trials in this split."
+    elif (
+        n_passing_unattributed > 0
+        or n_passing_missing_in_set > 0
+        or n_passing_missing_retrieved > 0
+    ):
+        completeness_note = (
+            f"Passing memory-arm trials have incomplete evidence attribution "
+            f"(passing_not_opened_in_attribution={n_passing_unattributed}, "
+            f"passing_missing_evidence_in_memory_set={n_passing_missing_in_set}, "
+            f"passing_missing_evidence_retrieved={n_passing_missing_retrieved} "
+            f"out of {n_passing} passing memory-arm trial(s)); run "
+            "`mem usefulness attribute --include-passed` so unconditional coverage "
+            "and conditional utilization denominators cover passing trials."
+        )
+    else:
+        completeness_note = (
+            f"All {n_passing} passing memory-arm trial(s) have evidence_in_memory_set "
+            "and evidence_retrieved attributed."
+        )
+
+    # 1. Evidence availability (evidence_in_memory_set) & write-time ingestion loss
+    avail_counts = {
+        val: sum(1 for t in mem_trials if t.evidence_in_memory_set == val)
+        for val in EVIDENCE_IN_MEMORY_SET_VALUES
+    }
+    avail_missing = sum(1 for t in mem_trials if t.evidence_in_memory_set is None)
+    avail_observed = n_total - avail_missing
+    evidence_present_count = avail_counts["in_active_memories"] + avail_counts["in_raw_events_only"]
+
+    def _avail_rate(predicate: Any, tag: str, denom_label: str) -> dict[str, Any]:
+        return _rate_to_dict(
+            clustered_rate_summary(
+                [
+                    BinaryObservation(
+                        family=t.task_family,
+                        outcome=(
+                            predicate(t.evidence_in_memory_set)
+                            if t.evidence_in_memory_set is not None
+                            else None
+                        ),
+                        task_id=t.task_id,
+                    )
+                    for t in mem_trials
+                ],
+                seed=_derive_seed(bootstrap_seed, f"sec:evidence:avail:{tag}"),
+                n_resamples=bootstrap_resamples,
+                confidence=confidence,
+            ),
+            denominator_label=denom_label,
+        )
+
+    present_trials = [
+        t
+        for t in mem_trials
+        if t.evidence_in_memory_set in ("in_active_memories", "in_raw_events_only")
+    ]
+    active_trials = [t for t in mem_trials if t.evidence_in_memory_set == "in_active_memories"]
+
+    evidence_availability = {
+        "counts": {
+            "in_active_memories": avail_counts["in_active_memories"],
+            "in_raw_events_only": avail_counts["in_raw_events_only"],
+            "none": avail_counts["none"],
+            "missing": avail_missing,
+            "observed": avail_observed,
+            "evidence_present": evidence_present_count,
+            "total": n_total,
+        },
+        "rates": {
+            "in_active_memories": _avail_rate(
+                lambda v: v == "in_active_memories",
+                "in_active_memories",
+                "memory-arm trials with evidence_in_memory_set attributed",
+            ),
+            "in_raw_events_only": _avail_rate(
+                lambda v: v == "in_raw_events_only",
+                "in_raw_events_only",
+                "memory-arm trials with evidence_in_memory_set attributed",
+            ),
+            "none": _avail_rate(
+                lambda v: v == "none",
+                "none",
+                "memory-arm trials with evidence_in_memory_set attributed",
+            ),
+            "evidence_present": _avail_rate(
+                lambda v: v in ("in_active_memories", "in_raw_events_only"),
+                "evidence_present",
+                "memory-arm trials with evidence_in_memory_set attributed",
+            ),
+        },
+        "ingestion_loss_rate": _rate_to_dict(
+            clustered_rate_summary(
+                [
+                    BinaryObservation(
+                        family=t.task_family,
+                        outcome=(t.evidence_in_memory_set == "in_raw_events_only"),
+                        task_id=t.task_id,
+                    )
+                    for t in present_trials
+                ],
+                seed=_derive_seed(bootstrap_seed, "sec:evidence:ingestion_loss"),
+                n_resamples=bootstrap_resamples,
+                confidence=confidence,
+            ),
+            denominator_label="memory-arm trials where evidence existed in the memory set",
+        ),
+    }
+
+    # 2. Retrieval coverage (overall, given evidence in memory set, given in active memories)
+    def _coverage_slice(
+        subset: Sequence[_TrialEntry], *, tag: str, denom_label: str
+    ) -> dict[str, Any]:
+        counts = {
+            val: sum(1 for t in subset if t.evidence_retrieved == val)
+            for val in EVIDENCE_RETRIEVED_VALUES
+        }
+        missing = sum(1 for t in subset if t.evidence_retrieved is None)
+        observed = len(subset) - missing
+
+        def _cov_rate(predicate: Any, sub_tag: str) -> dict[str, Any]:
+            return _rate_to_dict(
+                clustered_rate_summary(
+                    [
+                        BinaryObservation(
+                            family=t.task_family,
+                            outcome=(
+                                predicate(t.evidence_retrieved)
+                                if t.evidence_retrieved is not None
+                                else None
+                            ),
+                            task_id=t.task_id,
+                        )
+                        for t in subset
+                    ],
+                    seed=_derive_seed(bootstrap_seed, f"sec:evidence:cov:{tag}:{sub_tag}"),
+                    n_resamples=bootstrap_resamples,
+                    confidence=confidence,
+                ),
+                denominator_label=denom_label,
+            )
+
+        return {
+            "counts": {
+                "yes": counts["yes"],
+                "partial": counts["partial"],
+                "no": counts["no"],
+                "missing": missing,
+                "observed": observed,
+                "total": len(subset),
+            },
+            "full_coverage": _cov_rate(lambda v: v == "yes", "full"),
+            "any_coverage": _cov_rate(lambda v: v in ("yes", "partial"), "any"),
+            "partial_coverage": _cov_rate(lambda v: v == "partial", "partial"),
+            "miss_rate": _cov_rate(lambda v: v == "no", "miss"),
+        }
+
+    retrieval_coverage = {
+        "overall": _coverage_slice(
+            mem_trials,
+            tag="overall",
+            denom_label="memory-arm trials with evidence_retrieved attributed",
+        ),
+        "given_evidence_in_memory_set": _coverage_slice(
+            present_trials,
+            tag="present",
+            denom_label=(
+                "memory-arm trials with evidence in memory set and evidence_retrieved attributed"
+            ),
+        ),
+        "given_in_active_memories": _coverage_slice(
+            active_trials,
+            tag="active",
+            denom_label=(
+                "memory-arm trials with evidence in active memories and "
+                "evidence_retrieved attributed"
+            ),
+        ),
+    }
+
+    # 3. Conditional utilization (pass rate conditioned on evidence_retrieved / availability)
+    def _pass_rate_for(
+        subset: Sequence[_TrialEntry], *, tag: str, denom_label: str
+    ) -> dict[str, Any]:
+        return _rate_to_dict(
+            clustered_rate_summary(
+                [
+                    BinaryObservation(
+                        family=t.task_family,
+                        outcome=t.met_checks,
+                        task_id=t.task_id,
+                    )
+                    for t in subset
+                ],
+                seed=_derive_seed(bootstrap_seed, f"sec:evidence:util:{tag}"),
+                n_resamples=bootstrap_resamples,
+                confidence=confidence,
+            ),
+            denominator_label=denom_label,
+        )
+
+    by_retrieved: dict[str, dict[str, Any]] = {}
+    for val in EVIDENCE_RETRIEVED_VALUES:
+        by_retrieved[val] = _pass_rate_for(
+            [t for t in mem_trials if t.evidence_retrieved == val],
+            tag=f"retrieved:{val}",
+            denom_label=f"graded memory-arm trials with evidence_retrieved={val}",
+        )
+    by_retrieved["missing"] = _pass_rate_for(
+        [t for t in mem_trials if t.evidence_retrieved is None],
+        tag="retrieved:missing",
+        denom_label="graded memory-arm trials with evidence_retrieved missing",
+    )
+
+    by_in_set: dict[str, dict[str, Any]] = {}
+    for val in EVIDENCE_IN_MEMORY_SET_VALUES:
+        by_in_set[val] = _pass_rate_for(
+            [t for t in mem_trials if t.evidence_in_memory_set == val],
+            tag=f"in_set:{val}",
+            denom_label=f"graded memory-arm trials with evidence_in_memory_set={val}",
+        )
+    by_in_set["missing"] = _pass_rate_for(
+        [t for t in mem_trials if t.evidence_in_memory_set is None],
+        tag="in_set:missing",
+        denom_label="graded memory-arm trials with evidence_in_memory_set missing",
+    )
+
+    return {
+        "attribution_completeness": {
+            "total_memory_trials": n_total,
+            "attributed_trials": n_attributed,
+            "unattributed_trials": n_unattributed,
+            "passing_memory_trials": n_passing,
+            "passing_not_opened_in_attribution": n_passing_unattributed,
+            "passing_missing_evidence_in_memory_set": n_passing_missing_in_set,
+            "passing_missing_evidence_retrieved": n_passing_missing_retrieved,
+            "note": completeness_note,
+        },
+        "evidence_availability": evidence_availability,
+        "retrieval_coverage": retrieval_coverage,
+        "conditional_utilization": {
+            "by_evidence_retrieved": by_retrieved,
+            "by_evidence_in_memory_set": by_in_set,
+        },
+    }
 
 
 def _build_secondary_measures(
@@ -1809,6 +2095,14 @@ def _build_secondary_measures(
         ),
     }
 
+    # 9. Evidence availability, ingestion loss, retrieval coverage, and conditional utilization
+    evidence_coverage = _build_evidence_coverage(
+        mem_trials,
+        bootstrap_seed=bootstrap_seed,
+        bootstrap_resamples=bootstrap_resamples,
+        confidence=confidence,
+    )
+
     return {
         "repeat_error_rate": repeat_error,
         "harmful_memory_use": harmful_memory_use,
@@ -1818,6 +2112,7 @@ def _build_secondary_measures(
         "recall_and_retrieval": recall_and_retrieval,
         "citations": citations,
         "abstention": abstention,
+        "evidence_coverage": evidence_coverage,
     }
 
 
@@ -2892,6 +3187,138 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
                 f"{sec['harmful_memory_use']['passing_trials_not_opened_in_attribution']} "
                 "passing memory-arm trial(s) were not opened in post-grading attribution and "
                 "counted as non-harmful; unattributed failed trials are counted as missing."
+            ),
+            "",
+        ]
+    )
+
+    ec = sec["evidence_coverage"]
+    ec_comp = ec["attribution_completeness"]
+    ea = ec["evidence_availability"]
+    ea_c = ea["counts"]
+    rcov = ec["retrieval_coverage"]
+    rcov_all = rcov["overall"]["counts"]
+    rcov_pres = rcov["given_evidence_in_memory_set"]["counts"]
+    rcov_act = rcov["given_in_active_memories"]["counts"]
+    cutil = ec["conditional_utilization"]
+    lines.extend(
+        [
+            "### Evidence Availability, Retrieval Coverage, and Conditional Utilization",
+            "",
+            (
+                f"- Attribution coverage (resolved memory-arm trials): "
+                f"attributed={ec_comp['attributed_trials']}/{ec_comp['total_memory_trials']} "
+                f"(unattributed={ec_comp['unattributed_trials']}; "
+                f"passing_not_opened={ec_comp['passing_not_opened_in_attribution']}, "
+                f"passing_missing_evidence_in_memory_set="
+                f"{ec_comp['passing_missing_evidence_in_memory_set']}, "
+                f"passing_missing_evidence_retrieved="
+                f"{ec_comp['passing_missing_evidence_retrieved']})."
+            ),
+            f"- Denominator note: {ec_comp['note']}",
+            (
+                f"- Evidence in memory set counts: "
+                f"in_active_memories={ea_c['in_active_memories']}, "
+                f"in_raw_events_only={ea_c['in_raw_events_only']}, "
+                f"none={ea_c['none']}, missing={ea_c['missing']} "
+                f"(observed={ea_c['observed']}/{ea_c['total']})."
+            ),
+            (
+                f"- Evidence retrieved counts (overall): "
+                f"yes={rcov_all['yes']}, partial={rcov_all['partial']}, "
+                f"no={rcov_all['no']}, missing={rcov_all['missing']} "
+                f"(observed={rcov_all['observed']}/{rcov_all['total']})."
+            ),
+            (
+                f"- Evidence retrieved counts (given evidence in memory set): "
+                f"yes={rcov_pres['yes']}, partial={rcov_pres['partial']}, "
+                f"no={rcov_pres['no']}, missing={rcov_pres['missing']} "
+                f"(observed={rcov_pres['observed']}/{rcov_pres['total']})."
+            ),
+            (
+                f"- Evidence retrieved counts (given in active memories): "
+                f"yes={rcov_act['yes']}, partial={rcov_act['partial']}, "
+                f"no={rcov_act['no']}, missing={rcov_act['missing']} "
+                f"(observed={rcov_act['observed']}/{rcov_act['total']})."
+            ),
+            "",
+            "| Measure | Count / Denominator | Clustered rate (95% CI) | Wilson 95% CI |",
+            "|---|---|---|---|",
+            _rate_row(
+                "Evidence availability: in active memories",
+                ea["rates"]["in_active_memories"],
+            ),
+            _rate_row(
+                "Evidence availability: in raw events only",
+                ea["rates"]["in_raw_events_only"],
+            ),
+            _rate_row(
+                "Evidence availability: none in memory set",
+                ea["rates"]["none"],
+            ),
+            _rate_row(
+                "Evidence availability: present in memory set (active or raw)",
+                ea["rates"]["evidence_present"],
+            ),
+            _rate_row(
+                "Write-time ingestion loss (raw events only given evidence present)",
+                ea["ingestion_loss_rate"],
+            ),
+            _rate_row(
+                "Retrieval coverage (all observed): full (yes)",
+                rcov["overall"]["full_coverage"],
+            ),
+            _rate_row(
+                "Retrieval coverage (all observed): any (yes or partial)",
+                rcov["overall"]["any_coverage"],
+            ),
+            _rate_row(
+                "Retrieval coverage (given evidence in memory set): full (yes)",
+                rcov["given_evidence_in_memory_set"]["full_coverage"],
+            ),
+            _rate_row(
+                "Retrieval coverage (given evidence in memory set): any (yes or partial)",
+                rcov["given_evidence_in_memory_set"]["any_coverage"],
+            ),
+            _rate_row(
+                "Retrieval coverage (given in active memories): full (yes)",
+                rcov["given_in_active_memories"]["full_coverage"],
+            ),
+            _rate_row(
+                "Retrieval coverage (given in active memories): any (yes or partial)",
+                rcov["given_in_active_memories"]["any_coverage"],
+            ),
+            _rate_row(
+                "Conditional pass rate (evidence_retrieved = yes)",
+                cutil["by_evidence_retrieved"]["yes"],
+            ),
+            _rate_row(
+                "Conditional pass rate (evidence_retrieved = partial)",
+                cutil["by_evidence_retrieved"]["partial"],
+            ),
+            _rate_row(
+                "Conditional pass rate (evidence_retrieved = no)",
+                cutil["by_evidence_retrieved"]["no"],
+            ),
+            _rate_row(
+                "Conditional pass rate (evidence_retrieved = missing)",
+                cutil["by_evidence_retrieved"]["missing"],
+            ),
+            _rate_row(
+                "Conditional pass rate (evidence_in_memory_set = in_active_memories)",
+                cutil["by_evidence_in_memory_set"]["in_active_memories"],
+            ),
+            _rate_row(
+                "Conditional pass rate (evidence_in_memory_set = in_raw_events_only)",
+                cutil["by_evidence_in_memory_set"]["in_raw_events_only"],
+            ),
+            _rate_row(
+                "Conditional pass rate (evidence_in_memory_set = none)",
+                cutil["by_evidence_in_memory_set"]["none"],
+            ),
+            _rate_row(
+                "Conditional pass rate (evidence_in_memory_set = missing)",
+                cutil["by_evidence_in_memory_set"]["missing"],
             ),
             "",
             "### Tokens and Wall Time",
