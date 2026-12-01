@@ -307,3 +307,39 @@ from `mem admit review`.
 human retirement rate over existing examples for lessons that failed vs
 passed the check (backfilling pre-existing day drafts read-only when
 their projections remain on disk).
+
+### Projection clipping and admission yield audit (2026-11-30)
+
+`mem admit yield [--day YYYY-MM-DD | --run PATH] [--direct | --no-ledger] [--json]`
+(`src/agent_memory/admission/yield_audit.py`) runs strictly read-only without
+creating directories, writing files, mutating the ledger, or calling models.
+It prints Rich summary tables by default or machine-readable JSON (`--json`),
+emitting only counts, rates, durations, and deterministic reason categories
+(never raw session text, lesson rules, or free-text notes):
+
+- **Projection clipping (`projection_v3`):** uses `diagnose_projection` in
+  `src/agent_memory/judge/projection.py` (sharing the exact assembly of
+  `build_projection` without altering its output or bounds) over captured turns
+  in the ledger (via `mem serve` or read-only `--direct`), or falls back to
+  `diagnose_projection_text` over stored `projections/*.txt` with `--no-ledger`.
+  Reports clipped turn counts and fractions for every bound (`user_chars`,
+  `assistant_chars`, `tool_input_chars`, `ok_result_chars`, `err_result_chars`,
+  `max_tool_calls`, `total_chars`, `next_user_chars`) alongside `drafter_clipped`,
+  `any_clipped`, and omitted tool-call counts.
+- **Exact-value failures and clipping origin:** reports failure rates, missing
+  value structural kinds, failure rates on clipped vs unclipped turns, and
+  whether missing values were present in the unclipped raw turn events
+  (`clipped_from_raw_turn`), uncited elsewhere in the projection
+  (`uncited_in_projection`), or absent from the raw turn (`absent_from_raw_turn`).
+- **Human review and retirement reasons:** combines latest completed admission
+  reviews (`reviews.jsonl`), human `memory_actions` (`approve`/`retire`), and
+  (for `--run` judge runs) v4 `labels.jsonl` decisions, categorizing retirement
+  reasons into deterministic buckets including `projection_clipping`,
+  `rule_compression`, and `clipping_and_compression`, plus structural correlates
+  with exact-value failures and clipped turns.
+- **Model-call cost and yield vs zero-LLM capture:** sums drafter, judge
+  (excluding deterministic `rules`), and embedding call counts and recorded
+  drafter/judge latencies, reporting admitted and approved memories per local
+  model-call hour beside the zero-LLM capture baseline (`0` model calls,
+  `0.0s`, raw events preserved). Missing latencies and zero denominators remain
+  `null` / `n/a` rather than being coerced to zero.

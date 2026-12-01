@@ -11,6 +11,16 @@ from ..judge.store import JudgeError, RunStore
 from . import AdmissionError
 from .exact_values import check_draft
 from .store import AdmissionStore, read_jsonl
+from .yield_audit import YIELD_AUDIT_VERSION, render_yield_audit, yield_audit
+
+__all__ = [
+    "YIELD_AUDIT_VERSION",
+    "admission_report",
+    "day_report",
+    "examples_report",
+    "render_yield_audit",
+    "yield_audit",
+]
 
 
 def _valid_exact(value: Any) -> dict[str, Any] | None:
