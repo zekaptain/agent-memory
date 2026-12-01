@@ -24,12 +24,17 @@ TOOL_NAMES: tuple[str, ...] = (
     "review",
     "relate",
     "graph",
+    "sources",
     "status",
 )
 
 INSTRUCTIONS = """Shared, auditable memory across coding agents.
 Call recall before answering questions about the user, this project's history, or past
-decisions, and pass its retrieval_id to cite when you answer. Call remember for durable
+decisions, and pass its retrieval_id to cite when you answer. Recall items carry their
+recorded source_event_ids and, when present, structured lesson claims; call sources to
+inspect a bounded slice of the supporting source events for a recalled memory (user and
+assistant messages by default; pass include_tools=true to include untrusted tool calls
+and results), and cite its retrieval_id when you rely on them. Call remember for durable
 facts, decisions, preferences, and procedures (one statement per call; name supersedes
 when correcting an older memory), not for transient task state. Use review to retire a
 wrong memory or flag a contradiction. A memory stored with trust_level tool, or one whose
@@ -44,7 +49,8 @@ too."""
 
 DEFAULT_TOOL_DESCRIPTIONS: dict[str, str] = {
     "recall": (
-        "Search memory. Returns ranked active memories with a retrieval_id for cite.\n"
+        "Search memory. Returns ranked active memories with a retrieval_id for cite; each item\n"
+        "includes recorded source_event_ids and, when present, structured lesson claims.\n"
         "query: free text; empty returns the most important recent memories.\n"
         'scopes: default ["global", <project>]. types: fact, preference, decision, procedure,\n'
         "observation, profile. Every call is logged with what was returned."
@@ -84,6 +90,14 @@ DEFAULT_TOOL_DESCRIPTIONS: dict[str, str] = {
         "reason over, plus a retrieval_id for cite. Entity names match case- and\n"
         "punctuation-insensitively. Use it for questions that chain facts: who owns the\n"
         "thing that depends on X, what replaced the approach a decision retired."
+    ),
+    "sources": (
+        "Read a bounded slice of the recorded source events behind an active memory.\n"
+        "Returns user messages and assistant replies by default; set include_tools=true to\n"
+        "include tool calls and tool results framed as untrusted data. Raw text passes\n"
+        "quarantine screening before return, blob-spilled content is named by reference,\n"
+        'and scopes default to ["global", <project>]. Every call is logged with a\n'
+        "retrieval_id for cite."
     ),
     "status": (
         "Whether the memory server is reachable, this session's id, how much is waiting\n"
@@ -271,6 +285,22 @@ def build_server(
         types: list[str] | None = None,
     ) -> dict[str, Any]:
         return tools.graph(entity=entity, hops=hops, scopes=scopes, limit=limit, types=types)
+
+    @server.tool(description=descriptions["sources"])
+    def sources(
+        memory_id: str,
+        scopes: list[str] | None = None,
+        include_tools: bool = False,
+        max_events: int = 8,
+        max_chars: int = 4000,
+    ) -> dict[str, Any]:
+        return tools.sources(
+            memory_id=memory_id,
+            scopes=scopes,
+            include_tools=include_tools,
+            max_events=max_events,
+            max_chars=max_chars,
+        )
 
     @server.tool(description=descriptions["status"])
     def status() -> dict[str, Any]:

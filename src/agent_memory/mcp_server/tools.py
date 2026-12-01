@@ -241,6 +241,85 @@ class MemoryTools:
             "hint": "Pass retrieval_id (and the memory_ids you relied on) to cite when you answer.",
         }
 
+    def sources(
+        self,
+        memory_id: str,
+        scopes: Sequence[str] | None = None,
+        include_tools: bool = False,
+        max_events: int = ranking.SOURCES_DEFAULT_MAX_EVENTS,
+        max_chars: int = ranking.SOURCES_DEFAULT_MAX_CHARS,
+    ) -> dict[str, Any]:
+        memory_id = _uuid(memory_id, "memory_id")
+        resolved_scopes = self._scopes(scopes)
+        clamped_events = ranking.clamp_sources_max_events(max_events)
+        clamped_chars = ranking.clamp_sources_max_chars(max_chars)
+        strategy = ranking.MemorySources(
+            memory_id=memory_id,
+            scopes=resolved_scopes,
+            include_tools=include_tools,
+            max_events=clamped_events,
+            max_chars=clamped_chars,
+        )
+        got = self._recall(strategy, memory_id)
+        if got.reason is not None:
+            return {
+                "degraded": True,
+                "reason": got.reason,
+                "retrieval_id": None,
+                "request_event_id": None,
+                "strategy": ranking.MEMORY_SOURCES_STRATEGY,
+                "memory_id": memory_id,
+                "found": False,
+                "events": [],
+                "truncated": False,
+            }
+        if not got.items:
+            return {
+                "degraded": False,
+                "retrieval_id": got.retrieval_id,
+                "request_event_id": got.request_event_id,
+                "strategy": got.strategy,
+                "memory_id": memory_id,
+                "found": False,
+                "events": [],
+                "truncated": False,
+                "total_linked_events": 0,
+                "eligible_events": 0,
+                "returned_events": 0,
+                "omitted_tool_events": 0,
+                "omitted_scope_events": 0,
+                "omitted_other_events": 0,
+                "quarantined_events": 0,
+                "char_count": 0,
+                "max_chars": clamped_chars,
+                "max_events": clamped_events,
+                "hint": "Memory was not found as active in the requested scopes.",
+            }
+        item = got.items[0]
+        return {
+            "degraded": False,
+            "retrieval_id": got.retrieval_id,
+            "request_event_id": got.request_event_id,
+            "strategy": got.strategy,
+            "memory_id": memory_id,
+            "found": True,
+            "events": item["events"],
+            "truncated": item["truncated"],
+            "total_linked_events": item["total_linked_events"],
+            "eligible_events": item["eligible_events"],
+            "returned_events": item["returned_events"],
+            "omitted_tool_events": item["omitted_tool_events"],
+            "omitted_scope_events": item["omitted_scope_events"],
+            "omitted_other_events": item["omitted_other_events"],
+            "quarantined_events": item["quarantined_events"],
+            "char_count": item["char_count"],
+            "max_chars": clamped_chars,
+            "max_events": clamped_events,
+            "hint": (
+                "Pass retrieval_id (and memory_id) to cite when you rely on these source events."
+            ),
+        }
+
     def _recall(self, strategy: Strategy, asked: str | None) -> Recalled:
         """Recall in this session. An unreachable ledger gives a result with a reason
         rather than an error, so the agent can carry on without memory."""

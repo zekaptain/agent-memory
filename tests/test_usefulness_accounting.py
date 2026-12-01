@@ -842,3 +842,107 @@ def test_tool_errors_malformed_results_degraded_cite_and_corrupt_transcript(
     assert ra.citations.cite_calls_in_transcript == 1
     assert ra.citations.degraded_cite_calls == 1
     assert ra.citations.citations_made == 0
+
+
+def test_sources_recall_is_accounted_from_transcript_and_ledger_only(tmp_path: Path) -> None:
+    """`sources` calls (memory_sources_v1) are accounted as operation='sources' in both paths."""
+    exp_home, task_dir = _make_repo_and_task(tmp_path)
+    seeded_home, mem1, _mem2, _hist_rid = _make_seeded_home_with_history(
+        tmp_path / "seeded-sources", project="demo-proj"
+    )
+
+    def sources_agent(inv: HarnessInvocation) -> HarnessResult:
+        assert inv.memory_endpoint is not None
+        ep = inv.memory_endpoint
+        trial_cfg = Config(home=ep.home, host=ep.host, port=ep.port)
+        tools = MemoryTools(trial_cfg, ep.agent_id, project=ep.project)
+        try:
+            src_hit = tools.sources(mem1)
+            assert not src_hit["degraded"]
+            assert src_hit["found"] is True
+            # Second call is not recorded in transcript so ledger_only fallback classifies it.
+            src_miss = tools.sources(str(uuid.uuid4()))
+            assert not src_miss["degraded"]
+            assert src_miss["found"] is False
+            cite = tools.cite(retrieval_id=str(src_hit["retrieval_id"]), memory_ids=[mem1])
+            placeholder = str(cite["answer_event_id"])
+        finally:
+            tools.close()
+
+        transcript = _write_jsonl(
+            inv.harness_home / ".factory" / "sessions" / "clone" / "sess-sources.jsonl",
+            [
+                {
+                    "type": "session_start",
+                    "id": "sess-sources",
+                    "timestamp": "2026-11-28T16:00:00Z",
+                    "cwd": str(inv.clone_dir),
+                },
+                _tool_call_msg(
+                    "s1",
+                    "2026-11-28T16:00:01Z",
+                    "call-sources",
+                    "agent-memory___sources",
+                    {"memory_id": mem1},
+                ),
+                _tool_result_msg(
+                    "s2",
+                    "2026-11-28T16:00:02Z",
+                    "call-sources",
+                    json.dumps(
+                        {
+                            "degraded": False,
+                            "retrieval_id": src_hit["retrieval_id"],
+                            "found": True,
+                            "events": [],
+                        }
+                    ),
+                ),
+                _tool_call_msg(
+                    "s3",
+                    "2026-11-28T16:00:03Z",
+                    "call-cite",
+                    "agent-memory___cite",
+                    {"retrieval_id": str(src_hit["retrieval_id"]), "memory_ids": [mem1]},
+                ),
+                _tool_result_msg(
+                    "s4",
+                    "2026-11-28T16:00:04Z",
+                    "call-cite",
+                    json.dumps({"degraded": False, "answer_event_id": placeholder, "links": 2}),
+                ),
+                _assistant_reply_msg("s5", "2026-11-28T16:00:05Z", "Checked memory sources."),
+                {"type": "agent_turn_outcome", "turnId": "t-src", "resultKind": "text"},
+            ],
+        )
+        return HarnessResult(
+            status="completed",
+            last_reply="Checked memory sources.",
+            transcript_path=transcript,
+            harness_session_id="sess-sources",
+        )
+
+    rec = run_trial(
+        exp_home,
+        "run-sources",
+        task_dir,
+        TrialConfig(
+            arm="memory",
+            model="local-model",
+            model_base_url="http://127.0.0.1:8080/v1",
+            source_home=seeded_home,
+            trial_id="t-sources",
+        ),
+        adapter=ScriptedHarnessAdapter(sources_agent),
+    )
+    assert rec.recall_accounting is not None
+    ra = rec.recall_accounting
+    assert ra.total_recalls == 2
+    assert ra.returned_count == 1
+    assert ra.miss_count == 1
+    assert [(r.operation, r.source, r.outcome, r.strategy) for r in ra.recalls] == [
+        ("sources", "transcript_and_ledger", "returned", "memory_sources_v1"),
+        ("sources", "ledger_only", "miss", "memory_sources_v1"),
+    ]
+    assert ra.citations.returned_memories_cited_ids == (mem1,)
+    assert ra.citations.bound_placeholder_count == 1
