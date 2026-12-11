@@ -1043,11 +1043,18 @@ Proposed on 2026-11-24, with the choice of omp. None is approved:
   where today `mem serve` does and every client goes through Quack and
   its authorization hook; what becomes of admission, the judge, and
   Droid capture, which are Python; an estimate made from the code; and
-  a record under `docs/adr/`, because it is hard to reverse. Checked
-  on 2026-11-24: DuckDB's Node client 2.0.1 loads under Bun 1.4.5 and
-  Node 25.9.0, installs `fts` and `quack`, and reads a `VARIANT`. Not
-  checked: the client inside omp's binary, a TypeScript client of a
-  running `mem serve`, and a 2.0.1 client on a file that 2.0.0 wrote.
+  a record under `docs/adr/`, because it is hard to reverse. MEM-32
+  verified on 2026-11-30 (see
+  [ts-duckdb-verification.md](ts-duckdb-verification.md)): under Bun
+  1.4.5 and Node 25.9.0, `@duckdb/node-api` `2.0.1-r.1` (DuckDB `v2.0.1`)
+  applies migrations 0001 through 0010 with matching SHA-256 checksums,
+  reads/writes `VARIANT`, runs migration 0010 FTS queries, enforces
+  append-only triggers and external-access lockdown during Parquet export,
+  connects over Quack to Python's `mem serve` with `mem_authorize`
+  refusing disallowed statements, and interops bidirectionally with
+  Python `duckdb` `2.0.0` files. Inside `omp` `v19.4.0`, bare imports of
+  `@duckdb/node-api` load the native addon only when `node_modules` sits
+  in directory ancestry (not without external npm dependencies).
 - Memories in the context of an omp session when it starts. By omp's
   source, what a function returns at `before_agent_start` can add a
   message; that was not seen in a run. It waits with MEM-7 for the
