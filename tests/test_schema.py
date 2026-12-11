@@ -148,6 +148,16 @@ def every_table_has_rows(con, chain):
                     "reason_code": "synthetic",
                 }
             ],
+            "retrieval_event_items": [
+                {
+                    "retrieval_id": chain.retrieval_id,
+                    "rank": 1,
+                    "event_id": chain.user_event,
+                    "score": 1.0,
+                    "score_components": {"is_match": 1.0},
+                    "injected": True,
+                }
+            ],
         },
     )
     for table in ALL_TABLES:
@@ -685,3 +695,95 @@ def test_context_links_have_a_replayable_identity(con, chain):
         insert_rows(con, {"context_links": [link]})
     insert_rows(con, {"context_links": [{k: v for k, v in link.items() if k != "link_id"}]})
     assert scalar(con, "SELECT count(*) FROM context_links WHERE link_id IS NULL") == 0
+
+
+def test_why_answer_links_recalled_events_and_citations(con, chain):
+    ev_req = new_id()
+    ev_ans = new_id()
+    ev_ctx = new_id()
+    ret_id = new_id()
+    insert_rows(
+        con,
+        {
+            "events": [
+                {
+                    "event_id": ev_ctx,
+                    "session_id": chain.session_id,
+                    "seq": 20,
+                    "kind": "user_msg",
+                    "content": "Surrounding context",
+                    "ts": chain.now + timedelta(seconds=10),
+                },
+                {
+                    "event_id": ev_req,
+                    "session_id": chain.session_id,
+                    "seq": 21,
+                    "kind": "memory_recall",
+                    "content": "reeds",
+                    "ts": chain.now + timedelta(seconds=11),
+                },
+                {
+                    "event_id": ev_ans,
+                    "session_id": chain.session_id,
+                    "seq": 22,
+                    "kind": "assistant_msg",
+                    "content": "Answered from recalled event.",
+                    "ts": chain.now + timedelta(seconds=12),
+                },
+            ],
+            "retrievals": [
+                {
+                    "retrieval_id": ret_id,
+                    "session_id": chain.session_id,
+                    "request_event_id": ev_req,
+                    "query_text": "reeds",
+                    "scopes": ["global"],
+                    "strategy": "event_text_v1",
+                    "candidates": 2,
+                    "returned": 2,
+                }
+            ],
+            "retrieval_event_items": [
+                {
+                    "retrieval_id": ret_id,
+                    "rank": 1,
+                    "event_id": chain.user_event,
+                    "score": 1.8,
+                    "score_components": {"is_match": 1.0, "offset": 0.0},
+                    "injected": True,
+                },
+                {
+                    "retrieval_id": ret_id,
+                    "rank": 2,
+                    "event_id": ev_ctx,
+                    "score": 0.9,
+                    "score_components": {"is_match": 0.0, "offset": 1.0},
+                    "injected": True,
+                },
+            ],
+            "context_links": [
+                {
+                    "answer_event_id": ev_ans,
+                    "link_type": "retrieval",
+                    "retrieval_id": ret_id,
+                },
+                {
+                    "answer_event_id": ev_ans,
+                    "link_type": "context_event",
+                    "context_event_id": chain.user_event,
+                },
+            ],
+        },
+    )
+    rows = con.execute(
+        "SELECT via, retrieval_id::VARCHAR, strategy, rank, source_event_id::VARCHAR, "
+        "cited, declared_used, recall_outcome "
+        "FROM why_answer WHERE answer_event_id = ? "
+        "ORDER BY via, rank NULLS LAST",
+        [ev_ans],
+    ).fetchall()
+    assert rows == [
+        ("context_event", None, None, None, chain.user_event, True, True, None),
+        ("retrieval", ret_id, "event_text_v1", 1, chain.user_event, True, True, "returned"),
+        ("retrieval", ret_id, "event_text_v1", 2, ev_ctx, False, False, "returned"),
+    ]

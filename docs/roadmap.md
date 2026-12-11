@@ -964,9 +964,12 @@ it names, or out of the tracker.
   memory limit. Approved, and measured on 2026-11-23: see "Matching
   text over events" under "Growth".
 - MEM-3. An agent can recall events by text, as a new strategy for the
-  recall path. Waiting for the usefulness experiment to show where
-  recall of memories fails. What MEM-2 measured favors a match with no
-  index, bounded to a span of time.
+  recall path. Built on 2026-12-01 (`recall_events`, strategy
+  `event_text_v1`, migration `0011_event_retrieval_items.sql`): no-index
+  `ILIKE` search with optional `since` time bound, project-scoped by
+  default, grouped by session around the best match, quarantine-screened,
+  with `retrieval_event_items` and `why_answer` citation support; see
+  "Recall events by text" in [phase-1-spec.md](phase-1-spec.md).
 - MEM-4. An agent can read on from a recalled event: the events around
   it, or a session's first and last messages. Waiting with MEM-3.
 - MEM-5. Report how many captured sessions make a recall at all, by

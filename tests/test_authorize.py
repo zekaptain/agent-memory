@@ -29,6 +29,7 @@ ALLOWED = [
     "INSERT INTO memory_correction_closures SELECT * FROM stage",
     "INSERT INTO capture_observations SELECT * FROM stage",
     "INSERT INTO answer_bindings SELECT * FROM stage",
+    "INSERT INTO retrieval_event_items SELECT * FROM stage",
     # Keywords and separators inside literals and quoted identifiers are data.
     "SELECT 'DROP TABLE events; -- gone' AS note",
     "SELECT 'it''s; DELETE FROM events' AS note",
@@ -108,3 +109,19 @@ def test_insert_policy_matches_client_writable_tables(con):
     match = re.search(r"insert into \(main\\\.\)\?\(([^)]+)\)", definition)
     assert match is not None, "mem_authorize insert allow-list was not found"
     assert set(match[1].split("|")) == WRITABLE_TABLES
+
+
+def test_event_text_sql_passes_authorize_with_hostile_input(con):
+    from agent_memory.mcp_server.ranking import event_text_sql, extract_event_terms
+
+    hostile = "DROP TABLE events; -- 'it''s' 100% foo_bar!"
+    sql = event_text_sql(
+        query=hostile,
+        terms=extract_event_terms(hostile),
+        scopes=["demo'; DELETE FROM events; --"],
+        include_tools=True,
+        since="2026-11-01T00:00:00+00:00",
+        context_window=2,
+        max_sessions=5,
+    )
+    assert authorize(con, sql) is True

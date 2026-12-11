@@ -415,6 +415,21 @@ than inlined, truncation is reported when `max_events` or `max_chars` is hit,
 and project scopes default to `["global", <project>]`. See "Recall claims and
 bounded source-event expansion (2026-11-29)" under "As built".
 
+**`recall_events(query: str, scopes: list[str] | None = None, include_tools: bool = False, since: str | None = None, context_window: int = 1, max_sessions: int = 5, max_chars: int = 6000)`**
+Searches captured `user_msg` and `assistant_msg` events by text with no
+write-maintained index through `run_recall` (`strategy = "event_text_v1"`),
+recording one `retrieval_event_items` row per returned event (and misses when
+nothing matches). Groups results by session with the best match and
+`context_window` surrounding events before and after it, bounded by
+`max_sessions` and `max_chars`. Defaults `scopes` to `[<project>]` only (other
+projects require naming them or `["*"]`). Excludes `memory_recall`,
+`memory_write`, placeholder replies, and thinking parts; `tool_call` and
+`tool_result` require `include_tools = true` and are framed as untrusted data.
+Every returned event passes `quarantine.screen_text` and blob-spilled content
+is named by reference. Pass `retrieval_id` and `context_event_ids` to `cite`
+so `why_answer` links the citation to the retrieval. See "Recall events by
+text (2026-12-01)" under "As built".
+
 **`status()`** (read-only): server reachable, `session_id`, counts for this
 session, spool depth (`spool_pending_lines`), and the number of rejected
 records kept under `spool/failed/` (`spool_rejected_lines`). Lets a harness
@@ -2450,4 +2465,43 @@ memory provenance without opening arbitrary raw-event reads (MEM-45).
 - **Usefulness accounting.** `usefulness/accounting.py` recognizes
   `sources` in `_RECALL_OPERATIONS` and classifies `memory_sources_v1`
   ledger-only retrievals as `operation = "sources"`.
+
+### Recall events by text (2026-12-01)
+
+`recall_events` lets an agent search past captured user messages and
+replies by text when no memory holds what it needs, on the one recorded
+recall path (MEM-3; ADR 0007).
+
+- **Schema (`0011_event_retrieval_items.sql`, `db.py`, `audit.py`).**
+  Adds append-only `retrieval_event_items` (`retrieval_id`, `rank`,
+  `event_id`, `score`, `score_components`, `injected`) with update/delete
+  guards, registers it in `ALL_TABLES`, `WRITABLE_TABLES`, and
+  `mem_authorize`, updates `why_answer` to union `retrieval_items` and
+  `retrieval_event_items` (setting `cited` and `declared_used` when a
+  returned event is cited via `context_event`), and updates `audit.py` so
+  `mem audit check` counts injected items across both tables. Adds no
+  index on `events`, preserving hook deadlines at every size measured for
+  MEM-2.
+- **Strategy (`mcp_server/ranking.py`, `mcp_server/recall.py`).**
+  `run_recall` writes event-returning strategies to
+  `retrieval_event_items` (and records misses when `returned = 0`).
+  `EventTextMatch` (`strategy = "event_text_v1"`) runs a no-index
+  case-insensitive `ILIKE` query over `events` joined to
+  `session_summary`, bounded optionally by `since`, ranking each session's
+  best match by exact-phrase match, message preference, and log-scaled
+  term hits, and fetching `context_window` surrounding events before and
+  after it in chronological order. Excludes `memory_recall`,
+  `memory_write`, placeholders, and thinking blocks; leaves out
+  `tool_call` and `tool_result` unless `include_tools = true` (where they
+  are framed as untrusted data). Defaults `scopes` to `[<project>]` only;
+  other projects require explicit `scopes` or `["*"]`. Every returned
+  event passes `quarantine.screen_text`, blob-spilled content is named by
+  reference rather than inlined, and character budgeting prioritizes each
+  session's best match before surrounding context.
+- **Tool, bridge, attribution, and accounting (`mcp_server/`,
+  `bridge.py`, `capture/attribution.py`, `usefulness/accounting.py`).**
+  Exposes `recall_events` on `MemoryTools`, `mem-mcp`, and `mem bridge`,
+  captures its `retrieval_id` in turn attribution, classifies
+  `recall_events` / `event_*` in usefulness trial accounting, and updates
+  `GLOSSARY.md` with the definition of recall of events.
 

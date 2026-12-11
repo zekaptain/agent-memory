@@ -132,6 +132,7 @@ _LATER_COLUMNS = {
     },
     "capture_observations": {"observation_id", "session_id"},
     "answer_bindings": {"binding_id", "placeholder_event_id", "answer_event_id"},
+    "retrieval_event_items": {"retrieval_id", "event_id", "rank", "injected"},
 }
 _COVERAGE_COLUMNS = {
     "session_summary": {
@@ -401,7 +402,15 @@ def check(source: AuditSource) -> AuditReport:
         if "agent_id" in schema["sessions"]
         else set()
     )
-    _retrieval_findings(source, events, findings, resolved, cli_sessions)
+    _retrieval_findings(
+        source,
+        events,
+        findings,
+        resolved,
+        cli_sessions,
+        has_event_items="retrieval_event_items" in schema,
+        has_injected="injected" in schema.get("retrieval_items", set()),
+    )
     return AuditReport(versions, _ordered(findings), legacy.acceptances)
 
 
@@ -601,14 +610,26 @@ def _retrieval_findings(
     findings: list[Finding],
     resolved: dict[str, str],
     cli_sessions: set[str],
+    *,
+    has_event_items: bool = False,
+    has_injected: bool = True,
 ) -> None:
     items: dict[str, list[Row]] = defaultdict(list)
+    injected_col = ", injected" if has_injected else ""
     for item in _rows(
         source,
         "SELECT retrieval_id::VARCHAR AS retrieval_id, memory_id::VARCHAR AS memory_id, "
-        "rank, status_at_recall FROM retrieval_items",
+        f"rank, status_at_recall{injected_col} FROM retrieval_items",
     ):
         items[item["retrieval_id"]].append(item)
+    event_items: dict[str, list[Row]] = defaultdict(list)
+    if has_event_items:
+        for item in _rows(
+            source,
+            "SELECT retrieval_id::VARCHAR AS retrieval_id, event_id::VARCHAR AS event_id, "
+            "rank, injected FROM retrieval_event_items",
+        ):
+            event_items[item["retrieval_id"]].append(item)
     links: dict[str, list[str]] = defaultdict(list)
     for link in _rows(
         source,
@@ -638,7 +659,10 @@ def _retrieval_findings(
             findings.append(
                 Finding("retrieval_missing_attribution", "retrieval", rid, (sid,), "warning")
             )
-        if retrieval["returned"] != len(items[rid]):
+        shown_count = sum(1 for item in items[rid] if item.get("injected", True)) + sum(
+            1 for item in event_items[rid] if item.get("injected", True)
+        )
+        if retrieval["returned"] != shown_count:
             findings.append(Finding("retrieval_item_count_mismatch", "retrieval", rid))
         for item in items[rid]:
             if item["status_at_recall"] is None:

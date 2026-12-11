@@ -1128,3 +1128,63 @@ def test_mem_bridge_recall_claims_and_sources_op(live_cfg, live_client):
     assert other["ok"] is True
     assert other["result"]["found"] is False
     assert other["result"]["events"] == []
+
+
+def test_bridge_recall_events_op(live_cfg):
+    from agent_memory.capture.pipeline import deliver
+    from agent_memory.capture.record import Record, SessionInfo
+
+    t0 = datetime(2026, 11, 29, 10, 0, tzinfo=UTC)
+    delivery = deliver(
+        live_cfg,
+        [
+            Record(
+                agent_id="oh-my-pi",
+                harness_session_id="bridge-ev-s1",
+                kind="user_msg",
+                ts=t0,
+                source_key="u1",
+                role="user",
+                content="Bridge event lookup sentinel 7742",
+                session=SessionInfo(project="bridge-ev", scope="global"),
+            )
+        ],
+        deadline=10,
+    )
+    assert not delivery.failed_paths
+
+    server = BridgeServer(live_cfg, "oh-my-pi")
+    try:
+        hit = server.handle_line(
+            json.dumps(
+                {
+                    "id": "ev-hit",
+                    "op": "recall_events",
+                    "harness_session_id": "bridge-ev-caller",
+                    "project": "bridge-ev",
+                    "args": {"query": "sentinel 7742", "context_window": 1},
+                }
+            )
+        )
+        assert hit is not None
+        assert hit["ok"] is True
+        assert hit["result"]["strategy"] == "event_text_v1"
+        assert hit["result"]["returned_events"] == 1
+        assert hit["result"]["sessions"][0]["events"][0]["is_match"] is True
+
+        bad = server.handle_line(
+            json.dumps(
+                {
+                    "id": "ev-bad-key",
+                    "op": "recall_events",
+                    "harness_session_id": "bridge-ev-caller",
+                    "project": "bridge-ev",
+                    "args": {"query": "sentinel", "bogus": 1},
+                }
+            )
+        )
+        assert bad is not None
+        assert bad["ok"] is False
+        assert bad["error"]["code"] == "invalid_args"
+    finally:
+        server.close()
