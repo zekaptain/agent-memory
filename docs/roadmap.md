@@ -982,16 +982,14 @@ it names, or out of the tracker.
   "What a terminal and a `SessionStart` hook's stdout showed" in
   [phase-1-spec.md](phase-1-spec.md).
 - MEM-7. `mem` prints a bounded block of active memories for a project
-  and records the retrieval under a strategy of its own. Waiting for a
-  recall-rate check on sessions that actually have memory tools on a
-  populated ledger: MEM-5 found 0 recalls on 0 memories and could not
-  tell which sessions had memory tools attached.
+  and records the retrieval under a strategy of its own. Built (`mem context`,
+  strategy `session_start_v1`).
 - MEM-8. A Droid session is given that block once when it starts, by a
   second hook command that a user opts in to; `mem event` still prints
-  nothing. Waiting for MEM-7, and it needs a record under `docs/adr/`.
-  MEM-6 found that such a block reaches the agent, that the hook runs
-  again at every resume and compaction, and that an import records the
-  block as text of the session.
+  nothing. Built on 2026-12-01 (`mem hooks install --session-start-context`,
+  `mem context --from-hook`, [ADR 0011](adr/0011-session-start-context-hook.md)).
+  Prints only on `startup` and `clear` and fails open under a 2 s deadline.
+  Live transcript check in an interactive Droid session still pending.
 - MEM-9. Admission records, without a model, whether the exact values
   in a rule are in the lines its claims cite. It changes no action.
   Approved and built on 2026-11-25.
