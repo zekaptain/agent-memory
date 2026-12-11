@@ -946,3 +946,140 @@ def test_sources_recall_is_accounted_from_transcript_and_ledger_only(tmp_path: P
     ]
     assert ra.citations.returned_memories_cited_ids == (mem1,)
     assert ra.citations.bound_placeholder_count == 1
+
+
+def test_accounting_tracks_recall_events_operations(tmp_path: Path):
+    from datetime import UTC, datetime
+
+    from agent_memory.capture.pipeline import deliver
+    from agent_memory.capture.record import Record, SessionInfo
+
+    exp_home, task_dir = _make_repo_and_task(tmp_path, project="ev-acct")
+    seeded_home, _mem1, _mem2, _hist_rid = _make_seeded_home_with_history(
+        tmp_path / "seeded-home", "ev-acct"
+    )
+    # Seed a captured event in the memory set before cloning into trial home.
+    seed_cfg = Config(home=seeded_home, port=free_port())
+    seed_srv = MemoryServer(seed_cfg)
+    seed_srv.start()
+    try:
+        ev_deliv = deliver(
+            seed_cfg,
+            [
+                Record(
+                    agent_id="factory-droid",
+                    harness_session_id="hist-ev-sess",
+                    kind="assistant_msg",
+                    ts=datetime(2026, 11, 18, 12, 0, tzinfo=UTC),
+                    source_key="a-hist",
+                    role="assistant",
+                    content="Historical deployment uses bluegreen port 4242.",
+                    session=SessionInfo(project="ev-acct", scope="global"),
+                )
+            ],
+            deadline=10,
+        )
+        assert not ev_deliv.failed_paths
+    finally:
+        seed_srv.stop()
+
+    def recall_events_agent(inv: HarnessInvocation) -> HarnessResult:
+        assert inv.memory_endpoint is not None
+        ep = inv.memory_endpoint
+        tools = MemoryTools(
+            Config(home=ep.home, host=ep.host, port=ep.port),
+            ep.agent_id,
+            project=ep.project,
+        )
+        try:
+            ev_hit = tools.recall_events("bluegreen 4242")
+            assert not ev_hit["degraded"]
+            assert ev_hit["returned_events"] == 1
+            hit_eid = ev_hit["sessions"][0]["best_event_id"]
+            ev_miss = tools.recall_events("no-such-historical-marker")
+            assert not ev_miss["degraded"]
+            assert ev_miss["returned_events"] == 0
+            cite = tools.cite(retrieval_id=str(ev_hit["retrieval_id"]), context_event_ids=[hit_eid])
+            placeholder = str(cite["answer_event_id"])
+        finally:
+            tools.close()
+
+        transcript = _write_jsonl(
+            inv.harness_home / ".factory" / "sessions" / "clone" / "sess-revents.jsonl",
+            [
+                {
+                    "type": "session_start",
+                    "id": "sess-revents",
+                    "timestamp": "2026-11-28T17:00:00Z",
+                    "cwd": str(inv.clone_dir),
+                },
+                _tool_call_msg(
+                    "e1",
+                    "2026-11-28T17:00:01Z",
+                    "call-revents",
+                    "agent-memory___recall_events",
+                    {"query": "bluegreen 4242"},
+                ),
+                _tool_result_msg(
+                    "e2",
+                    "2026-11-28T17:00:02Z",
+                    "call-revents",
+                    json.dumps(
+                        {
+                            "degraded": False,
+                            "retrieval_id": ev_hit["retrieval_id"],
+                            "returned_events": 1,
+                        }
+                    ),
+                ),
+                _tool_call_msg(
+                    "e3",
+                    "2026-11-28T17:00:03Z",
+                    "call-cite",
+                    "agent-memory___cite",
+                    {
+                        "retrieval_id": str(ev_hit["retrieval_id"]),
+                        "context_event_ids": [hit_eid],
+                    },
+                ),
+                _tool_result_msg(
+                    "e4",
+                    "2026-11-28T17:00:04Z",
+                    "call-cite",
+                    json.dumps({"degraded": False, "answer_event_id": placeholder, "links": 2}),
+                ),
+                _assistant_reply_msg("e5", "2026-11-28T17:00:05Z", "Used recalled event 4242."),
+                {"type": "agent_turn_outcome", "turnId": "t-ev", "resultKind": "text"},
+            ],
+        )
+        return HarnessResult(
+            status="completed",
+            last_reply="Used recalled event 4242.",
+            transcript_path=transcript,
+            harness_session_id="sess-revents",
+        )
+
+    rec = run_trial(
+        exp_home,
+        "run-revents",
+        task_dir,
+        TrialConfig(
+            arm="memory",
+            model="local-model",
+            model_base_url="http://127.0.0.1:8080/v1",
+            source_home=seeded_home,
+            trial_id="t-revents",
+        ),
+        adapter=ScriptedHarnessAdapter(recall_events_agent),
+    )
+    assert rec.recall_accounting is not None
+    ra = rec.recall_accounting
+    assert ra.total_recalls == 2
+    assert ra.returned_count == 1
+    assert ra.miss_count == 1
+    assert [(r.operation, r.source, r.outcome, r.strategy) for r in ra.recalls] == [
+        ("recall_events", "transcript_and_ledger", "returned", "event_text_v1"),
+        ("recall_events", "ledger_only", "miss", "event_text_v1"),
+    ]
+    assert ra.citations.context_event_links == 1
+    assert ra.citations.bound_placeholder_count == 1

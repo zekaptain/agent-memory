@@ -30,10 +30,30 @@ CONTEXT = Observed("mem context", "record", "mem_cli_v1")
 CONTEXT_HOOK = Observed("mem context", "hook", "mem_hook_context_v1")
 _HOOK_RETRIEVAL_FOOTER_LEN = len("\nretrieval_id: ") + 36
 SUPPORTED_OPS = frozenset(
-    {"recall", "remember", "cite", "review", "sources", "status", "session_context"}
+    {
+        "recall",
+        "recall_events",
+        "remember",
+        "cite",
+        "review",
+        "sources",
+        "status",
+        "session_context",
+    }
 )
 
 _RECALL_KEYS = frozenset({"query", "scopes", "limit", "types"})
+_RECALL_EVENTS_KEYS = frozenset(
+    {
+        "query",
+        "scopes",
+        "include_tools",
+        "since",
+        "context_window",
+        "max_sessions",
+        "max_chars",
+    }
+)
 _REMEMBER_KEYS = frozenset(
     {
         "content",
@@ -170,6 +190,19 @@ def _dispatch(tools: MemoryTools, op: str, args: Mapping[str, Any]) -> dict[str,
             scopes=_opt_str_list(args, "scopes"),
             limit=_opt_int(args, "limit", DEFAULT_LIMIT),
             types=_opt_str_list(args, "types"),
+        )
+    if op == "recall_events":
+        _check_allowed_keys(args, _RECALL_EVENTS_KEYS, op)
+        return tools.recall_events(
+            query=_req_str(args, "query"),
+            scopes=_opt_str_list(args, "scopes"),
+            include_tools=_opt_bool(args, "include_tools", False),
+            since=_opt_str(args, "since"),
+            context_window=_opt_int(
+                args, "context_window", ranking.EVENT_TEXT_DEFAULT_CONTEXT_WINDOW
+            ),
+            max_sessions=_opt_int(args, "max_sessions", ranking.EVENT_TEXT_DEFAULT_MAX_SESSIONS),
+            max_chars=_opt_int(args, "max_chars", ranking.EVENT_TEXT_DEFAULT_MAX_CHARS),
         )
     if op == "remember":
         _check_allowed_keys(args, _REMEMBER_KEYS, op)
