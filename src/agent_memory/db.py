@@ -17,11 +17,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import duckdb
 
 from .config import Config
+
+if TYPE_CHECKING:
+    from .capture.pipeline import CatchUpResult
 
 # Every table, in foreign-key dependency order.
 ALL_TABLES = (
@@ -412,6 +415,9 @@ def prune_snapshots(export_dir: Path, keep: int) -> list[Path]:
 # the limit, because DuckDB does not count all the process takes: about 1 GiB more at
 # rest, and several times the limit while a client takes a result of millions of rows.
 MEMORY_LIMIT = "10%"
+# Fallback catch-up for Droid transcripts whose SessionEnd hook failed on terminal exit.
+TRANSCRIPT_POLL_SECONDS = 60.0
+TRANSCRIPT_SETTLE_SECONDS = 5.0
 
 
 def _remove_stale_temporary_files(con: duckdb.DuckDBPyConnection) -> int:
@@ -448,11 +454,15 @@ class MemoryServer:
         export_interval_hours: float = 24.0,
         export_keep: int = EXPORT_KEEP,
         memory_limit: str = MEMORY_LIMIT,
+        transcript_poll_seconds: float = TRANSCRIPT_POLL_SECONDS,
+        transcript_settle_seconds: float = TRANSCRIPT_SETTLE_SECONDS,
     ) -> None:
         self.cfg = cfg
         self.export_interval_hours = export_interval_hours
         self.export_keep = export_keep
         self.memory_limit = memory_limit
+        self.transcript_poll_seconds = transcript_poll_seconds
+        self.transcript_settle_seconds = transcript_settle_seconds
         self.removed_temporary_bytes = 0
         self.con: duckdb.DuckDBPyConnection | None = None
 
@@ -497,15 +507,35 @@ class MemoryServer:
             raise AgentMemoryError("Server is not running.")
         return export_snapshot(self.con, self.cfg.export_dir.resolve(), keep=self.export_keep)
 
+    def catch_up_transcripts(
+        self,
+        *,
+        seen_stats: dict[tuple[str, str], tuple[int, int]] | None = None,
+        stop: threading.Event | None = None,
+    ) -> CatchUpResult:
+        if self.con is None:
+            raise AgentMemoryError("Server is not running.")
+        from .capture.pipeline import catch_up_transcripts
+
+        return catch_up_transcripts(
+            self.cfg,
+            con=self.con,
+            settle_seconds=self.transcript_settle_seconds,
+            seen_stats=seen_stats,
+            stop=stop,
+        )
+
     def serve_forever(
         self,
         stop: threading.Event,
         on_export: Callable[[Path], None] | None = None,
         on_error: Callable[[str, Exception], None] | None = None,
+        on_catch_up: Callable[[CatchUpResult], None] | None = None,
         poll_seconds: float = 1.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        """Block until `stop` is set, applying due corrections and exporting on schedule.
+        """Block until `stop` is set, applying due corrections, catching up stale Droid
+        transcripts, and exporting on schedule.
 
         An export is due when the newest snapshot is as old as the interval: at the first
         turn on a home that has none or an old one, so a server that is restarted every
@@ -513,12 +543,18 @@ class MemoryServer:
         machine sleeps, and counted by it a laptop's server exported days apart.
 
         A failed step (a full disk, a busy ledger) is reported through on_error with the
-        step's name and tried again: maintenance at its next turn, an export after
-        EXPORT_RETRY_SECONDS or the interval, whichever is shorter. It must not take the
-        server down.
+        step's name and tried again: maintenance at its next turn, transcript catch-up at
+        its next poll interval, and an export after EXPORT_RETRY_SECONDS or the interval,
+        whichever is shorter. It must not take the server down.
         """
         interval = self.export_interval_hours * 3600
-        export_at = self._first_export_at(interval, clock()) if interval > 0 else None
+        watch_transcripts = self.transcript_poll_seconds > 0
+        start_now = (
+            clock() if (interval > 0 or (watch_transcripts and self.con is not None)) else 0.0
+        )
+        export_at = self._first_export_at(interval, start_now) if interval > 0 else None
+        catch_up_at = start_now if (watch_transcripts and self.con is not None) else None
+        seen_stats: dict[tuple[str, str], tuple[int, int]] = {}
         from .lifecycle import maintain_corrections
 
         while not stop.wait(poll_seconds):
@@ -528,7 +564,19 @@ class MemoryServer:
                 except Exception as exc:
                     if on_error:
                         on_error("correction maintenance", exc)
-            if export_at is not None and clock() >= export_at:
+            need_clock = export_at is not None or (self.con is not None and catch_up_at is not None)
+            now_val = clock() if need_clock else 0.0
+            if self.con is not None and catch_up_at is not None and now_val >= catch_up_at:
+                try:
+                    caught = self.catch_up_transcripts(seen_stats=seen_stats, stop=stop)
+                except Exception as exc:
+                    if on_error:
+                        on_error("transcript catch-up", exc)
+                else:
+                    if on_catch_up:
+                        on_catch_up(caught)
+                catch_up_at = now_val + self.transcript_poll_seconds
+            if export_at is not None and now_val >= export_at:
                 try:
                     path = self.export()
                 except Exception as exc:

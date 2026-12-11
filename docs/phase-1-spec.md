@@ -303,6 +303,7 @@ mem records [--spool-only]   # capture records on stdin, one object per line
 mem ingest --harness droid --transcript PATH [--since-key KEY] [--include-thinking]
            [--spool-only]
 mem ingest --spool [--purge-done DAYS]
+mem ingest --catch-up        # import unread tails of recorded Droid transcripts
 mem spool  status            # files, lines, oldest record per agent: pending and rejected
 mem spool  retry             # return rejected records to the spool
 mem hooks  install   [--file PATH] [--mem PATH] [--keep-raw] [--record-pre-tool]
@@ -2451,3 +2452,38 @@ memory provenance without opening arbitrary raw-event reads (MEM-45).
   `sources` in `_RECALL_OPERATIONS` and classifies `memory_sources_v1`
   ledger-only retrievals as `operation = "sources"`.
 
+### Fallback tail catch-up for Droid transcripts (2026-12-10)
+
+Triage decision for MEM-30: when Droid exits in a terminal, every
+`SessionEnd` hook command fails with exit code 1 before `mem event` can
+run, and no Droid release note through 1.30.0 fixes that behavior.
+Rather than wait for an upstream fix while leaving the last turn's
+outcome unread on disk, `mem` imports unread tails of recorded Droid
+transcripts directly.
+
+- **Discovery and freshness (`capture/pipeline.py:catch_up_transcripts`).**
+  Queries `sessions` and `capture_observations` (never `events`) for
+  captured `factory-droid` sessions with a recorded `transcript_path`
+  and their latest `transcript_import` observation (`cursor_end`,
+  `range_end`, `recorded_at`). A `.jsonl` transcript on disk is due when
+  it has never been imported, its `mtime` is newer than its latest
+  `transcript_import.recorded_at`, or its `mtime` is within a 2 s
+  coarse-clock tie-breaker window and the file has non-empty lines past
+  `range_end`.
+- **Incremental import and bounds.** Re-checks `last_import_end` on the
+  live client before reading, calls
+  `DroidAdapter.from_transcript(path, since_key=..., since_line=...)`,
+  and writes through the normal `Writer` + redaction + blob +
+  `spool/failed/` rejection path. An in-memory `(st_mtime_ns, st_size)`
+  watermark prevents re-parsing files whose trailing lines produce no
+  records (such as `todo_state` or hook-run entries), and a 5 s settle
+  window in `mem serve` avoids racing an active hook or partial write.
+- **Entry points.** `mem serve` runs the catch-up pass periodically
+  (`--transcript-poll-seconds`, default `60`, `0` disables), querying
+  candidates on its own connection and opening a Quack client only when
+  at least one transcript is due. `mem ingest --catch-up` runs the same
+  pass on demand with no settle delay.
+- **No synthetic `session_end`.** Fallback catch-up imports the unread
+  `agent_turn_outcome` and trailing entries so the judge closes the turn
+  with `closed_by = "outcome"`, but does not fabricate a `session_end`
+  event; a `session_end` event still comes only from a `SessionEnd` hook.
