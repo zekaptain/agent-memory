@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from agent_memory.capture.spool import Spool
+from agent_memory.hooks import runs_context, runs_event, runs_hook
 from agent_memory.smoke import free_port
 from tests.test_cli import Mem
 
@@ -65,6 +66,12 @@ def capture(mem: Mem, *flags: str) -> str:
     """The command `mem hooks install` writes for this home and port."""
     words = [str(THIS_MEM), "--home", str(mem.home), "--port", str(mem.port)]
     return shlex.join([*words, "event", "--harness", "droid", *flags])
+
+
+def context_cmd(mem: Mem, *flags: str) -> str:
+    """The command `mem hooks install --session-start-context` writes for this home and port."""
+    words = [str(THIS_MEM), "--home", str(mem.home), "--port", str(mem.port)]
+    return shlex.join([*words, "context", "--from-hook", "--agent", "factory-droid", *flags])
 
 
 def read(path: Path) -> dict:
@@ -531,3 +538,137 @@ def test_the_installed_command_runs_as_a_hook(down_cfg, hooks_file, capsys, monk
     )
     assert (ran.returncode, ran.stdout) == (0, "")
     assert Spool(down_cfg.spool_dir).status()[0].lines == 1
+
+
+def test_session_start_context_is_opt_in_and_converges_cleanly(mem, hooks_file):
+    # Without --session-start-context, install only writes capture hooks; status says off (exit 0).
+    hooks_file.write_text(json.dumps(theirs()))
+    assert mem("hooks", "install", "--file", str(hooks_file))[0] == 0
+    code, out, _ = mem("hooks", "status", "--file", str(hooks_file))
+    assert code == 0
+    lines = {line.split()[0]: line for line in out.splitlines() if line.startswith("  ")}
+    assert "off" in lines["SessionStart(context)"]
+
+    # Budget flags without --session-start-context are rejected without changing the file.
+    before = hooks_file.read_bytes()
+    code, _, err = mem("hooks", "install", "--context-max-chars", "1200", "--file", str(hooks_file))
+    assert code == 1
+    assert "--session-start-context" in err
+    assert hooks_file.read_bytes() == before
+
+    # Opting in adds a second SessionStart command beside capture and preserves existing hooks.
+    code, out, _ = mem("hooks", "install", "--session-start-context", "--file", str(hooks_file))
+    assert code == 0
+    found = read(hooks_file)
+    assert found["SessionStart"] == [
+        *theirs()["SessionStart"],
+        hook(capture(mem)),
+        hook(context_cmd(mem)),
+    ]
+    assert found["Stop"] == [hook(capture(mem))]
+    assert context_cmd(mem) in out
+
+    # Status reports SessionStart(context) installed and exits 0; re-installing is idempotent.
+    code, out, _ = mem("hooks", "status", "--file", str(hooks_file))
+    assert code == 0
+    lines = {line.split()[0]: line for line in out.splitlines() if line.startswith("  ")}
+    assert "installed" in lines["SessionStart(context)"]
+    first, ino = hooks_file.read_bytes(), hooks_file.stat().st_ino
+    assert mem("hooks", "install", "--session-start-context", "--file", str(hooks_file))[0] == 0
+    assert (hooks_file.read_bytes(), hooks_file.stat().st_ino) == (first, ino)
+
+    # Custom budgets are emitted as trailing flags and pass status.
+    code, _, _ = mem(
+        "hooks",
+        "install",
+        "--session-start-context",
+        "--context-max-chars",
+        "1200",
+        "--context-max-items",
+        "5",
+        "--file",
+        str(hooks_file),
+    )
+    assert code == 0
+    assert read(hooks_file)["SessionStart"][-1] == hook(
+        context_cmd(mem, "--max-chars", "1200", "--max-items", "5")
+    )
+    assert mem("hooks", "status", "--file", str(hooks_file))[0] == 0
+
+    # Re-running install WITHOUT --session-start-context removes the context hook, keeps capture.
+    code, out, _ = mem("hooks", "install", "--file", str(hooks_file))
+    assert code == 0
+    assert "took mem context out" in out
+    assert read(hooks_file)["SessionStart"] == [*theirs()["SessionStart"], hook(capture(mem))]
+    assert mem("hooks", "status", "--file", str(hooks_file))[0] == 0
+
+
+def test_uninstall_removes_both_capture_and_context_and_keeps_longer_commands(mem, hooks_file):
+    longer_ctx = "mem context --from-hook || true"
+    hooks_file.write_text(
+        json.dumps({"SessionStart": [*theirs()["SessionStart"], hook(longer_ctx)]})
+    )
+    assert mem("hooks", "install", "--session-start-context", "--file", str(hooks_file))[0] == 0
+    assert len(read(hooks_file)["SessionStart"]) == 4
+
+    code, out, err = mem("hooks", "uninstall", "--file", str(hooks_file))
+    assert code == 0
+    assert f"{len(EVENTS) + 1} hooks" in out
+    assert longer_ctx in err
+    assert read(hooks_file) == {"SessionStart": [*theirs()["SessionStart"], hook(longer_ctx)]}
+
+
+def test_status_detects_broken_or_misplaced_context_hooks(mem, hooks_file):
+    assert mem("hooks", "install", "--session-start-context", "--file", str(hooks_file))[0] == 0
+
+    # Wrong port/home -> differs, exits 1.
+    moved = Mem(home=mem.home, port=mem.port + 1, capsys=mem.capsys)
+    code, out, _ = moved("hooks", "status", "--file", str(hooks_file))
+    assert code == 1
+    lines = {line.split()[0]: line for line in out.splitlines() if line.startswith("  ")}
+    assert "differs" in lines["SessionStart(context)"]
+
+    # Missing --from-hook or unexpected trailing flag -> differs, exits 1.
+    bad_flags = read(hooks_file)
+    bad_flags["SessionStart"][-1] = hook(context_cmd(mem) + " --bogus")
+    hooks_file.write_text(json.dumps(bad_flags))
+    code, out, _ = mem("hooks", "status", "--file", str(hooks_file))
+    assert code == 1
+    lines = {line.split()[0]: line for line in out.splitlines() if line.startswith("  ")}
+    assert "differs" in lines["SessionStart(context)"]
+
+    # Repeated at SessionStart -> repeated 2 times, exits 1.
+    repeated = read(hooks_file)
+    repeated["SessionStart"] = [
+        hook(capture(mem)),
+        hook(context_cmd(mem)),
+        hook(context_cmd(mem)),
+    ]
+    hooks_file.write_text(json.dumps(repeated))
+    code, out, _ = mem("hooks", "status", "--file", str(hooks_file))
+    assert code == 1
+    lines = {line.split()[0]: line for line in out.splitlines() if line.startswith("  ")}
+    assert "repeated 2 times" in lines["SessionStart(context)"]
+
+    # Placed on a non-SessionStart event -> not needed, exits 1; install cleans it up.
+    misplaced = {event: [hook(capture(mem))] for event in EVENTS}
+    misplaced["Stop"].append(hook(context_cmd(mem)))
+    hooks_file.write_text(json.dumps(misplaced))
+    code, out, _ = mem("hooks", "status", "--file", str(hooks_file))
+    assert code == 1
+    lines = {line.split()[0]: line for line in out.splitlines() if line.startswith("  ")}
+    assert "not needed" in lines["Stop(context)"]
+    assert mem("hooks", "install", "--session-start-context", "--file", str(hooks_file))[0] == 0
+    assert mem("hooks", "status", "--file", str(hooks_file))[0] == 0
+
+
+def test_runs_event_context_and_hook_helpers():
+    assert runs_event(["--home", "/h", "--port", "9494", "event", "--harness", "droid"])
+    assert not runs_event(["--home", "event", "status"])
+    assert runs_context(["--home", "/h", "context", "--from-hook", "--bogus"])
+    assert runs_context(["--home", "/h", "context", "--from-hook", "--bogus"], from_hook=True)
+    assert not runs_context(["--home", "/h", "context", "--bogus"], from_hook=True)
+    assert runs_hook(["--home", "/h", "context", "--from-hook", "--bogus"])
+    assert runs_hook(["event", "--bogus"])
+    assert not runs_hook(["context", "--bogus"])
+    assert not runs_hook(["--home", "context", "status"])

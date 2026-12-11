@@ -37,11 +37,12 @@ unless they start with `docs/` or `tests/`.
   The hook events to install at come from the adapter
   (`DroidAdapter.hook_events`); do not list them a second time.
 - Droid's hooks file is its user's. `mem hooks` changes only a hook
-  whose whole command is `mem ... event ...`. Every other hook stays as
-  it is and where it is, also one that runs `mem event` inside a longer
-  command. The file is written in one step, and one that is not in
-  Droid's format is refused. Test `mem hooks` with `--file` in a
-  temporary directory, never against `~/.factory/hooks.json`.
+  whose whole command is `mem ... event ...` or (when opt-in session-start
+  context injection is enabled) `mem ... context --from-hook ...`. Every
+  other hook stays as it is and where it is, also one that runs `mem event`
+  or `mem context` inside a longer command. The file is written in one step,
+  and one that is not in Droid's format is refused. Test `mem hooks` with
+  `--file` in a temporary directory, never against `~/.factory/hooks.json`.
 - For omp (`adapters/omp/`), the TypeScript extension runs inside omp's
   embedded Bun runtime with zero external npm dependencies and cannot
   import `@oh-my-pi/*` at runtime. Keep redaction, ids, spool, and

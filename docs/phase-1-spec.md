@@ -2466,6 +2466,70 @@ memory provenance without opening arbitrary raw-event reads (MEM-45).
   `sources` in `_RECALL_OPERATIONS` and classifies `memory_sources_v1`
   ledger-only retrievals as `operation = "sources"`.
 
+### Opt-in Droid `SessionStart` context hook (2026-12-01)
+
+`mem hooks` and `mem context` support opt-in session-start memory
+injection for Droid as a second command at `SessionStart` beside capture
+(MEM-8; see [ADR 0011](adr/0011-session-start-context-hook.md)).
+
+- **Opt-in installation (`hooks.py`).** `mem hooks install` installs
+  only `mem event` by default. Passing `--session-start-context` (with
+  optional `--context-max-chars` and `--context-max-items`) installs a
+  second command at `SessionStart` only:
+  `<mem> --home <home> --port <port> context --from-hook --agent factory-droid`.
+  `mem event` is unchanged and still prints nothing on stdout.
+  `mem hooks status` reports `SessionStart(context)` (`off`, `installed`,
+  `differs`, or `repeated N times`), and `mem hooks uninstall` removes
+  both managed `mem event` and `mem context` commands while preserving
+  all other hooks (including longer commands wrapping `mem`).
+- **Start filtering and fail-open hook execution (`bridge.py`, `cli.py`).**
+  `mem context --from-hook` reads the Droid `SessionStart` JSON payload
+  from stdin and prints the bounded block only when `hook_event_name` is
+  `SessionStart` and `source` is `startup` or `clear`. On `resume`,
+  `compact`, invalid input, an unreachable server, or timeout past
+  `AGENT_MEMORY_DEADLINE` (default 2 s), it prints nothing on stdout,
+  records no retrieval when skipped, and exits 0. `main()` maps Typer
+  usage exit code 2 to 1 for `mem context --from-hook` (via `runs_hook`)
+  so it never blocks Droid.
+- **Provenance.** The retrieval runs through `run_recall` with strategy
+  `session_start_v1` in the same deterministic `factory-droid` ledger
+  session (`harness_session_id = session_id`, `project = project_of(cwd)`),
+  reserves 51 characters of `max_chars` for `\nretrieval_id: <uuid>`,
+  and stays strictly within `max_chars` so replies can cite the injected
+  memories and `why_answer` records them.
+- **Not yet checked in a live interactive Droid session:** running
+  `droid` with `--session-start-context` installed and verifying the
+  resulting `hook-context-*-SessionStart` transcript entry end to end
+  (Droid CLI requires an interactive session or an external model call).
+
+### Dry-run re-check of active memories against source events (2026-12-01)
+
+`mem recheck` (`src/agent_memory/recheck.py`) checks active memories that
+name `memory_sources` rows against their recorded source evidence in a
+read-only dry run (MEM-10).
+
+- **Recorded recall and filtering.** Reads active memories that name at
+  least one source event through `run_recall` with strategy
+  `recheck_active_sources_v1` (ADR 0007), recording a `memory_recall`
+  event, `retrievals` row, and `retrieval_items` (misses included).
+  Reports how many active memories in the requested scopes were passed
+  over for naming no source events. Writes no `memories` or
+  `memory_actions` rows.
+- **Bounded, resumable model calls.** Reads blob-backed source events
+  within `--max-chars` (default `16000`), screens source text through
+  `quarantine.screen_text`, frames `tool_call`/`tool_result` events as
+  untrusted data, and evaluates up to `--limit` (default `20`) unchecked
+  memories using `judge.questions`'s `grounded` and `faithful` criteria
+  (per claim when claims are present) through `model_call.call`. Defaults
+  to local Ollama and enforces `endpoints.require_egress`
+  (`AGENT_MEMORY_JUDGE_ALLOW_REMOTE=1`) for hosted servers. Completed
+  items append one by one to `--state` (default
+  `<home>/recheck/dry-run.jsonl`) keyed by
+  `(memory_id, recheck_version, model, sources_digest)` so interrupted
+  runs resume and failed items retry. Prints text or `--json` reports
+  with unsupported/unanswered memories, cited source excerpts, reasons,
+  latency, and cost.
+
 ### Recall events by text (2026-12-01)
 
 `recall_events` lets an agent search past captured user messages and
