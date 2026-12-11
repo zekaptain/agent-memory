@@ -223,11 +223,15 @@ _Avoid_: Waiting (bare, which is said of records in the spool), review queue, un
 ### Recall and audit
 
 **Recall**:
-An agent's request to be shown memories. Asking with a query, walking relations out from an entity, and listing every relation in a scope are all recalls.
+An agent's request to be shown memories or past events. Asking with a query, walking relations out from an entity, listing every relation in a scope, expanding a memory's source events, and recalling past events by text are all recalls, and each is recorded on the same retrieval path.
 _Avoid_: Search, lookup, graph traversal (a walk is a recall with its own strategy)
 
+**Recall of events**:
+A recall that matches text over captured events rather than curated memories, returning user messages and replies grouped by session around the best match (with tool calls and results included only when asked for). It records a retrieval under its own strategy and one retrieval item per event returned, so an agent can cite a returned event just as it cites a memory.
+_Avoid_: Event search, transcript grep, raw log lookup
+
 **Strategy**:
-The way one recall chooses and orders memories: by matching the query's text, by importance when there is no query, by distance from an entity, or by listing every relation.
+The way one recall chooses and orders what it returns: by matching the query's text over memories or over captured events, by importance when there is no query, by distance from an entity, by listing every relation, or by expanding a memory's source events.
 _Avoid_: Ranking, algorithm, search mode
 
 **Retrieval**:
@@ -235,7 +239,7 @@ The ledger's record of one recall: what was asked, how it was ranked, and what c
 _Avoid_: Search result, recall log
 
 **Retrieval item**:
-One memory returned in a retrieval, with its rank, its score, and its status at that moment.
+One memory (in `retrieval_items`) or one event (in `retrieval_event_items`) returned in a retrieval, with its rank and score, and, for a memory, its status at that moment.
 _Avoid_: Hit, result
 
 **Miss**:
@@ -243,7 +247,7 @@ A retrieval that returned nothing. It is recorded like any other retrieval.
 _Avoid_: Empty result
 
 **Citation**:
-An agent's declaration of which retrieval, memories, or other context a reply used.
+An agent's declaration of which retrieval, memories, or events a reply used.
 _Avoid_: Reference, link
 
 **Placeholder**:
@@ -259,7 +263,7 @@ The record that a placeholder turned out to be a particular captured reply. A la
 _Avoid_: Answer binding (kept only in stored names), link, match
 
 **Provenance**:
-The chain from a reply back to what the agent was shown and where that came from: its citations, the retrievals behind them, the memories returned, and the events those memories were written from.
+The chain from a reply back to what the agent was shown and where that came from: its citations, the retrievals behind them, the memories or events returned, and the events any returned memories were written from.
 _Avoid_: Lineage, audit trail, authorship (who wrote a message is its author)
 
 ### Relation graph

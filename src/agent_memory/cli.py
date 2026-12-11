@@ -37,9 +37,10 @@ from .db import (
 )
 from .extension import extension_app
 from .graph.cli import graph_app
-from .hooks import hooks_app, runs_event
+from .hooks import hooks_app, runs_hook
 from .judge.cli import judge_app
 from .mcp_server.tools import ToolError
+from .recheck import register as register_recheck
 from .review import review_app
 from .usefulness.cli import usefulness_app
 
@@ -557,9 +558,16 @@ def context(
         ),
     ] = 12,
     agent: Annotated[
-        str,
-        typer.Option("--agent", help="Agent recorded as the actor of this recall."),
-    ] = "human",
+        str | None,
+        typer.Option(
+            "--agent",
+            help=(
+                "Agent recorded as the actor of this recall. "
+                "Defaults to factory-droid with --from-hook, otherwise human."
+            ),
+            show_default=False,
+        ),
+    ] = None,
     session: Annotated[
         str | None,
         typer.Option(
@@ -568,15 +576,34 @@ def context(
             show_default=False,
         ),
     ] = None,
+    from_hook: Annotated[
+        bool,
+        typer.Option(
+            "--from-hook",
+            help=(
+                "Read a Droid SessionStart hook payload on stdin and print context "
+                "only on startup or clear."
+            ),
+        ),
+    ] = False,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Print the full JSON session_context result object."),
     ] = False,
 ) -> None:
     """Print a bounded block of active memories for session start, and record the retrieval."""
-    from .bridge import run_context
+    from .bridge import run_context, run_context_hook
 
     cfg = command_config(ctx)
+    if from_hook:
+        run_context_hook(
+            cfg,
+            scopes=scope,
+            max_items=max_items,
+            max_chars=max_chars,
+            agent_id=agent or "factory-droid",
+        )
+        return
     run_context(
         cfg,
         project=project,
@@ -584,7 +611,7 @@ def context(
         scopes=scope,
         max_chars=max_chars,
         max_items=max_items,
-        agent_id=agent,
+        agent_id=agent or "human",
         harness_session_id=session,
         as_json=as_json,
     )
@@ -665,6 +692,7 @@ app.add_typer(review_app, name="review")
 app.add_typer(hooks_app, name="hooks")
 app.add_typer(extension_app, name="extension")
 app.add_typer(usefulness_app, name="usefulness")
+register_recheck(app)
 
 
 @spool_app.command("status")
@@ -731,7 +759,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if exc.code is None or isinstance(exc.code, int):
             code = exc.code or 0
             # A usage error exits 2, which a harness reads from a hook as "block the agent".
-            return 1 if code == 2 and runs_event(args) else code
+            return 1 if code == 2 and runs_hook(args) else code
         print(exc.code, file=sys.stderr)
         return 1
     except (AgentMemoryError, ConfigError, ToolError) as exc:
