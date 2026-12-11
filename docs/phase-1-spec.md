@@ -2451,3 +2451,31 @@ memory provenance without opening arbitrary raw-event reads (MEM-45).
   `sources` in `_RECALL_OPERATIONS` and classifies `memory_sources_v1`
   ledger-only retrievals as `operation = "sources"`.
 
+### Dry-run re-check of active memories against source events (2026-12-01)
+
+`mem recheck` (`src/agent_memory/recheck.py`) checks active memories that
+name `memory_sources` rows against their recorded source evidence in a
+read-only dry run (MEM-10).
+
+- **Recorded recall and filtering.** Reads active memories that name at
+  least one source event through `run_recall` with strategy
+  `recheck_active_sources_v1` (ADR 0007), recording a `memory_recall`
+  event, `retrievals` row, and `retrieval_items` (misses included).
+  Reports how many active memories in the requested scopes were passed
+  over for naming no source events. Writes no `memories` or
+  `memory_actions` rows.
+- **Bounded, resumable model calls.** Reads blob-backed source events
+  within `--max-chars` (default `16000`), screens source text through
+  `quarantine.screen_text`, frames `tool_call`/`tool_result` events as
+  untrusted data, and evaluates up to `--limit` (default `20`) unchecked
+  memories using `judge.questions`'s `grounded` and `faithful` criteria
+  (per claim when claims are present) through `model_call.call`. Defaults
+  to local Ollama and enforces `endpoints.require_egress`
+  (`AGENT_MEMORY_JUDGE_ALLOW_REMOTE=1`) for hosted servers. Completed
+  items append one by one to `--state` (default
+  `<home>/recheck/dry-run.jsonl`) keyed by
+  `(memory_id, recheck_version, model, sources_digest)` so interrupted
+  runs resume and failed items retry. Prints text or `--json` reports
+  with unsupported/unanswered memories, cited source excerpts, reasons,
+  latency, and cost.
+

@@ -35,7 +35,7 @@ def test_version_and_help(mem):
     assert (code, out.strip()) == (0, "agent-memory 0.1.0")
     code, out, _ = mem("--help")
     assert code == 0
-    for command in ("init", "migrate", "serve", "sql", "export", "smoke"):
+    for command in ("init", "migrate", "serve", "sql", "export", "smoke", "recheck"):
         assert command in out
 
 

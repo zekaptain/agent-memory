@@ -997,9 +997,12 @@ it names, or out of the tracker.
   Approved and built on 2026-11-25.
 - MEM-10. A dry run reads active memories against their source events
   with a local model, and writes no memory and no review action.
-  Waiting for a count: how many active memories in the production home
-  name source events. Checked on 2026-11-25: 0 (the production home
-  holds 0 memories).
+  Built on 2026-12-01 (`mem recheck`, strategy `recheck_active_sources_v1`):
+  reads active memories naming `memory_sources` via `run_recall`, reports
+  how many active memories were passed over for naming none, calls
+  `model_call.call` with the judge's `grounded`/`faithful` questions,
+  bounds memory count and per-call evidence characters, resumes via
+  append-only JSONL state, and writes no memories or review actions.
 - MEM-11. That re-check records a confirmation, or a flag for a human.
   It never approves, retires, or accepts. Waiting for what the dry run
   of MEM-10 finds. Decided at triage: a memory the re-check finds
