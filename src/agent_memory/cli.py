@@ -18,13 +18,22 @@ import typer
 from . import __version__, audit
 from .adapters import HARNESS_NAMES, UnsupportedTranscript, get_adapter
 from .admission.cli import admit_app
-from .capture.pipeline import IMPORT_DEADLINE, Delivery, catch_up, deliver, replay_spool
+from .capture.pipeline import (
+    IMPORT_DEADLINE,
+    CatchUpResult,
+    Delivery,
+    catch_up,
+    catch_up_transcripts,
+    deliver,
+    replay_spool,
+)
 from .capture.spool import DONE_KEEP_DAYS, Spool
 from .capture.stream import RecordStream
 from .config import Config, ConfigError, RootOptions, command_config
 from .db import (
     EXPORT_KEEP,
     MEMORY_LIMIT,
+    TRANSCRIPT_POLL_SECONDS,
     AgentMemoryError,
     MemoryClient,
     MemoryServer,
@@ -143,6 +152,14 @@ def serve(
             "or a share of the machine's such as 10%."
         ),
     ] = MEMORY_LIMIT,
+    transcript_poll_seconds: Annotated[
+        float,
+        typer.Option(
+            min=0,
+            help="Check recorded Droid transcripts for unread tails every this many seconds; "
+            "0 disables.",
+        ),
+    ] = TRANSCRIPT_POLL_SECONDS,
 ) -> None:
     """Serve the database to local clients over Quack until interrupted."""
     cfg = command_config(ctx)
@@ -151,6 +168,7 @@ def serve(
         export_interval_hours=export_interval_hours,
         export_keep=export_keep,
         memory_limit=memory_limit,
+        transcript_poll_seconds=transcript_poll_seconds,
     )
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -168,6 +186,7 @@ def serve(
         server.serve_forever(
             stop,
             on_export=lambda path: print(f"exported {path}", flush=True),
+            on_catch_up=_report_catch_up,
             on_error=lambda step, exc: print(f"{step} failed: {exc}", file=sys.stderr, flush=True),
         )
     finally:
@@ -275,6 +294,24 @@ def smoke(
 
 HARNESS_HELP = "Which harness produced the input: " + " or ".join(HARNESS_NAMES) + "."
 REASONS_SHOWN = 5
+
+
+def _report_catch_up(result: CatchUpResult) -> None:
+    if result.imported:
+        print(
+            f"transcript catch-up: {result.imported} session(s), {result.events} event(s) "
+            f"inserted, {result.skipped} already present",
+            flush=True,
+        )
+    if result.failed_records:
+        kept = ", ".join(str(p) for p in result.failed_paths)
+        print(
+            f"transcript catch-up: {result.failed_records} record(s) rejected, kept in {kept}",
+            file=sys.stderr,
+            flush=True,
+        )
+    for error in result.errors:
+        print(f"transcript catch-up: {error}", file=sys.stderr, flush=True)
 
 
 def _drain_spool(cfg: Config) -> None:
@@ -448,6 +485,13 @@ def ingest(
     spool: Annotated[
         bool, typer.Option("--spool", help="Replay pending spool files instead.")
     ] = False,
+    catch_up_stale: Annotated[
+        bool,
+        typer.Option(
+            "--catch-up",
+            help="Import unread tails of recorded Droid transcripts newer than their last import.",
+        ),
+    ] = False,
     since_key: Annotated[
         str | None,
         typer.Option(help="Skip transcript entries up to and including this message id."),
@@ -463,10 +507,11 @@ def ingest(
         typer.Option(help="With --spool, delete replayed files older than this many days."),
     ] = DONE_KEEP_DAYS,
 ) -> None:
-    """Import a transcript, or replay the spool. Exits 0 once the records are kept anywhere."""
+    """Import a transcript, replay the spool, or catch up stale Droid transcripts."""
     cfg = command_config(ctx)
-    if spool == (transcript is not None):
-        raise typer.BadParameter("pass exactly one of --transcript PATH or --spool")
+    modes = int(spool) + int(catch_up_stale) + int(transcript is not None)
+    if modes != 1:
+        raise typer.BadParameter("pass exactly one of --transcript PATH, --spool, or --catch-up")
     if spool:
         result = replay_spool(cfg, purge_done_days=purge_done)
         print(
@@ -479,6 +524,18 @@ def ingest(
             print(f"  failed lines kept in {path}", file=sys.stderr)
         if result.purged:
             print(f"purged {result.purged} replayed file(s)")
+        return
+    if catch_up_stale:
+        caught = catch_up_transcripts(cfg)
+        print(
+            f"catch-up: {caught.checked} session(s) checked, {caught.imported} imported, "
+            f"{caught.events} event(s) inserted, {caught.skipped} already present"
+        )
+        if caught.failed_records:
+            kept = ", ".join(str(p) for p in caught.failed_paths)
+            print(f"  {caught.failed_records} record(s) rejected, kept in {kept}", file=sys.stderr)
+        for error in caught.errors:
+            print(f"  {error}", file=sys.stderr)
         return
     if transcript is None or harness is None:
         raise typer.BadParameter("--transcript needs --harness")

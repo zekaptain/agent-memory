@@ -640,6 +640,14 @@ def test_ingest_argument_validation(live_mem, tmp_path):
         "ingest", "--harness", "droid", "--transcript", str(tmp_path / "missing.jsonl")
     )
     assert code == 2
+    code, _, err = live_mem("ingest", "--spool", "--catch-up")
+    assert code == 2
+    assert "exactly one" in err
+    code, _, err = live_mem(
+        "ingest", "--catch-up", "--harness", "droid", "--transcript", str(transcript)
+    )
+    assert code == 2
+    assert "exactly one" in err
     # A transcript has no hook payload to keep, and a spooled record says what it kept.
     for args in (("--spool",), ("--harness", "droid", "--transcript", str(transcript))):
         code, _, err = live_mem("ingest", *args, "--keep-raw")
@@ -792,3 +800,214 @@ def test_serve_says_what_it_removed_of_an_earlier_servers_temporary_files(
     code, out, err = serve_then_stop(down_mem, monkeypatch)
     assert code == 0, err
     assert "temporary files" not in out
+
+
+def test_serve_sets_transcript_poll_interval_unless_told_otherwise(down_mem, monkeypatch):
+    import agent_memory.cli as cli
+
+    polled: list[float] = []
+    monkeypatch.setattr(
+        MemoryServer,
+        "serve_forever",
+        lambda self, stop, **kwargs: polled.append(self.transcript_poll_seconds),
+    )
+    monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
+    assert down_mem("serve")[0] == 0
+    assert down_mem("serve", "--transcript-poll-seconds", "0")[0] == 0
+    assert down_mem("serve", "--transcript-poll-seconds", "15")[0] == 0
+    assert polled == [60.0, 0.0, 15.0]
+
+
+def test_ingest_catch_up_imports_unread_tail_when_session_end_never_ran(
+    live_mem, live_client, tmp_path, monkeypatch
+):
+    """When Droid exits in a terminal and SessionEnd fails, fallback catch-up imports the
+    final turn's outcome and trailing notice without fabricating a session_end event."""
+    from datetime import timedelta
+
+    from agent_memory.judge.triggers import fetch_turn_events, segment_turns
+
+    base_ts = now()
+    prompt_ts = (base_ts + timedelta(seconds=1)).isoformat()
+    reply_ts = (base_ts + timedelta(seconds=2)).isoformat()
+    notice_ts = (base_ts + timedelta(seconds=5)).isoformat()
+    turn1_no_outcome = [
+        {
+            "type": "message",
+            "id": "p1",
+            "timestamp": prompt_ts,
+            "message": {"role": "user", "content": [{"type": "text", "text": "Prompt 1."}]},
+        },
+        {
+            "type": "message",
+            "id": "r1",
+            "timestamp": reply_ts,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Reply 1."}]},
+        },
+    ]
+    turn1_complete = [
+        *turn1_no_outcome,
+        {
+            "type": "agent_turn_outcome",
+            "turnId": "p1",
+            "reason": "completed",
+            "resultKind": "text",
+        },
+    ]
+
+    path = write_transcript(tmp_path / "terminal-exit.jsonl", turn1_no_outcome)
+    feed(monkeypatch, droid_hook(path, "SessionStart", source="startup"))
+    assert live_mem("event", "--harness", "droid") == (0, "", "")
+    feed(monkeypatch, droid_hook(path, "UserPromptSubmit", prompt="Prompt 1.", message_id="p1"))
+    assert live_mem("event", "--harness", "droid") == (0, "", "")
+    feed(monkeypatch, droid_hook(path, "Stop", message_id="r1"))
+    assert live_mem("event", "--harness", "droid") == (0, "", "")
+
+    sid = ids.session_id("factory-droid", path.stem)
+    turns_before = segment_turns(fetch_turn_events(live_client, session_ids=[sid]))
+    assert len(turns_before) == 1
+    assert turns_before[0].closed_by == "session_end"
+
+    # Droid writes the turn outcome and the failed-SessionEnd user notice, with no hook.
+    notice = {
+        "type": "message",
+        "id": "n1",
+        "timestamp": notice_ts,
+        "message": {
+            "role": "user",
+            "visibility": "user_only",
+            "content": [{"type": "text", "text": "SessionEnd hook error: Hook exited with code 1"}],
+        },
+    }
+    write_transcript(path, turn1_complete, [notice])
+    os.utime(path, (time.time() + 5, time.time() + 5))
+
+    code, out, err = live_mem("ingest", "--catch-up")
+    assert (code, err) == (0, "")
+    assert "1 imported, 2 event(s) inserted" in out
+    assert kinds_of(live_client, path.stem) == {
+        "session_start": 1,
+        "user_msg": 1,
+        "assistant_msg": 1,
+        "outcome": 1,
+        "note": 1,
+    }
+    assert imports_of(live_client, path.stem) == [(None, "r1", 1, 3), ("r1", "n1", 4, 5)]
+
+    turns_after = segment_turns(fetch_turn_events(live_client, session_ids=[sid]))
+    assert len(turns_after) == 1
+    assert turns_after[0].closed_by == "outcome"
+    assert turns_after[0].outcome_reason == "completed"
+
+    # Running catch-up again with no new writes does nothing.
+    os.utime(path, (time.time() - 10, time.time() - 10))
+    code, out, err = live_mem("ingest", "--catch-up")
+    assert (code, err) == (0, "")
+    assert "0 imported, 0 event(s) inserted" in out
+    assert len(imports_of(live_client, path.stem)) == 2
+
+
+def test_catch_up_transcripts_imports_session_with_no_prior_import(
+    live_mem, live_client, live_cfg, tmp_path, monkeypatch
+):
+    from agent_memory.capture.pipeline import catch_up_transcripts
+
+    path = write_transcript(tmp_path / "no-stop.jsonl", turn(1))
+    feed(monkeypatch, droid_hook(path, "SessionStart", source="startup"))
+    assert live_mem("event", "--harness", "droid") == (0, "", "")
+    assert imports_of(live_client, path.stem) == []
+
+    result = catch_up_transcripts(live_cfg)
+    assert result.imported == 1
+    assert result.errors == []
+    assert kinds_of(live_client, path.stem) == {
+        "session_start": 1,
+        "user_msg": 1,
+        "assistant_msg": 1,
+        "outcome": 1,
+    }
+
+
+def test_catch_up_transcripts_settle_guard_and_non_record_tail_watermark(
+    live_mem, live_client, live_cfg, tmp_path, monkeypatch
+):
+    from agent_memory.capture.pipeline import catch_up_transcripts
+
+    path = write_transcript(tmp_path / "watermark.jsonl", turn(1, outcome=False))
+    feed(monkeypatch, droid_hook(path, "SessionStart", source="startup"))
+    assert live_mem("event", "--harness", "droid") == (0, "", "")
+    feed(monkeypatch, droid_hook(path, "Stop", message_id="r1"))
+    assert live_mem("event", "--harness", "droid") == (0, "", "")
+
+    # Droid appends a non-record entry (e.g., todo_state or hook log) that yields 0 records.
+    todo = {"type": "todo_state", "id": "todo-1", "todos": []}
+    write_transcript(path, turn(1, outcome=False), [todo])
+    mtime = time.time() + 5
+    os.utime(path, (mtime, mtime))
+
+    seen: dict[tuple[str, str], tuple[int, int]] = {}
+    key = (ids.session_id("factory-droid", path.stem), str(path))
+    # Still within settle window -> deferred and not cached in seen_stats.
+    deferred = catch_up_transcripts(
+        live_cfg, settle_seconds=10.0, seen_stats=seen, now_ts=mtime + 1.0
+    )
+    assert deferred.imported == 0
+    assert key not in seen
+
+    # Once settled, parsed once (0 new records) and cached so repeated polls skip it.
+    calls = 0
+    real_from_transcript = DroidAdapter.from_transcript
+
+    def counting(self, p, **kwargs):
+        nonlocal calls
+        if p == path:
+            calls += 1
+        return real_from_transcript(self, p, **kwargs)
+
+    monkeypatch.setattr(DroidAdapter, "from_transcript", counting)
+    first = catch_up_transcripts(
+        live_cfg, settle_seconds=10.0, seen_stats=seen, now_ts=mtime + 20.0
+    )
+    second = catch_up_transcripts(
+        live_cfg, settle_seconds=10.0, seen_stats=seen, now_ts=mtime + 80.0
+    )
+    assert (first.imported, second.imported) == (0, 0)
+    assert calls == 1
+    assert key in seen
+
+    # When a real outcome lands later, stat signature changes and it imports cleanly.
+    write_transcript(path, turn(1))
+    mtime2 = mtime + 90.0
+    os.utime(path, (mtime2, mtime2))
+    third = catch_up_transcripts(
+        live_cfg, settle_seconds=10.0, seen_stats=seen, now_ts=mtime2 + 20.0
+    )
+    assert third.imported == 1
+    assert kinds_of(live_client, path.stem)["outcome"] == 1
+
+
+def test_catch_up_transcripts_handles_same_second_mtime_skew(
+    live_mem, live_client, live_cfg, tmp_path, monkeypatch
+):
+    """A coarse filesystem mtime slightly before recorded_at still triggers catch-up when the
+    file gained lines past range_end."""
+    from agent_memory.capture.pipeline import catch_up_transcripts
+
+    path = write_transcript(tmp_path / "coarse-mtime.jsonl", turn(1, outcome=False))
+    feed(monkeypatch, droid_hook(path, "SessionStart", source="startup"))
+    assert live_mem("event", "--harness", "droid") == (0, "", "")
+    feed(monkeypatch, droid_hook(path, "Stop", message_id="r1"))
+    assert live_mem("event", "--harness", "droid") == (0, "", "")
+
+    sid = ids.session_id("factory-droid", path.stem)
+    recorded_at = live_client.query(
+        "SELECT max(recorded_at) FROM capture_observations "
+        f"WHERE session_id = {sql_literal(sid)} AND source_mode = 'transcript_import'"
+    )[1][0][0]
+    write_transcript(path, turn(1))
+    skewed = recorded_at.timestamp() - 0.5
+    os.utime(path, (skewed, skewed))
+
+    result = catch_up_transcripts(live_cfg)
+    assert result.imported == 1
+    assert kinds_of(live_client, path.stem)["outcome"] == 1

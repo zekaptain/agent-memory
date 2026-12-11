@@ -694,28 +694,33 @@ Verified against the code in the audit of 2026-11 and still open.
   recorded on 2026-11-11, where it said `startup`. What it says there
   now is not checked; either is recorded once (`adapters/droid.py`).
 - A Droid turn that never reaches `Stop` (a crash, a killed session) is
-  in the ledger only after the session's next `Stop` or `SessionEnd`, or
-  after someone imports its transcript. Droid writes a turn's outcome
-  after its `Stop` hook has run, so the outcome of a session's last turn
-  arrives at `SessionEnd`, 30 minutes after the session was last used.
-  Until then, and for good if `SessionEnd` never runs, the judge reads
-  that turn as cut off when the session ended (`closed_by` is
-  `session_end`), not as completed. A session with no interface raises
-  `SessionEnd` as it finishes. Quitting Droid in a terminal raises it
-  and runs no hook to its end (see the next entry). Not checked:
-  closing the app. Two of the 13 sessions a Task call started had
-  written 214 and 295 transcript lines and reached neither hook within
-  the hour.
+  in the ledger after `mem serve`'s periodic transcript catch-up
+  (`--transcript-poll-seconds`, default 60 s), `mem ingest --catch-up`,
+  the session's next `Stop` or `SessionEnd`, or a manual transcript
+  import. Droid writes a turn's outcome after its `Stop` hook has run;
+  when `SessionEnd` does not run (or before the app's 30-minute idle
+  `SessionEnd`), fallback catch-up imports the unread tail so the judge
+  sees the turn as completed (`closed_by` is `outcome`) instead of cut
+  off. A session with no interface raises `SessionEnd` as it finishes.
+  Quitting Droid in a terminal raises it and runs no hook to its end
+  (see the next entry). Not checked: closing the app. Two of the 13
+  sessions a Task call started had written 214 and 295 transcript lines
+  and reached neither hook within the hour.
 - When Droid exits in a terminal, by `/quit` or by Ctrl+C pressed twice,
   every command of its `SessionEnd` hook fails: exit code 1 within a
   third of a second and no output, seven times of seven on 2026-11-23,
-  with Droid 1.17.2 and 1.18.0. `mem event` records nothing then. Such
-  a session has no `session_end`, and the outcome of its last turn
-  stays unread, as in the entry above, until the session is resumed and
-  reaches a `Stop`, or someone imports its transcript. Why the commands
-  fail is not known: a script that only appends a line to a file failed
-  the same way. A `SessionEnd` that Droid raises while it goes on
-  running, after `/clear` or a change of session, runs as it should.
+  with Droid 1.17.2 and 1.18.0 (no release note through 1.30.0 changes
+  this). `mem event` records nothing then, so the session gets no
+  `session_end` event (fallback catch-up does not fabricate one). As
+  settled for MEM-30, `mem serve` (and `mem ingest --catch-up`) now
+  reads unread tails of recorded Droid transcripts newer than their last
+  import, so the outcome of the last turn and any trailing entries no
+  longer wait for a resume or manual import (`capture/pipeline.py`,
+  `db.py`, `cli.py`). Why Droid's terminal `SessionEnd` hook commands
+  fail is still an upstream Droid issue: a script that only appends a
+  line to a file failed the same way. A `SessionEnd` that Droid raises
+  while it goes on running, after `/clear` or a change of session, runs
+  as it should.
 - Droid exposes no running-process version to hooks or transcripts (the
   installed `droid --version` can differ from an already-running process,
   and the `version` field in a transcript's first entry is the transcript

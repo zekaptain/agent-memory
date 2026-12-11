@@ -500,6 +500,124 @@ def test_serve_forever_names_a_failed_maintenance_pass(served, monkeypatch):
     assert errors == [("correction maintenance", "ledger busy")]
 
 
+def test_serve_forever_catches_up_stale_droid_transcript(cfg, tmp_path):
+    import json
+    import os
+
+    from agent_memory.adapters.droid import DroidAdapter
+    from agent_memory.capture import ids
+    from agent_memory.capture.pipeline import catch_up, deliver
+
+    server = MemoryServer(
+        cfg,
+        export_interval_hours=0,
+        transcript_poll_seconds=0.01,
+        transcript_settle_seconds=0.0,
+    )
+    server.start()
+    try:
+        path = tmp_path / "server-catchup.jsonl"
+        entries = [
+            {"type": "session_start", "id": path.stem, "title": "Terminal session"},
+            {
+                "type": "message",
+                "id": "p1",
+                "timestamp": "2026-11-11T10:01:01Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+            },
+            {
+                "type": "message",
+                "id": "r1",
+                "timestamp": "2026-11-11T10:01:02Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Hello"}]},
+            },
+        ]
+        path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+        adapter = DroidAdapter()
+        hook_records = adapter.from_hook(
+            {
+                "session_id": path.stem,
+                "transcript_path": str(path),
+                "cwd": "/synthetic/demo",
+                "hook_event_name": "SessionStart",
+                "source": "startup",
+            }
+        )
+        assert deliver(cfg, hook_records).written is not None
+        assert catch_up(cfg, adapter, path.stem, path).written is not None
+
+        # Append the turn outcome without any SessionEnd hook.
+        entries.append(
+            {
+                "type": "agent_turn_outcome",
+                "turnId": "p1",
+                "reason": "completed",
+                "resultKind": "text",
+            }
+        )
+        path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+        future = time.time() + 5
+        os.utime(path, (future, future))
+
+        stop = threading.Event()
+        gave_up = threading.Timer(10, stop.set)
+        gave_up.start()
+        caught_counts: list[int] = []
+
+        def on_catch_up(result) -> None:
+            if result.imported:
+                caught_counts.append(result.imported)
+                stop.set()
+
+        server.serve_forever(stop, on_catch_up=on_catch_up, poll_seconds=0.005)
+        gave_up.cancel()
+
+        assert caught_counts == [1]
+        sid = ids.session_id("factory-droid", path.stem)
+        with MemoryClient.from_config(cfg) as client:
+            kinds = dict(
+                client.query(
+                    f"SELECT kind, count(*) FROM events WHERE session_id = {sql_literal(sid)} "
+                    "GROUP BY kind"
+                )[1]
+            )
+        assert kinds == {
+            "session_start": 1,
+            "user_msg": 1,
+            "assistant_msg": 1,
+            "outcome": 1,
+        }
+    finally:
+        server.stop()
+
+
+def test_serve_forever_survives_transcript_catch_up_failures(served):
+    _, server = served
+    errors: list[tuple[str, str]] = []
+    calls = 0
+    stop_event = threading.Event()
+
+    def flaky_catch_up(*, seen_stats=None, stop=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("transcript volume offline")
+        stop_event.set()
+        from agent_memory.capture.pipeline import CatchUpResult
+
+        return CatchUpResult()
+
+    server.transcript_poll_seconds = 0.001
+    server.catch_up_transcripts = flaky_catch_up  # type: ignore[method-assign]
+    server.serve_forever(
+        stop_event,
+        on_error=lambda step, exc: errors.append((step, str(exc))),
+        poll_seconds=0.005,
+    )
+    assert errors == [("transcript catch-up", "transcript volume offline")]
+    assert calls == 2
+
+
 # When the server exports
 
 STARTED = datetime(2026, 11, 22, 12, tzinfo=UTC)
