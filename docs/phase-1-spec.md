@@ -232,7 +232,7 @@ locally on 2026-10-25). Entry `type` values and their mapping:
 
 | transcript entry | record kind | source_key | content |
 |---|---|---|---|
-| `session_start` | `session_start` | entry `id` | title; `session` block from `cwd`, `version`, `id` |
+| `session_start` | `session_start` | entry `id` | title; `session` block from `cwd`, `id` (`harness_version` is unset; Droid's `version` is the transcript format version) |
 | `message` role user, `text` parts | `user_msg` | entry `id` | joined text |
 | `message` role user, `document` parts | `user_msg` | entry `id` | `[document]` plus text parts; payload keeps source type and name, never bytes |
 | `message` role user, `tool_result` parts | `tool_result` (one per part) | part `tool_use_id` | result content; `parent_key` = `tool_use_id` |
@@ -2451,3 +2451,18 @@ memory provenance without opening arbitrary raw-event reads (MEM-45).
   `sources` in `_RECALL_OPERATIONS` and classifies `memory_sources_v1`
   ledger-only retrievals as `operation = "sources"`.
 
+### Droid `harness_version` left unset (2026-12-10)
+
+Triage decision for MEM-31: neither Droid hook payloads, hook environment
+variables, nor Droid transcripts carry the version of the running Droid
+process (and running `droid --version` only queries the installed binary,
+which can differ from an already-running process). The `version` field on
+a transcript's `session_start` entry (`2` across CLI versions) is the
+transcript format version, not Droid's binary version.
+
+- `DroidAdapter.from_transcript` (`adapters/droid.py`) no longer copies
+  `entry["version"]` into `SessionInfo.harness_version`; `harness_version`
+  is left `None` for Droid sessions across both hooks and transcript
+  imports.
+- Historical observations imported before this change are append-only and
+  keep what they recorded (`"2"` where a transcript import wrote it).

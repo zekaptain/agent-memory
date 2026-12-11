@@ -226,10 +226,12 @@ class DroidAdapter:
                 continue
             entry_type = entry.get("type")
             if entry_type == "session_start":
+                # Droid's transcript `version` is the transcript format version (2 across
+                # CLI versions), not Droid's binary version, and no hook carries the
+                # running process's version. Leave harness_version unset.
                 session = SessionInfo(
                     cwd=entry.get("cwd"),
                     project=project_of(entry.get("cwd")),
-                    harness_version=str(entry["version"]) if "version" in entry else None,
                     started_at=parse_ts(entry["timestamp"]) if entry.get("timestamp") else None,
                     metadata=_session_metadata(entry),
                 )
