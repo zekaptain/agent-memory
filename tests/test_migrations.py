@@ -202,7 +202,9 @@ def test_rebuilt_index_finds_numbers_in_memories_old_and_new(monkeypatch):
         assert _found(con, "0008") == []
         assert _found(con, "sha256") == ["The legacy checksum is sha1"]
 
-        monkeypatch.setattr(db, "available_migrations", lambda: shipped)
+        monkeypatch.setattr(
+            db, "available_migrations", lambda: [m for m in shipped if m.version <= rebuild.version]
+        )
         assert db.migrate(con) == [rebuild]
         assert _found(con, "0008") == ["Migration 0008 gives a session its start"]
         assert _found(con, "sha256") == []

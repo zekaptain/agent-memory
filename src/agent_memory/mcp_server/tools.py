@@ -166,6 +166,12 @@ class MemoryTools:
         values = cleaned or (["global", self.project] if self.project else ["global"])
         return [self.redactor().text(value)[0] for value in values]
 
+    def _event_scopes(self, scopes: Sequence[str] | None) -> list[str]:
+        """Default event recall to the caller's project only; other projects require asking."""
+        cleaned = [s for s in scopes if s] if scopes else []
+        values = cleaned or ([self.project] if self.project else ["global"])
+        return [self.redactor().text(value)[0] for value in values]
+
     # Tools
 
     def session_context(
@@ -239,6 +245,112 @@ class MemoryTools:
             "candidates": got.candidates,
             "items": got.items,
             "hint": "Pass retrieval_id (and the memory_ids you relied on) to cite when you answer.",
+        }
+
+    def recall_events(
+        self,
+        query: str,
+        scopes: Sequence[str] | None = None,
+        include_tools: bool = False,
+        since: str | None = None,
+        context_window: int = ranking.EVENT_TEXT_DEFAULT_CONTEXT_WINDOW,
+        max_sessions: int = ranking.EVENT_TEXT_DEFAULT_MAX_SESSIONS,
+        max_chars: int = ranking.EVENT_TEXT_DEFAULT_MAX_CHARS,
+    ) -> dict[str, Any]:
+        raw_query = (query or "").strip()
+        if not raw_query:
+            raise ToolError("query is required")
+        redacted_query = self.redactor().text(raw_query)[0]
+        terms = ranking.extract_event_terms(redacted_query)
+        if not terms:
+            raise ToolError("query must contain searchable text")
+        since_dt = _ts(since)
+        since_iso = since_dt.astimezone(UTC).isoformat() if since_dt is not None else None
+        resolved_scopes = self._event_scopes(scopes)
+        clamped_window = ranking.clamp_event_context_window(context_window)
+        clamped_sessions = ranking.clamp_event_max_sessions(max_sessions)
+        clamped_chars = ranking.clamp_event_max_chars(max_chars)
+        strategy = ranking.EventTextMatch(
+            query=redacted_query,
+            terms=tuple(terms),
+            scopes=resolved_scopes,
+            include_tools=include_tools,
+            since=since_iso,
+            context_window=clamped_window,
+            max_sessions=clamped_sessions,
+            max_chars=clamped_chars,
+        )
+        got = self._recall(strategy, raw_query)
+        if got.reason is not None:
+            return {
+                "degraded": True,
+                "reason": got.reason,
+                "retrieval_id": None,
+                "request_event_id": None,
+                "strategy": ranking.EVENT_TEXT_STRATEGY,
+                "scopes": resolved_scopes,
+                "sessions": [],
+                "returned_events": 0,
+                "truncated": False,
+            }
+
+        sessions: list[dict[str, Any]] = []
+        events_by_session: dict[str, list[dict[str, Any]]] = {}
+        char_count = 0
+        quarantined_events = 0
+        any_clipped = False
+        _session_meta_keys = {
+            "session_title",
+            "session_started_at",
+            "best_event_id",
+            "session_match_score",
+            "session_match_count",
+        }
+        for item in got.items:
+            sid = str(item["session_id"])
+            session_events = events_by_session.get(sid)
+            if session_events is None:
+                session_events = []
+                events_by_session[sid] = session_events
+                sessions.append(
+                    {
+                        "session_id": sid,
+                        "project": item.get("project"),
+                        "agent_id": item.get("agent_id"),
+                        "title": item.get("session_title"),
+                        "started_at": item.get("session_started_at"),
+                        "best_event_id": item.get("best_event_id"),
+                        "match_score": item.get("session_match_score"),
+                        "match_count": item.get("session_match_count"),
+                        "events": session_events,
+                    }
+                )
+            ev = {k: v for k, v in item.items() if k not in _session_meta_keys}
+            session_events.append(ev)
+            char_count += len(str(ev.get("content") or ""))
+            if ev.get("quarantined"):
+                quarantined_events += 1
+            if ev.get("truncated"):
+                any_clipped = True
+
+        truncated = any_clipped or len(got.items) < got.candidates
+        return {
+            "degraded": False,
+            "retrieval_id": got.retrieval_id,
+            "request_event_id": got.request_event_id,
+            "strategy": got.strategy,
+            "scopes": resolved_scopes,
+            "candidates": got.candidates,
+            "returned_events": len(got.items),
+            "sessions": sessions,
+            "truncated": truncated,
+            "quarantined_events": quarantined_events,
+            "char_count": char_count,
+            "max_chars": clamped_chars,
+            "hint": (
+                "Pass retrieval_id (and context_event_ids for the events you relied on) "
+                "to cite when you answer."
+            ),
         }
 
     def sources(

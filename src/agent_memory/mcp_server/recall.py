@@ -1,8 +1,9 @@
 """Recall: run one strategy and record what it returned.
 
-Every read of memories on an agent's behalf goes through `run_recall`, so each one leaves a
-`memory_recall` event, a retrieval, and one item per memory returned. How the memories are
-chosen is the strategy's business; that they are recorded is not.
+Every read of memories or past events on an agent's behalf goes through `run_recall`, so
+each one leaves a `memory_recall` event, a retrieval, and one retrieval item per memory
+(or per event, in `retrieval_event_items`) returned. How items are chosen is the
+strategy's business; that they are recorded is not.
 """
 
 from __future__ import annotations
@@ -48,8 +49,9 @@ class Strategy(Protocol):
         ...
 
     def items(self, rows: Sequence[tuple]) -> list[dict[str, Any]]:
-        """The rows to show, in order and cut to the limit. Each item carries at least
-        memory_id, content, score, score_components and status."""
+        """The rows to show, in order and cut to the limit. Memory strategies carry at least
+        memory_id, content, score, score_components and status; event strategies carry at
+        least event_id, content, score and score_components."""
         ...
 
 
@@ -87,39 +89,55 @@ def run_recall(
     not_shown = len(items) - len(shown)
     event = request_event(strategy.request)
     retrieval_id = client.new_ids()[0]
-    client.insert(
+    memory_item_rows = [
         {
-            "events": [event],
-            "retrievals": [
-                {
-                    "retrieval_id": retrieval_id,
-                    "session_id": event["session_id"],
-                    "request_event_id": event["event_id"],
-                    "query_text": strategy.query_text,
-                    "scopes": strategy.scopes,
-                    "strategy": strategy.name,
-                    "sql_used": sql,
-                    "params": strategy.params,
-                    "candidates": len(rows),
-                    "returned": len(shown),
-                    "token_estimate": sum(len(i["content"]) // 4 for i in shown),
-                    "latency_ms": latency_ms,
-                }
-            ],
-            "retrieval_items": [
-                {
-                    "retrieval_id": retrieval_id,
-                    "rank": rank,
-                    "memory_id": item["memory_id"],
-                    "score": item["score"],
-                    "score_components": item["score_components"],
-                    "injected": bool(item.get("injected", True)),
-                    "status_at_recall": item["status"],
-                }
-                for rank, item in enumerate(items, start=1)
-            ],
+            "retrieval_id": retrieval_id,
+            "rank": rank,
+            "memory_id": item["memory_id"],
+            "score": item["score"],
+            "score_components": item["score_components"],
+            "injected": bool(item.get("injected", True)),
+            "status_at_recall": item["status"],
         }
-    )
+        for rank, item in enumerate(items, start=1)
+        if "memory_id" in item
+    ]
+    event_item_rows = [
+        {
+            "retrieval_id": retrieval_id,
+            "rank": rank,
+            "event_id": item["event_id"],
+            "score": item["score"],
+            "score_components": item["score_components"],
+            "injected": bool(item.get("injected", True)),
+        }
+        for rank, item in enumerate(items, start=1)
+        if "memory_id" not in item and "event_id" in item
+    ]
+    insert_rows: dict[str, list[dict[str, Any]]] = {
+        "events": [event],
+        "retrievals": [
+            {
+                "retrieval_id": retrieval_id,
+                "session_id": event["session_id"],
+                "request_event_id": event["event_id"],
+                "query_text": strategy.query_text,
+                "scopes": strategy.scopes,
+                "strategy": strategy.name,
+                "sql_used": sql,
+                "params": strategy.params,
+                "candidates": len(rows),
+                "returned": len(shown),
+                "token_estimate": sum(len(str(i.get("content") or "")) // 4 for i in shown),
+                "latency_ms": latency_ms,
+            }
+        ],
+    }
+    if memory_item_rows:
+        insert_rows["retrieval_items"] = memory_item_rows
+    if event_item_rows:
+        insert_rows["retrieval_event_items"] = event_item_rows
+    client.insert(insert_rows)
     return Recalled(
         strategy=strategy.name,
         retrieval_id=retrieval_id,

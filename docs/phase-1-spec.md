@@ -232,7 +232,7 @@ locally on 2026-10-25). Entry `type` values and their mapping:
 
 | transcript entry | record kind | source_key | content |
 |---|---|---|---|
-| `session_start` | `session_start` | entry `id` | title; `session` block from `cwd`, `version`, `id` |
+| `session_start` | `session_start` | entry `id` | title; `session` block from `cwd`, `id` (`harness_version` is unset; Droid's `version` is the transcript format version) |
 | `message` role user, `text` parts | `user_msg` | entry `id` | joined text |
 | `message` role user, `document` parts | `user_msg` | entry `id` | `[document]` plus text parts; payload keeps source type and name, never bytes |
 | `message` role user, `tool_result` parts | `tool_result` (one per part) | part `tool_use_id` | result content; `parent_key` = `tool_use_id` |
@@ -415,6 +415,21 @@ framed as untrusted data. Every returned raw event passes
 than inlined, truncation is reported when `max_events` or `max_chars` is hit,
 and project scopes default to `["global", <project>]`. See "Recall claims and
 bounded source-event expansion (2026-11-29)" under "As built".
+
+**`recall_events(query: str, scopes: list[str] | None = None, include_tools: bool = False, since: str | None = None, context_window: int = 1, max_sessions: int = 5, max_chars: int = 6000)`**
+Searches captured `user_msg` and `assistant_msg` events by text with no
+write-maintained index through `run_recall` (`strategy = "event_text_v1"`),
+recording one `retrieval_event_items` row per returned event (and misses when
+nothing matches). Groups results by session with the best match and
+`context_window` surrounding events before and after it, bounded by
+`max_sessions` and `max_chars`. Defaults `scopes` to `[<project>]` only (other
+projects require naming them or `["*"]`). Excludes `memory_recall`,
+`memory_write`, placeholder replies, and thinking parts; `tool_call` and
+`tool_result` require `include_tools = true` and are framed as untrusted data.
+Every returned event passes `quarantine.screen_text` and blob-spilled content
+is named by reference. Pass `retrieval_id` and `context_event_ids` to `cite`
+so `why_answer` links the citation to the retrieval. See "Recall events by
+text (2026-12-01)" under "As built".
 
 **`status()`** (read-only): server reachable, `session_id`, counts for this
 session, spool depth (`spool_pending_lines`), and the number of rejected
@@ -2451,6 +2466,125 @@ memory provenance without opening arbitrary raw-event reads (MEM-45).
 - **Usefulness accounting.** `usefulness/accounting.py` recognizes
   `sources` in `_RECALL_OPERATIONS` and classifies `memory_sources_v1`
   ledger-only retrievals as `operation = "sources"`.
+
+### Opt-in Droid `SessionStart` context hook (2026-12-01)
+
+`mem hooks` and `mem context` support opt-in session-start memory
+injection for Droid as a second command at `SessionStart` beside capture
+(MEM-8; see [ADR 0011](adr/0011-session-start-context-hook.md)).
+
+- **Opt-in installation (`hooks.py`).** `mem hooks install` installs
+  only `mem event` by default. Passing `--session-start-context` (with
+  optional `--context-max-chars` and `--context-max-items`) installs a
+  second command at `SessionStart` only:
+  `<mem> --home <home> --port <port> context --from-hook --agent factory-droid`.
+  `mem event` is unchanged and still prints nothing on stdout.
+  `mem hooks status` reports `SessionStart(context)` (`off`, `installed`,
+  `differs`, or `repeated N times`), and `mem hooks uninstall` removes
+  both managed `mem event` and `mem context` commands while preserving
+  all other hooks (including longer commands wrapping `mem`).
+- **Start filtering and fail-open hook execution (`bridge.py`, `cli.py`).**
+  `mem context --from-hook` reads the Droid `SessionStart` JSON payload
+  from stdin and prints the bounded block only when `hook_event_name` is
+  `SessionStart` and `source` is `startup` or `clear`. On `resume`,
+  `compact`, invalid input, an unreachable server, or timeout past
+  `AGENT_MEMORY_DEADLINE` (default 2 s), it prints nothing on stdout,
+  records no retrieval when skipped, and exits 0. `main()` maps Typer
+  usage exit code 2 to 1 for `mem context --from-hook` (via `runs_hook`)
+  so it never blocks Droid.
+- **Provenance.** The retrieval runs through `run_recall` with strategy
+  `session_start_v1` in the same deterministic `factory-droid` ledger
+  session (`harness_session_id = session_id`, `project = project_of(cwd)`),
+  reserves 51 characters of `max_chars` for `\nretrieval_id: <uuid>`,
+  and stays strictly within `max_chars` so replies can cite the injected
+  memories and `why_answer` records them.
+- **Not yet checked in a live interactive Droid session:** running
+  `droid` with `--session-start-context` installed and verifying the
+  resulting `hook-context-*-SessionStart` transcript entry end to end
+  (Droid CLI requires an interactive session or an external model call).
+
+### Dry-run re-check of active memories against source events (2026-12-01)
+
+`mem recheck` (`src/agent_memory/recheck.py`) checks active memories that
+name `memory_sources` rows against their recorded source evidence in a
+read-only dry run (MEM-10).
+
+- **Recorded recall and filtering.** Reads active memories that name at
+  least one source event through `run_recall` with strategy
+  `recheck_active_sources_v1` (ADR 0007), recording a `memory_recall`
+  event, `retrievals` row, and `retrieval_items` (misses included).
+  Reports how many active memories in the requested scopes were passed
+  over for naming no source events. Writes no `memories` or
+  `memory_actions` rows.
+- **Bounded, resumable model calls.** Reads blob-backed source events
+  within `--max-chars` (default `16000`), screens source text through
+  `quarantine.screen_text`, frames `tool_call`/`tool_result` events as
+  untrusted data, and evaluates up to `--limit` (default `20`) unchecked
+  memories using `judge.questions`'s `grounded` and `faithful` criteria
+  (per claim when claims are present) through `model_call.call`. Defaults
+  to local Ollama and enforces `endpoints.require_egress`
+  (`AGENT_MEMORY_JUDGE_ALLOW_REMOTE=1`) for hosted servers. Completed
+  items append one by one to `--state` (default
+  `<home>/recheck/dry-run.jsonl`) keyed by
+  `(memory_id, recheck_version, model, sources_digest)` so interrupted
+  runs resume and failed items retry. Prints text or `--json` reports
+  with unsupported/unanswered memories, cited source excerpts, reasons,
+  latency, and cost.
+
+### Recall events by text (2026-12-01)
+
+`recall_events` lets an agent search past captured user messages and
+replies by text when no memory holds what it needs, on the one recorded
+recall path (MEM-3; ADR 0007).
+
+- **Schema (`0011_event_retrieval_items.sql`, `db.py`, `audit.py`).**
+  Adds append-only `retrieval_event_items` (`retrieval_id`, `rank`,
+  `event_id`, `score`, `score_components`, `injected`) with update/delete
+  guards, registers it in `ALL_TABLES`, `WRITABLE_TABLES`, and
+  `mem_authorize`, updates `why_answer` to union `retrieval_items` and
+  `retrieval_event_items` (setting `cited` and `declared_used` when a
+  returned event is cited via `context_event`), and updates `audit.py` so
+  `mem audit check` counts injected items across both tables. Adds no
+  index on `events`, preserving hook deadlines at every size measured for
+  MEM-2.
+- **Strategy (`mcp_server/ranking.py`, `mcp_server/recall.py`).**
+  `run_recall` writes event-returning strategies to
+  `retrieval_event_items` (and records misses when `returned = 0`).
+  `EventTextMatch` (`strategy = "event_text_v1"`) runs a no-index
+  case-insensitive `ILIKE` query over `events` joined to
+  `session_summary`, bounded optionally by `since`, ranking each session's
+  best match by exact-phrase match, message preference, and log-scaled
+  term hits, and fetching `context_window` surrounding events before and
+  after it in chronological order. Excludes `memory_recall`,
+  `memory_write`, placeholders, and thinking blocks; leaves out
+  `tool_call` and `tool_result` unless `include_tools = true` (where they
+  are framed as untrusted data). Defaults `scopes` to `[<project>]` only;
+  other projects require explicit `scopes` or `["*"]`. Every returned
+  event passes `quarantine.screen_text`, blob-spilled content is named by
+  reference rather than inlined, and character budgeting prioritizes each
+  session's best match before surrounding context.
+- **Tool, bridge, attribution, and accounting (`mcp_server/`,
+  `bridge.py`, `capture/attribution.py`, `usefulness/accounting.py`).**
+  Exposes `recall_events` on `MemoryTools`, `mem-mcp`, and `mem bridge`,
+  captures its `retrieval_id` in turn attribution, classifies
+  `recall_events` / `event_*` in usefulness trial accounting, and updates
+  `GLOSSARY.md` with the definition of recall of events.
+
+### Droid `harness_version` left unset (2026-12-10)
+
+Triage decision for MEM-31: neither Droid hook payloads, hook environment
+variables, nor Droid transcripts carry the version of the running Droid
+process (and running `droid --version` only queries the installed binary,
+which can differ from an already-running process). The `version` field on
+a transcript's `session_start` entry (`2` across CLI versions) is the
+transcript format version, not Droid's binary version.
+
+- `DroidAdapter.from_transcript` (`adapters/droid.py`) no longer copies
+  `entry["version"]` into `SessionInfo.harness_version`; `harness_version`
+  is left `None` for Droid sessions across both hooks and transcript
+  imports.
+- Historical observations imported before this change are append-only and
+  keep what they recorded (`"2"` where a transcript import wrote it).
 
 ### Fallback tail catch-up for Droid transcripts (2026-12-10)
 

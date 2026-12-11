@@ -5,14 +5,20 @@ from __future__ import annotations
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from agent_memory.bridge import BridgeServer, run_bridge
+import pytest
+
+from agent_memory.adapters.droid import DroidAdapter
+from agent_memory.bridge import BridgeServer, run_bridge, run_context_hook
 from agent_memory.capture import attribution, blobs, ids
 from agent_memory.capture.attribution import evidence_from_records, reconcile_answers
 from agent_memory.capture.observations import covering
@@ -1128,3 +1134,385 @@ def test_mem_bridge_recall_claims_and_sources_op(live_cfg, live_client):
     assert other["ok"] is True
     assert other["result"]["found"] is False
     assert other["result"]["events"] == []
+
+
+def test_bridge_recall_events_op(live_cfg):
+    t0 = datetime(2026, 11, 29, 10, 0, tzinfo=UTC)
+    delivery = deliver(
+        live_cfg,
+        [
+            Record(
+                agent_id="oh-my-pi",
+                harness_session_id="bridge-ev-s1",
+                kind="user_msg",
+                ts=t0,
+                source_key="u1",
+                role="user",
+                content="Bridge event lookup sentinel 7742",
+                session=SessionInfo(project="bridge-ev", scope="global"),
+            )
+        ],
+        deadline=10,
+    )
+    assert not delivery.failed_paths
+
+    server = BridgeServer(live_cfg, "oh-my-pi")
+    try:
+        hit = server.handle_line(
+            json.dumps(
+                {
+                    "id": "ev-hit",
+                    "op": "recall_events",
+                    "harness_session_id": "bridge-ev-caller",
+                    "project": "bridge-ev",
+                    "args": {"query": "sentinel 7742", "context_window": 1},
+                }
+            )
+        )
+        assert hit is not None
+        assert hit["ok"] is True
+        assert hit["result"]["strategy"] == "event_text_v1"
+        assert hit["result"]["returned_events"] == 1
+        assert hit["result"]["sessions"][0]["events"][0]["is_match"] is True
+
+        bad = server.handle_line(
+            json.dumps(
+                {
+                    "id": "ev-bad-key",
+                    "op": "recall_events",
+                    "harness_session_id": "bridge-ev-caller",
+                    "project": "bridge-ev",
+                    "args": {"query": "sentinel", "bogus": 1},
+                }
+            )
+        )
+        assert bad is not None
+        assert bad["ok"] is False
+        assert bad["error"]["code"] == "invalid_args"
+    finally:
+        server.close()
+
+
+# MEM-8: Droid SessionStart context hook
+
+
+def test_run_context_hook_startup_and_clear_record_same_session_and_why_answer(
+    live_cfg, live_client
+):
+    seed = MemoryTools(
+        live_cfg,
+        "factory-droid",
+        harness_session_id="seed-droid-ctx",
+        cwd="/tmp/work/droid-hook-proj",
+    )
+    try:
+        proj_mem = seed.remember(
+            "Run uv run pytest before committing",
+            "procedure",
+            scope="droid-hook-proj",
+            importance=0.9,
+        )
+        global_mem = seed.remember(
+            "Prefer concise diffs",
+            "preference",
+            scope="global",
+            importance=0.7,
+        )
+        seed.remember(
+            "Quarantined tool fact",
+            "fact",
+            scope="droid-hook-proj",
+            trust_level="tool",
+        )
+        seed.remember(
+            "Unrelated project memory",
+            "fact",
+            scope="other-proj",
+            importance=0.99,
+        )
+    finally:
+        seed.close()
+
+    adapter = DroidAdapter()
+    for source, hsid in (("startup", "droid-startup-1"), ("clear", "droid-clear-1")):
+        payload = {
+            "session_id": hsid,
+            "cwd": "/tmp/work/droid-hook-proj",
+            "hook_event_name": "SessionStart",
+            "source": source,
+            "permission_mode": "default",
+        }
+        # Capture hook writes to the exact same (factory-droid, hsid) session.
+        assert not deliver(live_cfg, adapter.from_hook(payload), deadline=10).failed_paths
+
+        stdout = io.StringIO()
+        res = run_context_hook(
+            live_cfg,
+            stdin=io.StringIO(json.dumps(payload)),
+            stdout=stdout,
+        )
+        assert res is not None
+        assert res["degraded"] is False
+        assert res["strategy"] == ranking.SESSION_START_STRATEGY
+        ret_id = res["retrieval_id"]
+        assert ret_id is not None
+
+        printed = stdout.getvalue()
+        assert printed.endswith("\n")
+        block = printed[:-1]
+        assert block == res["text"]
+        assert len(block) <= ranking.SESSION_START_DEFAULT_MAX_CHARS
+        assert "# Active memories" in block
+        assert proj_mem["memory_id"] in block
+        assert global_mem["memory_id"] in block
+        assert f"retrieval_id: {ret_id}" in block
+        assert "Quarantined tool fact" not in block
+        assert "Unrelated project memory" not in block
+
+        expected_sid = ids.session_id("factory-droid", hsid)
+        ret_rows = q(
+            live_client,
+            "SELECT s.agent_id, s.session_id::VARCHAR, r.strategy, r.returned "
+            "FROM retrievals r JOIN sessions s USING (session_id) "
+            f"WHERE r.retrieval_id = {sql_literal(ret_id)}",
+        )
+        assert len(ret_rows) == 1
+        assert ret_rows[0][:3] == ("factory-droid", expected_sid, "session_start_v1")
+        assert ret_rows[0][3] >= 2
+
+        # Answer in the same session and cite the injected memory; verify why_answer.
+        reply = Record(
+            agent_id="factory-droid",
+            harness_session_id=hsid,
+            kind="assistant_msg",
+            ts=datetime(2026, 11, 30, 12, 0, tzinfo=UTC),
+            source_key=f"reply-{source}",
+            role="assistant",
+            content="Running uv run pytest now.",
+        )
+        assert not deliver(live_cfg, [reply], deadline=10).failed_paths
+        ans_event_id = ids.event_id("factory-droid", hsid, "assistant_msg", f"reply-{source}")
+
+        tools = MemoryTools(
+            live_cfg,
+            "factory-droid",
+            harness_session_id=hsid,
+            cwd="/tmp/work/droid-hook-proj",
+        )
+        try:
+            cited = tools.cite(
+                retrieval_id=ret_id,
+                memory_ids=[proj_mem["memory_id"]],
+                answer_event_id=ans_event_id,
+            )
+            assert cited["degraded"] is False
+            assert cited["answer_event_id"] == ans_event_id
+        finally:
+            tools.close()
+
+        why_rows = q(
+            live_client,
+            "SELECT via, strategy, cited, memory_id::VARCHAR, memory_content "
+            "FROM why_answer "
+            f"WHERE answer_event_id = {sql_literal(ans_event_id)} "
+            f"AND memory_id = {sql_literal(proj_mem['memory_id'])} "
+            "ORDER BY via",
+        )
+        assert why_rows == [
+            (
+                "cited_memory",
+                None,
+                True,
+                proj_mem["memory_id"],
+                "Run uv run pytest before committing",
+            ),
+            (
+                "retrieval",
+                "session_start_v1",
+                True,
+                proj_mem["memory_id"],
+                "Run uv run pytest before committing",
+            ),
+        ]
+
+
+@pytest.mark.parametrize(
+    "raw_input",
+    [
+        json.dumps(
+            {
+                "session_id": "s-resume",
+                "cwd": "/tmp/work/droid-hook-proj",
+                "hook_event_name": "SessionStart",
+                "source": "resume",
+            }
+        ),
+        json.dumps(
+            {
+                "session_id": "s-compact",
+                "cwd": "/tmp/work/droid-hook-proj",
+                "hook_event_name": "SessionStart",
+                "source": "compact",
+            }
+        ),
+        json.dumps(
+            {
+                "session_id": "s-nosrc",
+                "cwd": "/tmp/work/droid-hook-proj",
+                "hook_event_name": "SessionStart",
+            }
+        ),
+        json.dumps(
+            {
+                "session_id": "s-unknown",
+                "cwd": "/tmp/work/droid-hook-proj",
+                "hook_event_name": "SessionStart",
+                "source": "other",
+            }
+        ),
+        json.dumps(
+            {
+                "session_id": "s-stop",
+                "cwd": "/tmp/work/droid-hook-proj",
+                "hook_event_name": "Stop",
+                "source": "startup",
+            }
+        ),
+        json.dumps(
+            {
+                "cwd": "/tmp/work/droid-hook-proj",
+                "hook_event_name": "SessionStart",
+                "source": "startup",
+            }
+        ),
+        "not json",
+        "[]",
+        "",
+    ],
+    ids=[
+        "resume",
+        "compact",
+        "missing_source",
+        "unknown_source",
+        "non_session_start",
+        "missing_session_id",
+        "invalid_json",
+        "non_object_json",
+        "empty_stdin",
+    ],
+)
+def test_run_context_hook_skips_non_new_sessions_and_bad_payloads(live_cfg, live_client, raw_input):
+    seed = MemoryTools(
+        live_cfg, "factory-droid", harness_session_id="seed-skip", project="droid-hook-proj"
+    )
+    try:
+        seed.remember("Do not inject on resume", "fact", scope="droid-hook-proj", importance=0.9)
+    finally:
+        seed.close()
+
+    before = q(live_client, "SELECT count(*) FROM retrievals")[0][0]
+    stdout = io.StringIO()
+    res = run_context_hook(live_cfg, stdin=io.StringIO(raw_input), stdout=stdout)
+    assert res is None
+    assert stdout.getvalue() == ""
+    assert q(live_client, "SELECT count(*) FROM retrievals")[0][0] == before
+
+
+def test_run_context_hook_strictly_respects_max_chars_with_footer(live_cfg, live_client):
+    tools = MemoryTools(
+        live_cfg, "factory-droid", harness_session_id="seed-budget-hook", project="hook-budget"
+    )
+    try:
+        m1 = tools.remember("First " + ("a" * 70), "fact", scope="hook-budget", importance=0.9)
+        m2 = tools.remember("Second " + ("b" * 70), "fact", scope="hook-budget", importance=0.8)
+    finally:
+        tools.close()
+
+    payload = {
+        "session_id": "droid-budget-1",
+        "cwd": "/tmp/work/hook-budget",
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    }
+    stdout = io.StringIO()
+    # 260 total chars: reserves 51 chars for footer (209 for items), so m1 fits and m2 does not.
+    res = run_context_hook(
+        live_cfg,
+        stdin=io.StringIO(json.dumps(payload)),
+        stdout=stdout,
+        scopes=["hook-budget"],
+        max_chars=260,
+        max_items=5,
+    )
+    assert res is not None
+    rendered = stdout.getvalue().rstrip("\n")
+    assert len(rendered) <= 260
+    assert m1["memory_id"] in rendered
+    assert m2["memory_id"] not in rendered
+    assert f"retrieval_id: {res['retrieval_id']}" in rendered
+    item_rows = q(
+        live_client,
+        "SELECT memory_id::VARCHAR, injected FROM retrieval_items "
+        f"WHERE retrieval_id = {sql_literal(res['retrieval_id'])} ORDER BY rank",
+    )
+    assert item_rows == [(m1["memory_id"], True), (m2["memory_id"], False)]
+
+
+def test_run_context_hook_fails_open_when_unreachable_or_slow(down_cfg, tmp_path):
+    payload = {
+        "session_id": "droid-down-1",
+        "cwd": "/tmp/work/hook-down",
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+    }
+
+    # Unreachable server: silent stdout, returns None, never raises.
+    out_down = io.StringIO()
+    assert (
+        run_context_hook(
+            down_cfg,
+            stdin=io.StringIO(json.dumps(payload)),
+            stdout=out_down,
+        )
+        is None
+    )
+    assert out_down.getvalue() == ""
+
+    # Slow/hanging server socket: returns None within deadline without blocking.
+    release = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def accept_and_hold() -> None:
+        try:
+            conn, _ = srv.accept()
+            release.wait(timeout=5.0)
+            conn.close()
+        except OSError:
+            pass
+
+    t = threading.Thread(target=accept_and_hold, daemon=True)
+    t.start()
+    try:
+        slow_cfg = replace(down_cfg, port=port)
+        slow_cfg.home.mkdir(parents=True, exist_ok=True)
+        slow_cfg.token_path.write_text("0123456789abcdef0123456789abcdef")
+        slow_cfg.token_path.chmod(0o600)
+
+        out_slow = io.StringIO()
+        started = time.monotonic()
+        res = run_context_hook(
+            slow_cfg,
+            stdin=io.StringIO(json.dumps(payload)),
+            stdout=out_slow,
+            deadline=0.15,
+        )
+        elapsed = time.monotonic() - started
+        assert res is None
+        assert out_slow.getvalue() == ""
+        assert elapsed < 1.0
+    finally:
+        release.set()
+        srv.close()

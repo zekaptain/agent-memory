@@ -327,8 +327,9 @@ If you changed the database home or port, include `AGENT_MEMORY_HOME` and
 | Tool | What it does |
 |---|---|
 | `recall` | Search active memories with full-text ranking, returning recorded `source_event_ids`, structured lesson `claims` (when present), and a `retrieval_id` for `cite`. |
+| `recall_events` | Search past captured user messages and replies by text, grouped by session around the best match, with a `retrieval_id` and event IDs for `cite`. |
 | `remember` | Store a memory. Identical content is confirmed, not duplicated. |
-| `cite` | Record which retrieved memories a reply used. |
+| `cite` | Record which retrieved memories or events a reply used. |
 | `review` | Quarantine, retire, confirm, or flag a contradiction. It refuses to approve. |
 | `relate` | Record a relation between two entities. |
 | `graph` | Retrieve relations around an entity. |
@@ -339,6 +340,25 @@ If you changed the database home or port, include `AGENT_MEMORY_HOME` and
 `0009` finds a memory about migration 0009, and `python` does not find
 `python3`. A home that has not had migration 0010 finds nothing by a
 number (see [Migration safety](#migration-safety)).
+
+`recall_events` searches past captured events by text with no
+write-maintained index (`strategy = "event_text_v1"`), recording a
+retrieval, one `retrieval_event_items` row per returned event, and
+misses on the same recall path. It returns matching `user_msg` and
+`assistant_msg` events grouped by session, each with its best match and
+surrounding context (`context_window`, default `1`), bounded by
+`max_sessions` (default `5`) and `max_chars` (default `6000`). By
+default it reads sessions of the caller's project only (`[<project>]`);
+pass other project names or `["*"]` in `scopes` to read outside the
+current project, and pass `since` (ISO-8601 timestamp) to bound the
+scan by time span. `memory_recall` and `memory_write` events are never
+returned; `tool_call` and `tool_result` require `include_tools=true`
+and are framed as untrusted data. Every returned event passes
+`quarantine.screen_text` and blob-spilled content is named by
+reference. Pass `retrieval_id` and `context_event_ids` to `cite` when
+relying on returned events so `why_answer` records the citation with
+its retrieval. `mem bridge` exposes the same `recall_events` operation
+over NDJSON stdio.
 
 `sources` expands the linked events behind an active memory through the
 recorded recall path (`strategy = "memory_sources_v1"`), returning a

@@ -282,7 +282,7 @@ model that is not on this machine. See "What omp hands an extension" in
 
 | Harness | Events | Payload | Gaps for capture |
 |---------|--------|---------|------------------|
-| Droid (`~/.factory/hooks.json`) | `SessionStart` (`source`: startup, resume, clear, compact), `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PreCompact`, `Stop`, `SubagentStop`, `Notification`, `SessionEnd` | JSON on stdin: `session_id`, `transcript_path`, `cwd`, `permission_mode`, `hook_event_name`, `message_id`; tool hooks add `tool_name`, `tool_input`, `tool_response`; `SubagentStop` adds `task_name`, `task_result`; a `SessionStart` after `/clear` in a terminal adds `previous_session_id`. Default timeout 60 s. | No hook carries the assistant reply; read the transcript. `SessionStart` repeats per resume and compaction. No hook command runs to its end when Droid exits in a terminal. |
+| Droid (`~/.factory/hooks.json`) | `SessionStart` (`source`: startup, resume, clear, compact), `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PreCompact`, `Stop`, `SubagentStop`, `Notification`, `SessionEnd` | JSON on stdin: `session_id`, `transcript_path`, `cwd`, `permission_mode`, `hook_event_name`, `message_id`; tool hooks add `tool_name`, `tool_input`, `tool_response`; `SubagentStop` adds `task_name`, `task_result`; a `SessionStart` after `/clear` in a terminal adds `previous_session_id`. Default timeout 60 s. | No hook carries the assistant reply; read the transcript. `SessionStart` repeats per resume and compaction. No hook command runs to its end when Droid exits in a terminal. Neither hooks nor transcripts carry the running Droid version, so `harness_version` is unset for Droid. |
 | Vibe (`~/.vibe/hooks.toml`) | `pre_tool`, `post_tool`, `post_agent` | JSON on stdin: `session_id`, `parent_session_id`, `transcript_path`, `cwd`, `hook_event_name`; tool hooks add `tool_name`, `tool_call_id`, `tool_input`, `tool_status`, `tool_output`, `tool_output_text`, `tool_error`. Default timeout 60 s. | No prompt, session, or compaction hooks; `post_agent` carries no text. Project-level hooks load only in trusted folders. Plugin-declared hooks do not run yet. |
 | omp (an extension: a TypeScript module given with `-e`, or found in `~/.omp/agent/extensions/` or `.omp/extensions/` by omp's source) | Raised on 2026-11-24: `session_start`, `session_before_switch`, `session_switch`, `session_before_branch`, `session_branch`, `session_before_compact`, `session.compacting`, `session_compact`, `session_stop`, `session_shutdown`, `input`, `before_agent_start`, `agent_start`, `agent_end`, `context`, `turn_start`, `turn_end`, `message_start`, `message_update`, `message_end`, `assistant_message`, `before_provider_request`, `after_provider_response`, `tool_call`, `tool_result`, `tool_execution_start`, `tool_execution_update`, `tool_execution_end`, `before_subagent_spawn`. Registered and not raised: 23 more, among them `session_clear`, `auto_compaction_*`, and `tool_approval_*`. | In process, as values: whole messages, tool inputs and results, the compaction's entry; the session's id, file, and entries from the function's context. A function has 30 s, and 2 s at `session_shutdown`. | No message carries an id. `session_start` once in a process, and none after a switch or a branch. No `session_stop` after a signal or a time limit, or in a spawned session. A slow function at `tool_call` fails the call. An MCP server is told nothing of the session. Not checked in a terminal. |
 | Amp (`.amp/plugins/*.ts`) | `session.start`, `agent.start`, `tool.call`, `tool.result`, `agent.end` | In-process: thread id, prompt and message id on `agent.start`; `toolUseID`, `tool`, `input`, `status`, `output` on tool events; every `ThreadMessage` of the turn on `agent.end`. | No compaction or session-end event; `onDispose` runs on unload for about 3 s. |
@@ -721,11 +721,14 @@ Verified against the code in the audit of 2026-11 and still open.
   line to a file failed the same way. A `SessionEnd` that Droid raises
   while it goes on running, after `/clear` or a change of session, runs
   as it should.
-- No session records Droid's version. `sessions.harness_version` is
-  empty for all 166 Droid sessions of the production home. No hook
-  payload carries the version, and the `version` in a transcript's
-  first entry, which an import takes for it, is the format's: 2 for a
-  session of 1.17.2 and for one of 1.18.0 (`adapters/droid.py`).
+- Droid exposes no running-process version to hooks or transcripts (the
+  installed `droid --version` can differ from an already-running process,
+  and the `version` field in a transcript's first entry is the transcript
+  format version, `2` across CLI versions). As settled for MEM-31,
+  `DroidAdapter.from_transcript` no longer reads `entry["version"]` as
+  `harness_version`, and `harness_version` is unset (`NULL`) for Droid
+  sessions (`adapters/droid.py`). Historical observations imported before
+  that change keep what they recorded.
 - The first import of a long session runs inside its `Stop` hook and
   takes seconds: 8.75 s for a transcript of 41.9 MB, 13.2 s for one of
   61.0 MB, and 13.6 s for one of 79.3 MB in a running Droid on
@@ -969,9 +972,12 @@ it names, or out of the tracker.
   memory limit. Approved, and measured on 2026-11-23: see "Matching
   text over events" under "Growth".
 - MEM-3. An agent can recall events by text, as a new strategy for the
-  recall path. Waiting for the usefulness experiment to show where
-  recall of memories fails. What MEM-2 measured favors a match with no
-  index, bounded to a span of time.
+  recall path. Built on 2026-12-01 (`recall_events`, strategy
+  `event_text_v1`, migration `0011_event_retrieval_items.sql`): no-index
+  `ILIKE` search with optional `since` time bound, project-scoped by
+  default, grouped by session around the best match, quarantine-screened,
+  with `retrieval_event_items` and `why_answer` citation support; see
+  "Recall events by text" in [phase-1-spec.md](phase-1-spec.md).
 - MEM-4. An agent can read on from a recalled event: the events around
   it, or a session's first and last messages. Waiting with MEM-3.
 - MEM-5. Report how many captured sessions make a recall at all, by
@@ -987,24 +993,25 @@ it names, or out of the tracker.
   "What a terminal and a `SessionStart` hook's stdout showed" in
   [phase-1-spec.md](phase-1-spec.md).
 - MEM-7. `mem` prints a bounded block of active memories for a project
-  and records the retrieval under a strategy of its own. Waiting for a
-  recall-rate check on sessions that actually have memory tools on a
-  populated ledger: MEM-5 found 0 recalls on 0 memories and could not
-  tell which sessions had memory tools attached.
+  and records the retrieval under a strategy of its own. Built (`mem context`,
+  strategy `session_start_v1`).
 - MEM-8. A Droid session is given that block once when it starts, by a
   second hook command that a user opts in to; `mem event` still prints
-  nothing. Waiting for MEM-7, and it needs a record under `docs/adr/`.
-  MEM-6 found that such a block reaches the agent, that the hook runs
-  again at every resume and compaction, and that an import records the
-  block as text of the session.
+  nothing. Built on 2026-12-01 (`mem hooks install --session-start-context`,
+  `mem context --from-hook`, [ADR 0011](adr/0011-session-start-context-hook.md)).
+  Prints only on `startup` and `clear` and fails open under a 2 s deadline.
+  Live transcript check in an interactive Droid session still pending.
 - MEM-9. Admission records, without a model, whether the exact values
   in a rule are in the lines its claims cite. It changes no action.
   Approved and built on 2026-11-25.
 - MEM-10. A dry run reads active memories against their source events
   with a local model, and writes no memory and no review action.
-  Waiting for a count: how many active memories in the production home
-  name source events. Checked on 2026-11-25: 0 (the production home
-  holds 0 memories).
+  Built on 2026-12-01 (`mem recheck`, strategy `recheck_active_sources_v1`):
+  reads active memories naming `memory_sources` via `run_recall`, reports
+  how many active memories were passed over for naming none, calls
+  `model_call.call` with the judge's `grounded`/`faithful` questions,
+  bounds memory count and per-call evidence characters, resumes via
+  append-only JSONL state, and writes no memories or review actions.
 - MEM-11. That re-check records a confirmation, or a flag for a human.
   It never approves, retires, or accepts. Waiting for what the dry run
   of MEM-10 finds. Decided at triage: a memory the re-check finds
@@ -1048,11 +1055,18 @@ Proposed on 2026-11-24, with the choice of omp. None is approved:
   where today `mem serve` does and every client goes through Quack and
   its authorization hook; what becomes of admission, the judge, and
   Droid capture, which are Python; an estimate made from the code; and
-  a record under `docs/adr/`, because it is hard to reverse. Checked
-  on 2026-11-24: DuckDB's Node client 2.0.1 loads under Bun 1.4.5 and
-  Node 25.9.0, installs `fts` and `quack`, and reads a `VARIANT`. Not
-  checked: the client inside omp's binary, a TypeScript client of a
-  running `mem serve`, and a 2.0.1 client on a file that 2.0.0 wrote.
+  a record under `docs/adr/`, because it is hard to reverse. MEM-32
+  verified on 2026-11-30 (see
+  [ts-duckdb-verification.md](ts-duckdb-verification.md)): under Bun
+  1.4.5 and Node 25.9.0, `@duckdb/node-api` `2.0.1-r.1` (DuckDB `v2.0.1`)
+  applies migrations 0001 through 0010 with matching SHA-256 checksums,
+  reads/writes `VARIANT`, runs migration 0010 FTS queries, enforces
+  append-only triggers and external-access lockdown during Parquet export,
+  connects over Quack to Python's `mem serve` with `mem_authorize`
+  refusing disallowed statements, and interops bidirectionally with
+  Python `duckdb` `2.0.0` files. Inside `omp` `v19.4.0`, bare imports of
+  `@duckdb/node-api` load the native addon only when `node_modules` sits
+  in directory ancestry (not without external npm dependencies).
 - Memories in the context of an omp session when it starts. By omp's
   source, what a function returns at `before_agent_start` can add a
   message; that was not seen in a run. It waits with MEM-7 for the

@@ -857,3 +857,54 @@ def test_native_proposals_are_not_reconstructed_as_legacy(con, trust):
     assert "legacy_acceptance_ambiguous" not in codes(report)
     assert report.legacy_acceptances == ()
     assert not any(f.severity == "error" for f in report.findings)
+
+
+def test_audit_counts_retrieval_event_items_and_catches_mismatch(con):
+    ids = [new_id() for _ in range(7)]
+    rows = synthetic_chain(ids, WHEN)
+    rows.pop("retrieval_items")
+    rows["retrievals"][0]["strategy"] = "event_text_v1"
+    rows["retrievals"][0]["returned"] = 1
+    rows["retrieval_event_items"] = [
+        {
+            "retrieval_id": ids[6],
+            "rank": 1,
+            "event_id": ids[1],
+            "score": 1.5,
+            "score_components": {"is_match": 1.0},
+            "injected": True,
+        }
+    ]
+    insert_rows(con, rows)
+    assert "retrieval_item_count_mismatch" not in codes(check(con))
+
+    # A second event retrieval whose returned count disagrees with injected rows is diagnosed.
+    rid2 = new_id()
+    insert_rows(
+        con,
+        {
+            "retrievals": [
+                {
+                    "retrieval_id": rid2,
+                    "session_id": ids[0],
+                    "request_event_id": ids[2],
+                    "query_text": "bad count",
+                    "scopes": ["global"],
+                    "strategy": "event_text_v1",
+                    "candidates": 1,
+                    "returned": 2,
+                }
+            ],
+            "retrieval_event_items": [
+                {
+                    "retrieval_id": rid2,
+                    "rank": 1,
+                    "event_id": ids[1],
+                    "score": 1.0,
+                    "score_components": {"is_match": 1.0},
+                    "injected": True,
+                }
+            ],
+        },
+    )
+    assert "retrieval_item_count_mismatch" in codes(check(con))

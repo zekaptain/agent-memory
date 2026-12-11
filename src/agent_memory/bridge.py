@@ -7,11 +7,16 @@ import json
 import math
 import os
 import sys
+import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, TextIO
 
+from .adapters.base import project_of
+from .adapters.droid import _NEW_SESSION as DROID_NEW_SESSION
+from .adapters.droid import AGENT_ID as DROID_AGENT_ID
+from .capture.pipeline import deadline_from_env
 from .capture.session import Observed
 from .config import Config, ConfigError
 from .lifecycle import HUMAN_AGENT, LifecycleError
@@ -22,11 +27,33 @@ DEFAULT_BRIDGE_AGENT = "oh-my-pi"
 DEFAULT_CACHE_SIZE = 32
 BRIDGE = Observed("mem-bridge", "record", "mem_bridge_v1", ())
 CONTEXT = Observed("mem context", "record", "mem_cli_v1")
+CONTEXT_HOOK = Observed("mem context", "hook", "mem_hook_context_v1")
+_HOOK_RETRIEVAL_FOOTER_LEN = len("\nretrieval_id: ") + 36
 SUPPORTED_OPS = frozenset(
-    {"recall", "remember", "cite", "review", "sources", "status", "session_context"}
+    {
+        "recall",
+        "recall_events",
+        "remember",
+        "cite",
+        "review",
+        "sources",
+        "status",
+        "session_context",
+    }
 )
 
 _RECALL_KEYS = frozenset({"query", "scopes", "limit", "types"})
+_RECALL_EVENTS_KEYS = frozenset(
+    {
+        "query",
+        "scopes",
+        "include_tools",
+        "since",
+        "context_window",
+        "max_sessions",
+        "max_chars",
+    }
+)
 _REMEMBER_KEYS = frozenset(
     {
         "content",
@@ -163,6 +190,19 @@ def _dispatch(tools: MemoryTools, op: str, args: Mapping[str, Any]) -> dict[str,
             scopes=_opt_str_list(args, "scopes"),
             limit=_opt_int(args, "limit", DEFAULT_LIMIT),
             types=_opt_str_list(args, "types"),
+        )
+    if op == "recall_events":
+        _check_allowed_keys(args, _RECALL_EVENTS_KEYS, op)
+        return tools.recall_events(
+            query=_req_str(args, "query"),
+            scopes=_opt_str_list(args, "scopes"),
+            include_tools=_opt_bool(args, "include_tools", False),
+            since=_opt_str(args, "since"),
+            context_window=_opt_int(
+                args, "context_window", ranking.EVENT_TEXT_DEFAULT_CONTEXT_WINDOW
+            ),
+            max_sessions=_opt_int(args, "max_sessions", ranking.EVENT_TEXT_DEFAULT_MAX_SESSIONS),
+            max_chars=_opt_int(args, "max_chars", ranking.EVENT_TEXT_DEFAULT_MAX_CHARS),
         )
     if op == "remember":
         _check_allowed_keys(args, _REMEMBER_KEYS, op)
@@ -401,4 +441,106 @@ def run_context(
     elif not result["degraded"] and result["text"]:
         out.write(result["text"] + "\n")
         out.flush()
+    return result
+
+
+def run_context_hook(
+    cfg: Config,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    scopes: Sequence[str] | None = None,
+    max_items: int = ranking.SESSION_START_DEFAULT_MAX_ITEMS,
+    max_chars: int = ranking.SESSION_START_DEFAULT_MAX_CHARS,
+    agent_id: str = DROID_AGENT_ID,
+    deadline: float | None = None,
+) -> dict[str, Any] | None:
+    """Handle a Droid `SessionStart` hook payload on stdin without failing or blocking.
+
+    Queries `session_start_v1` and prints a bounded block of active memories (with
+    `retrieval_id` for citation) ONLY when `hook_event_name == "SessionStart"` and
+    `source` starts a new session (`startup` or `clear`). Prints nothing and records no
+    retrieval on `resume`, `compact`, any other event/source, or malformed input. Fails
+    open (prints nothing, returns None) when the server is unreachable, slow, or errors.
+    """
+    in_stream = sys.stdin if stdin is None else stdin
+    out_stream = sys.stdout if stdout is None else stdout
+    try:
+        raw = in_stream.read()
+    except OSError:
+        return None
+    if not raw or not raw.strip():
+        return None
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("hook_event_name") != "SessionStart":
+        return None
+    if payload.get("source") not in DROID_NEW_SESSION:
+        return None
+    hsid = payload.get("session_id")
+    if not isinstance(hsid, str) or not hsid.strip():
+        return None
+
+    raw_cwd = payload.get("cwd")
+    cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else None
+    project = project_of(cwd)
+
+    clamped_chars = ranking.clamp_session_max_chars(max_chars)
+    query_max_chars = max(
+        ranking.SESSION_START_MIN_CHARS, clamped_chars - _HOOK_RETRIEVAL_FOOTER_LEN
+    )
+    effective_deadline = deadline_from_env() if deadline is None else max(0.0, float(deadline))
+
+    result_box: list[dict[str, Any]] = []
+
+    def work() -> None:
+        tools = MemoryTools(
+            cfg,
+            agent_id,
+            harness_session_id=hsid,
+            project=project,
+            cwd=cwd,
+            observed=CONTEXT_HOOK,
+        )
+        try:
+            res = tools.session_context(
+                scopes=scopes,
+                max_items=max_items,
+                max_chars=query_max_chars,
+            )
+            result_box.append(res)
+        except Exception:
+            return
+        finally:
+            with contextlib.suppress(Exception):
+                tools.close()
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(effective_deadline)
+    if worker.is_alive() or not result_box:
+        return None
+
+    result = result_box[0]
+    if result.get("degraded"):
+        return None
+    if not result.get("text"):
+        return result
+
+    rendered = str(result["text"])
+    retrieval_id = result.get("retrieval_id")
+    if isinstance(retrieval_id, str) and retrieval_id:
+        footer = f"\nretrieval_id: {retrieval_id}"
+        if len(rendered) + len(footer) <= clamped_chars:
+            rendered = rendered + footer
+    result = {**result, "text": rendered, "char_count": len(rendered), "max_chars": clamped_chars}
+    try:
+        out_stream.write(rendered + "\n")
+        out_stream.flush()
+    except OSError:
+        return None
     return result

@@ -53,7 +53,10 @@ def test_droid_transcript_maps_every_entry_type():
     assert start.session is not None
     assert start.session.cwd == "/Users/tester/code/demo"
     assert start.session.project == "demo"
-    assert start.session.harness_version == "2"
+    # Transcript `version` (2) is the format version, not Droid's binary version.
+    assert start.session.harness_version is None
+    assert start.observation is not None
+    assert start.observation["session_metadata"]["harness_version"] is None
     assert start.session.model == "test-model-1"
     assert start.session.metadata == {"title": "Fixture session"}
     assert start.content == "Fixture session"
