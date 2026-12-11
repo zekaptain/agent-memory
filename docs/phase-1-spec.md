@@ -2451,3 +2451,39 @@ memory provenance without opening arbitrary raw-event reads (MEM-45).
   `sources` in `_RECALL_OPERATIONS` and classifies `memory_sources_v1`
   ledger-only retrievals as `operation = "sources"`.
 
+### Opt-in Droid `SessionStart` context hook (2026-12-01)
+
+`mem hooks` and `mem context` support opt-in session-start memory
+injection for Droid as a second command at `SessionStart` beside capture
+(MEM-8; see [ADR 0011](adr/0011-session-start-context-hook.md)).
+
+- **Opt-in installation (`hooks.py`).** `mem hooks install` installs
+  only `mem event` by default. Passing `--session-start-context` (with
+  optional `--context-max-chars` and `--context-max-items`) installs a
+  second command at `SessionStart` only:
+  `<mem> --home <home> --port <port> context --from-hook --agent factory-droid`.
+  `mem event` is unchanged and still prints nothing on stdout.
+  `mem hooks status` reports `SessionStart(context)` (`off`, `installed`,
+  `differs`, or `repeated N times`), and `mem hooks uninstall` removes
+  both managed `mem event` and `mem context` commands while preserving
+  all other hooks (including longer commands wrapping `mem`).
+- **Start filtering and fail-open hook execution (`bridge.py`, `cli.py`).**
+  `mem context --from-hook` reads the Droid `SessionStart` JSON payload
+  from stdin and prints the bounded block only when `hook_event_name` is
+  `SessionStart` and `source` is `startup` or `clear`. On `resume`,
+  `compact`, invalid input, an unreachable server, or timeout past
+  `AGENT_MEMORY_DEADLINE` (default 2 s), it prints nothing on stdout,
+  records no retrieval when skipped, and exits 0. `main()` maps Typer
+  usage exit code 2 to 1 for `mem context --from-hook` (via `runs_hook`)
+  so it never blocks Droid.
+- **Provenance.** The retrieval runs through `run_recall` with strategy
+  `session_start_v1` in the same deterministic `factory-droid` ledger
+  session (`harness_session_id = session_id`, `project = project_of(cwd)`),
+  reserves 51 characters of `max_chars` for `\nretrieval_id: <uuid>`,
+  and stays strictly within `max_chars` so replies can cite the injected
+  memories and `why_answer` records them.
+- **Not yet checked in a live interactive Droid session:** running
+  `droid` with `--session-start-context` installed and verifying the
+  resulting `hook-context-*-SessionStart` transcript entry end to end
+  (Droid CLI requires an interactive session or an external model call).
+

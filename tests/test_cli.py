@@ -35,7 +35,7 @@ def test_version_and_help(mem):
     assert (code, out.strip()) == (0, "agent-memory 0.1.0")
     code, out, _ = mem("--help")
     assert code == 0
-    for command in ("init", "migrate", "serve", "sql", "export", "smoke"):
+    for command in ("init", "migrate", "serve", "sql", "export", "smoke", "context"):
         assert command in out
 
 
@@ -132,3 +132,25 @@ def test_render_table():
         "(2 rows)",
     ]
     assert render_table([], [], 5) == "OK"
+
+
+def test_context_from_hook_never_exits_2_and_fails_open(mem, monkeypatch):
+    import io
+
+    code, _, _ = mem("context", "--from-hook", "--no-such-option")
+    assert code == 1
+    code, _, _ = mem("context", "--no-such-option")
+    assert code == 2
+
+    payload = json.dumps(
+        {
+            "session_id": "cli-hook-sess",
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "cwd": "/tmp/demo",
+        }
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+    code, out, _ = mem("context", "--from-hook")
+    assert code == 0
+    assert out == ""
