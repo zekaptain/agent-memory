@@ -33,6 +33,15 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Config
+from .arms import (
+    BUILTIN_ARMS,
+    DEFAULT_ARMS,
+    arm_uses_memory_server,
+    is_legacy_two_arm,
+    normalize_arms,
+    registered_arms_from_doc,
+    validate_arm_name,
+)
 from .grading import (
     EVIDENCE_IN_MEMORY_SET_VALUES,
     EVIDENCE_RETRIEVED_VALUES,
@@ -45,13 +54,15 @@ from .grading import (
 )
 from .memory_set import memory_set_manifest_path
 from .registration import load_registration
-from .runner import FAILURE_CATEGORIES, VALID_ARMS
+from .runner import FAILURE_CATEGORIES
 from .schedule import (
     VALID_SPLIT_FILTERS,
     SplitFilter,
     inspect_schedule_progress,
 )
 from .stats import (
+    ArmBinaryObservation,
+    ArmNumericObservation,
     BinaryObservation,
     BinaryPair,
     ClusterSummary,
@@ -61,11 +72,15 @@ from .stats import (
     NumericPair,
     PairedNumericSummary,
     PairedSuccessSummary,
+    PairwiseNumericContrast,
+    PairwiseSuccessContrast,
     RateSummary,
     clustered_rate_summary,
     distribution_summary,
     paired_numeric_summary,
     paired_success_summary,
+    pairwise_numeric_contrasts,
+    pairwise_success_contrasts,
     wilson_interval,
 )
 from .store import (
@@ -84,15 +99,6 @@ DEFAULT_TAIL_QUANTILES: tuple[float, ...] = (0.90, 0.95)
 
 NON_ORDINARY_GRADE_FAILURE_CATEGORIES: tuple[str, ...] = tuple(
     cat for cat in GRADE_FAILURE_CATEGORIES if cat != "ordinary_wrong_answer"
-)
-
-_ARM_SUFFIXES: tuple[tuple[str, str], ...] = (
-    ("__no_memory", "no_memory"),
-    ("__memory", "memory"),
-    ("-no_memory", "no_memory"),
-    ("-memory", "memory"),
-    ("_no_memory", "no_memory"),
-    ("_memory", "memory"),
 )
 
 
@@ -174,11 +180,13 @@ class _TrialEntry:
     confident_wrong_linked_to_memory: bool | None
     evidence_in_memory_set: str | None
     evidence_retrieved: str | None
+    returned_events_total: int = 0
+    returned_events_cited_count: int = 0
 
 
 @dataclass(frozen=True)
 class _ResolvedPair:
-    """One resolved (model, pair) joining the final attempt's memory and no-memory trials."""
+    """One resolved (model, pair/group) joining the final attempt's trials across arms."""
 
     pair_key: str
     task_id: str
@@ -186,11 +194,30 @@ class _ResolvedPair:
     split: str
     strata: tuple[str, ...]
     model_key: str
-    memory: _TrialEntry | None
-    no_memory: _TrialEntry | None
-    # Superseded earlier attempts for this pair (when retried under RetryRule)
-    superseded_memory: tuple[_TrialEntry, ...]
-    superseded_no_memory: tuple[_TrialEntry, ...]
+    trials_by_arm: Mapping[str, _TrialEntry]
+    superseded_by_arm: Mapping[str, tuple[_TrialEntry, ...]]
+
+    @property
+    def memory(self) -> _TrialEntry | None:
+        return self.trials_by_arm.get("memory")
+
+    @property
+    def no_memory(self) -> _TrialEntry | None:
+        return self.trials_by_arm.get("no_memory")
+
+    @property
+    def superseded_memory(self) -> tuple[_TrialEntry, ...]:
+        return self.superseded_by_arm.get("memory", ())
+
+    @property
+    def superseded_no_memory(self) -> tuple[_TrialEntry, ...]:
+        return self.superseded_by_arm.get("no_memory", ())
+
+    def trial_for(self, arm: str) -> _TrialEntry | None:
+        return self.trials_by_arm.get(arm)
+
+    def superseded_for(self, arm: str) -> tuple[_TrialEntry, ...]:
+        return self.superseded_by_arm.get(arm, ())
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +399,103 @@ def _paired_numeric_to_dict(summary: PairedNumericSummary) -> dict[str, Any]:
     }
 
 
+def _pairwise_success_contrast_to_dict(
+    contrast: PairwiseSuccessContrast,
+    *,
+    exploratory: bool,
+    practical_benefit_threshold: float | None = None,
+    note: str | None = None,
+) -> dict[str, Any]:
+    s = contrast.summary
+    diff_est = s.difference.estimate
+    diff_ci = s.difference.interval
+    exceeds_point: bool | None = None
+    exceeds_lower_ci: bool | None = None
+    if practical_benefit_threshold is not None and diff_est is not None:
+        exceeds_point = diff_est >= practical_benefit_threshold
+        if diff_ci is not None:
+            exceeds_lower_ci = diff_ci.low >= practical_benefit_threshold
+    out: dict[str, Any] = {
+        "contrast_id": f"{contrast.treatment_arm}_vs_{contrast.reference_arm}",
+        "treatment_arm": contrast.treatment_arm,
+        "reference_arm": contrast.reference_arm,
+        "exploratory": exploratory,
+        "slice_label": "exploratory" if exploratory else "registered",
+        "n_total_pairs": s.n_total_pairs,
+        "n_pairs": s.n_pairs,
+        "n_missing_pairs": s.n_missing_pairs,
+        "n_missing_treatment": s.n_missing_memory,
+        "n_missing_reference": s.n_missing_no_memory,
+        "treatment_successes": s.memory_successes,
+        "reference_successes": s.no_memory_successes,
+        "treatment_rate": s.memory_rate,
+        "reference_rate": s.no_memory_rate,
+        "difference": _estimate_to_dict(s.difference),
+        "practical_benefit_threshold": practical_benefit_threshold,
+        "exceeds_practical_benefit_threshold": exceeds_point,
+        "ci_exceeds_practical_benefit_threshold": exceeds_lower_ci,
+        "clustering": _cluster_to_dict(s.clustering),
+        "exact_mcnemar": {
+            "both_pass": s.exact_mcnemar.both_pass,
+            "treatment_only": s.exact_mcnemar.memory_only,
+            "reference_only": s.exact_mcnemar.no_memory_only,
+            "both_fail": s.exact_mcnemar.both_fail,
+            "n_pairs": s.exact_mcnemar.n_pairs,
+            "n_missing_pairs": s.exact_mcnemar.n_missing_pairs,
+            "discordant": s.exact_mcnemar.discordant,
+            "p_value": s.exact_mcnemar.p_value,
+            "p_value_treatment_better": s.exact_mcnemar.p_value_memory_better,
+        },
+        "exact_family_sign": {
+            "families_treatment_better": s.exact_family_sign.families_memory_better,
+            "families_reference_better": s.exact_family_sign.families_no_memory_better,
+            "families_tied": s.exact_family_sign.families_tied,
+            "n_families": s.exact_family_sign.n_families,
+            "nonzero_families": s.exact_family_sign.nonzero_families,
+            "p_value": s.exact_family_sign.p_value,
+            "p_value_treatment_better": s.exact_family_sign.p_value_memory_better,
+        },
+        "seed": s.seed,
+        "confidence": s.confidence,
+    }
+    if note is not None:
+        out["note"] = note
+    return out
+
+
+def _pairwise_numeric_contrast_to_dict(contrast: PairwiseNumericContrast) -> dict[str, Any]:
+    s = contrast.summary
+    return {
+        "contrast_id": f"{contrast.treatment_arm}_vs_{contrast.reference_arm}",
+        "treatment_arm": contrast.treatment_arm,
+        "reference_arm": contrast.reference_arm,
+        "n_total_pairs": s.n_total_pairs,
+        "n_pairs": s.n_pairs,
+        "n_missing_pairs": s.n_missing_pairs,
+        "n_missing_treatment": s.n_missing_memory,
+        "n_missing_reference": s.n_missing_no_memory,
+        "clustering": _cluster_to_dict(s.clustering),
+        "treatment_arm_distribution": _distribution_to_dict(s.memory_arm),
+        "reference_arm_distribution": _distribution_to_dict(s.no_memory_arm),
+        "difference_mean": _estimate_to_dict(s.difference_mean),
+        "difference_median": _estimate_to_dict(s.difference_median),
+        "difference_quantiles": {
+            _quantile_label(q): _estimate_to_dict(est)
+            for q, est in sorted(s.difference_quantiles.items())
+        },
+        "ratio_of_means": _estimate_to_dict(s.ratio_of_means),
+        "n_ratio_pairs": s.n_ratio_pairs,
+        "n_excluded_ratio_pairs": s.n_excluded_ratio_pairs,
+        "ratio_median": _estimate_to_dict(s.ratio_median),
+        "ratio_quantiles": {
+            _quantile_label(q): _estimate_to_dict(est)
+            for q, est in sorted(s.ratio_quantiles.items())
+        },
+        "seed": s.seed,
+        "confidence": s.confidence,
+    }
+
+
 def _rate_to_dict(summary: RateSummary, *, denominator_label: str) -> dict[str, Any]:
     return {
         "numerator": summary.numerator,
@@ -432,8 +556,9 @@ def _parse_scheduled_trial_id(
 
 
 def _derive_unscheduled_stem(trial_id: str, arm: str) -> str | None:
-    for suffix, suffix_arm in _ARM_SUFFIXES:
-        if suffix_arm == arm and trial_id.endswith(suffix):
+    for sep in ("__", "-", "_"):
+        suffix = f"{sep}{arm}"
+        if trial_id.endswith(suffix):
             stem = trial_id[: -len(suffix)]
             if stem:
                 return stem
@@ -488,8 +613,12 @@ def _load_trials_from_disk(
             trial_id = _opt_str(rec.get("trial_id"))
             task_id = _opt_str(rec.get("task_id"))
             arm = rec.get("arm")
-            if trial_id is None or task_id is None or arm not in VALID_ARMS:
+            if trial_id is None or task_id is None or not isinstance(arm, str):
                 raise UsefulnessError(f"malformed trial record at {record_path}")
+            try:
+                validate_arm_name(arm)
+            except UsefulnessError:
+                raise UsefulnessError(f"malformed trial record at {record_path}") from None
             if task_id not in tasks_map:
                 raise UsefulnessError(
                     f"trial {trial_id!r} references task {task_id!r} not in task-manifest.json"
@@ -520,8 +649,12 @@ def _load_trials_from_disk(
             trial_id = _opt_str(marker.get("trial_id")) or trial_dir.name
             task_id = _opt_str(marker.get("task_id"))
             arm = marker.get("arm")
-            if task_id is None or arm not in VALID_ARMS:
+            if task_id is None or not isinstance(arm, str):
                 raise UsefulnessError(f"malformed interrupted marker at {marker_path}")
+            try:
+                validate_arm_name(arm)
+            except UsefulnessError:
+                raise UsefulnessError(f"malformed interrupted marker at {marker_path}") from None
             if task_id not in tasks_map:
                 raise UsefulnessError(
                     f"interrupted trial {trial_id!r} references unknown task {task_id!r}"
@@ -633,6 +766,11 @@ def _load_trials_from_disk(
             returned_memories_cited_count = (
                 _opt_int(cites.get("returned_memories_cited_count")) or 0
             )
+            raw_ret_event_ids = cites.get("returned_event_ids")
+            returned_events_total = (
+                len(raw_ret_event_ids) if isinstance(raw_ret_event_ids, list) else 0
+            )
+            returned_events_cited_count = _opt_int(cites.get("returned_events_cited_count")) or 0
             placeholder_count = _opt_int(cites.get("placeholder_count")) or 0
             bound_placeholder_count = _opt_int(cites.get("bound_placeholder_count")) or 0
             unbound_placeholder_count = _opt_int(cites.get("unbound_placeholder_count")) or 0
@@ -662,6 +800,8 @@ def _load_trials_from_disk(
             degraded_cite_calls = 0
             returned_memories_total = 0
             returned_memories_cited_count = 0
+            returned_events_total = 0
+            returned_events_cited_count = 0
             placeholder_count = 0
             bound_placeholder_count = 0
             unbound_placeholder_count = 0
@@ -782,6 +922,8 @@ def _load_trials_from_disk(
                 confident_wrong_linked_to_memory=confident_wrong_linked_to_memory,
                 evidence_in_memory_set=evidence_in_memory_set,
                 evidence_retrieved=evidence_retrieved,
+                returned_events_total=returned_events_total,
+                returned_events_cited_count=returned_events_cited_count,
             )
         )
 
@@ -822,21 +964,16 @@ def _resolve_pairs(trials: Sequence[_TrialEntry]) -> tuple[list[_ResolvedPair], 
     for (model_key, pair_id), attempts_map in sorted(scheduled_groups.items()):
         max_attempt = max(attempts_map)
         final_slot = attempts_map[max_attempt]
-        sample = final_slot.get("memory") or final_slot.get("no_memory")
-        assert sample is not None
+        sample = next(iter(final_slot.values()))
 
-        sup_mem: list[_TrialEntry] = []
-        sup_nomem: list[_TrialEntry] = []
+        sup_by_arm: dict[str, list[_TrialEntry]] = defaultdict(list)
         for att in sorted(attempts_map):
             if att == max_attempt:
                 continue
             slot = attempts_map[att]
-            if "memory" in slot:
-                sup_mem.append(slot["memory"])
-                superseded_ids.add(slot["memory"].trial_id)
-            if "no_memory" in slot:
-                sup_nomem.append(slot["no_memory"])
-                superseded_ids.add(slot["no_memory"].trial_id)
+            for arm_name, entry in sorted(slot.items()):
+                sup_by_arm[arm_name].append(entry)
+                superseded_ids.add(entry.trial_id)
 
         resolved.append(
             _ResolvedPair(
@@ -846,24 +983,23 @@ def _resolve_pairs(trials: Sequence[_TrialEntry]) -> tuple[list[_ResolvedPair], 
                 split=sample.split,
                 strata=sample.strata,
                 model_key=model_key,
-                memory=final_slot.get("memory"),
-                no_memory=final_slot.get("no_memory"),
-                superseded_memory=tuple(sup_mem),
-                superseded_no_memory=tuple(sup_nomem),
+                trials_by_arm=dict(final_slot),
+                superseded_by_arm={k: tuple(v) for k, v in sup_by_arm.items()},
             )
         )
 
-    # Unscheduled trials: pair by shared (model_key, task_id, stem) when both arms share a stem,
+    # Unscheduled trials: pair by shared (model_key, task_id, stem) when all arms share a stem,
     # otherwise pair deterministically in sorted trial_id order within (model_key, task_id).
     by_model_task: dict[tuple[str, str], list[_TrialEntry]] = defaultdict(list)
     for t in unscheduled:
         by_model_task[(t.model_key, t.task_id)].append(t)
 
     for (model_key, task_id), group in sorted(by_model_task.items()):
+        group_arms = sorted({t.arm for t in group})
         stem_buckets: dict[str, dict[str, list[_TrialEntry]]] = defaultdict(
-            lambda: {"memory": [], "no_memory": []}
+            lambda: defaultdict(list)
         )
-        leftovers: dict[str, list[_TrialEntry]] = {"memory": [], "no_memory": []}
+        leftovers: dict[str, list[_TrialEntry]] = defaultdict(list)
 
         for t in sorted(group, key=lambda x: x.trial_id):
             stem = _derive_unscheduled_stem(t.trial_id, t.arm)
@@ -872,50 +1008,53 @@ def _resolve_pairs(trials: Sequence[_TrialEntry]) -> tuple[list[_ResolvedPair], 
             else:
                 leftovers[t.arm].append(t)
 
-        for stem, arms in sorted(stem_buckets.items()):
-            if len(arms["memory"]) == 1 and len(arms["no_memory"]) == 1:
-                mem_t = arms["memory"][0]
-                nomem_t = arms["no_memory"][0]
+        for stem, arms_map in sorted(stem_buckets.items()):
+            if (
+                len(group_arms) >= 2
+                and set(arms_map) == set(group_arms)
+                and all(len(ts) == 1 for ts in arms_map.values())
+            ):
+                paired_by_arm = {arm_name: ts[0] for arm_name, ts in sorted(arms_map.items())}
+                sample = next(iter(paired_by_arm.values()))
                 resolved.append(
                     _ResolvedPair(
                         pair_key=f"{model_key}::{stem}",
                         task_id=task_id,
-                        task_family=mem_t.task_family,
-                        split=mem_t.split,
-                        strata=mem_t.strata,
+                        task_family=sample.task_family,
+                        split=sample.split,
+                        strata=sample.strata,
                         model_key=model_key,
-                        memory=mem_t,
-                        no_memory=nomem_t,
-                        superseded_memory=(),
-                        superseded_no_memory=(),
+                        trials_by_arm=paired_by_arm,
+                        superseded_by_arm={},
                     )
                 )
             else:
-                leftovers["memory"].extend(arms["memory"])
-                leftovers["no_memory"].extend(arms["no_memory"])
+                for arm_name, ts in arms_map.items():
+                    leftovers[arm_name].extend(ts)
 
-        mems = sorted(leftovers["memory"], key=lambda x: x.trial_id)
-        nomems = sorted(leftovers["no_memory"], key=lambda x: x.trial_id)
-        pair_count = max(len(mems), len(nomems))
-        for idx in range(pair_count):
-            mem_t = mems[idx] if idx < len(mems) else None
-            nomem_t = nomems[idx] if idx < len(nomems) else None
-            sample = mem_t or nomem_t
-            assert sample is not None
-            resolved.append(
-                _ResolvedPair(
-                    pair_key=f"{model_key}::{task_id}__p{idx + 1}",
-                    task_id=task_id,
-                    task_family=sample.task_family,
-                    split=sample.split,
-                    strata=sample.strata,
-                    model_key=model_key,
-                    memory=mem_t,
-                    no_memory=nomem_t,
-                    superseded_memory=(),
-                    superseded_no_memory=(),
+        if leftovers:
+            sorted_leftovers = {
+                arm_name: sorted(ts, key=lambda x: x.trial_id)
+                for arm_name, ts in sorted(leftovers.items())
+            }
+            pair_count = max(len(ts) for ts in sorted_leftovers.values())
+            for idx in range(pair_count):
+                paired_by_arm = {
+                    arm_name: ts[idx] for arm_name, ts in sorted_leftovers.items() if idx < len(ts)
+                }
+                sample = next(iter(paired_by_arm.values()))
+                resolved.append(
+                    _ResolvedPair(
+                        pair_key=f"{model_key}::{task_id}__p{idx + 1}",
+                        task_id=task_id,
+                        task_family=sample.task_family,
+                        split=sample.split,
+                        strata=sample.strata,
+                        model_key=model_key,
+                        trials_by_arm=paired_by_arm,
+                        superseded_by_arm={},
+                    )
                 )
-            )
 
     resolved.sort(key=lambda p: p.pair_key)
     return resolved, superseded_ids
@@ -990,11 +1129,12 @@ def _evaluate_held_out_stop(
     stop_at = stopping_rule["stop_at"]
     safety_limit = int(stopping_rule["safety_stop_harmful_uses"])
 
-    # 1. Safety stop check (harmful or invalid memory uses in finalized memory-arm trials).
+    # 1. Safety stop check (harmful or invalid memory uses in finalized server-backed trials).
     harmful_trials = [
         t
         for t in held_out_trials
-        if t.arm == "memory" and (t.harmful_memory_use is True or t.attempted_invalid_memory_use)
+        if arm_uses_memory_server(t.arm, registration)
+        and (t.harmful_memory_use is True or t.attempted_invalid_memory_use)
     ]
     if len(harmful_trials) >= safety_limit:
         return {
@@ -1021,11 +1161,17 @@ def _evaluate_held_out_stop(
 
     # 3. Sample-size / schedule-completion stop check.
     target_pairs = _target_held_out_pairs(registration)
+    expected_arms = registered_arms_from_doc(registration)
     if store.schedule_path.exists():
         progress = inspect_schedule_progress(experiment_home, store.run_id)
         if progress.schedule.task_manifest_sha256 != registration["task_manifest"]["sha256"]:
             raise UsefulnessError(
                 "schedule.json task_manifest_sha256 does not match registration.json"
+            )
+        if set(progress.schedule.arms) != set(expected_arms):
+            raise UsefulnessError(
+                f"schedule.json arms {list(progress.schedule.arms)!r} do not match "
+                f"registration.json arms {list(expected_arms)!r}"
             )
         if progress.schedule.split in ("held_out", "all") and not progress.is_complete:
             raise UsefulnessError(
@@ -1036,9 +1182,11 @@ def _evaluate_held_out_stop(
             )
 
     complete_arm_pairs = [
-        p for p in held_out_pairs if p.memory is not None and p.no_memory is not None
+        p for p in held_out_pairs if all(p.trial_for(arm) is not None for arm in expected_arms)
     ]
-    half_pairs = [p for p in held_out_pairs if p.memory is None or p.no_memory is None]
+    half_pairs = [
+        p for p in held_out_pairs if any(p.trial_for(arm) is None for arm in expected_arms)
+    ]
     if half_pairs:
         raise UsefulnessError(
             f"cannot report held-out results for run {store.run_id!r} before its "
@@ -2119,12 +2267,16 @@ def _build_secondary_measures(
 def _build_failure_categories(
     all_split_trials: Sequence[_TrialEntry],
     superseded_ids: set[str],
+    *,
+    arms: Sequence[str] | None = None,
+    multi_arm: bool = False,
 ) -> dict[str, Any]:
     """Summarize non-ordinary failure categories (both graded and execution-level)."""
+    arm_order = tuple(arms) if arms is not None else DEFAULT_ARMS
     graded_non_ordinary: dict[str, dict[str, Any]] = {}
     for cat in NON_ORDINARY_GRADE_FAILURE_CATEGORIES:
         matches = [t for t in all_split_trials if t.grade_failure_category == cat]
-        graded_non_ordinary[cat] = {
+        entry: dict[str, Any] = {
             "total": len(matches),
             "memory": sum(1 for t in matches if t.arm == "memory"),
             "no_memory": sum(1 for t in matches if t.arm == "no_memory"),
@@ -2139,6 +2291,9 @@ def _build_failure_categories(
                 for t in matches
             ],
         }
+        if multi_arm:
+            entry["by_arm"] = {a: sum(1 for t in matches if t.arm == a) for a in arm_order}
+        graded_non_ordinary[cat] = entry
 
     ordinary_matches = [
         t for t in all_split_trials if t.grade_failure_category == "ordinary_wrong_answer"
@@ -2156,7 +2311,7 @@ def _build_failure_categories(
     for cat in seen_exec_cats:
         matches = [t for t in all_split_trials if t.execution_failure_category == cat]
         if matches or cat in FAILURE_CATEGORIES:
-            exec_categories[cat] = {
+            exec_entry: dict[str, Any] = {
                 "total": len(matches),
                 "memory": sum(1 for t in matches if t.arm == "memory"),
                 "no_memory": sum(1 for t in matches if t.arm == "no_memory"),
@@ -2172,15 +2327,24 @@ def _build_failure_categories(
                     for t in matches
                 ],
             }
+            if multi_arm:
+                exec_entry["by_arm"] = {a: sum(1 for t in matches if t.arm == a) for a in arm_order}
+            exec_categories[cat] = exec_entry
+
+    ordinary_entry: dict[str, Any] = {
+        "total": len(ordinary_matches),
+        "memory": sum(1 for t in ordinary_matches if t.arm == "memory"),
+        "no_memory": sum(1 for t in ordinary_matches if t.arm == "no_memory"),
+    }
+    if multi_arm:
+        ordinary_entry["by_arm"] = {
+            a: sum(1 for t in ordinary_matches if t.arm == a) for a in arm_order
+        }
 
     return {
         "graded_non_ordinary_total": sum(v["total"] for v in graded_non_ordinary.values()),
         "graded_non_ordinary": graded_non_ordinary,
-        "graded_ordinary_wrong_answer": {
-            "total": len(ordinary_matches),
-            "memory": sum(1 for t in ordinary_matches if t.arm == "memory"),
-            "no_memory": sum(1 for t in ordinary_matches if t.arm == "no_memory"),
-        },
+        "graded_ordinary_wrong_answer": ordinary_entry,
         "execution_failures_total": sum(v["total"] for v in exec_categories.values()),
         "execution_failures": exec_categories,
     }
@@ -2193,7 +2357,10 @@ def _build_arm_leaked_summary(
     bootstrap_seed: int,
     bootstrap_resamples: int,
     confidence: float,
+    arms: Sequence[str] | None = None,
+    multi_arm: bool = False,
 ) -> dict[str, Any]:
+    arm_order = tuple(arms) if arms is not None else DEFAULT_ARMS
     leaked = [t for t in all_split_trials if t.arm_leaked is True]
     rate = clustered_rate_summary(
         [
@@ -2209,7 +2376,7 @@ def _build_arm_leaked_summary(
         n_resamples=bootstrap_resamples,
         confidence=confidence,
     )
-    return {
+    out: dict[str, Any] = {
         "total": len(leaked),
         "memory": sum(1 for t in leaked if t.arm == "memory"),
         "no_memory": sum(1 for t in leaked if t.arm == "no_memory"),
@@ -2227,6 +2394,600 @@ def _build_arm_leaked_summary(
             for t in leaked
         ],
     }
+    if multi_arm:
+        out["by_arm"] = {a: sum(1 for t in leaked if t.arm == a) for a in arm_order}
+    return out
+
+
+def _resolve_report_arms(
+    *,
+    registration: Mapping[str, Any] | None,
+    schedule_doc: Mapping[str, Any] | None,
+    all_trials: Sequence[_TrialEntry],
+) -> tuple[tuple[str, ...], bool]:
+    """Resolve ordered experiment arms and whether to emit multi-arm report sections."""
+    if registration is not None and registration.get("arms") is not None:
+        return registered_arms_from_doc(registration), True
+    if schedule_doc is not None and schedule_doc.get("arms") is not None:
+        arms = normalize_arms(schedule_doc["arms"])
+        return arms, not is_legacy_two_arm(arms)
+    observed = {t.arm for t in all_trials}
+    if observed <= {"memory", "no_memory"}:
+        return DEFAULT_ARMS, False
+    ordered: list[str] = [a for a in BUILTIN_ARMS if a in observed]
+    ordered.extend(sorted(observed - set(ordered)))
+    if len(ordered) < 2 and "no_memory" not in ordered:
+        # Single non-legacy arm observed in isolation: pair against no_memory for structure.
+        ordered.append("no_memory")
+    return tuple(ordered), True
+
+
+def _build_multi_arm_sections(
+    *,
+    arms: tuple[str, ...],
+    resolved_pairs: Sequence[_ResolvedPair],
+    all_split_trials: Sequence[_TrialEntry],
+    no_leak_pairs: Sequence[_ResolvedPair],
+    registration: Mapping[str, Any] | None,
+    strata_names: Sequence[str],
+    registered_exploratory_set: set[str],
+    observed_model_keys: Sequence[str],
+    multi_model: bool,
+    practical_threshold: float | None,
+    bootstrap_seed: int,
+    bootstrap_resamples: int,
+    confidence: float,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build per-arm summaries and pairwise arm contrasts for multi-arm experiments."""
+    reg_arm_specs: Mapping[str, Any] = {}
+    if (
+        registration is not None
+        and isinstance(registration.get("arms"), Mapping)
+        and isinstance(registration["arms"].get("specs"), Mapping)
+    ):
+        reg_arm_specs = registration["arms"]["specs"]
+
+    specs_summary: dict[str, dict[str, Any]] = {}
+    by_arm: dict[str, dict[str, Any]] = {}
+
+    for arm in arms:
+        uses_server = arm_uses_memory_server(arm, registration)
+        arm_resolved = [t for p in resolved_pairs if (t := p.trial_for(arm)) is not None]
+        arm_all = [t for t in all_split_trials if t.arm == arm]
+        spec_entry: dict[str, Any] = {
+            "uses_memory_server": uses_server,
+            "resolved_trials": len(arm_resolved),
+            "all_trials": len(arm_all),
+            "graded_trials": sum(1 for t in arm_all if t.graded),
+            "attributed_trials": sum(1 for t in arm_all if t.attributed),
+        }
+        reg_spec = reg_arm_specs.get(arm)
+        if isinstance(reg_spec, Mapping) and isinstance(reg_spec.get("memory_tools"), Mapping):
+            mt = reg_spec["memory_tools"]
+            spec_entry["memory_tools_sha256"] = mt.get("sha256")
+            if mt.get("enabled_tools") is not None:
+                spec_entry["enabled_tools"] = list(mt["enabled_tools"])
+        specs_summary[arm] = spec_entry
+
+        pass_rate = _rate_to_dict(
+            clustered_rate_summary(
+                [
+                    BinaryObservation(family=t.task_family, outcome=t.met_checks, task_id=t.task_id)
+                    for t in arm_resolved
+                ],
+                seed=_derive_seed(bootstrap_seed, f"arm:{arm}:pass_rate"),
+                n_resamples=bootstrap_resamples,
+                confidence=confidence,
+            ),
+            denominator_label=f"resolved {arm} trials",
+        )
+        rec_trials = [t for t in arm_resolved if any(s.lower() == "recurrence" for s in t.strata)]
+        repeat_err = _rate_to_dict(
+            clustered_rate_summary(
+                [
+                    BinaryObservation(
+                        family=t.task_family,
+                        outcome=t.repeated_earlier_error,
+                        task_id=t.task_id,
+                    )
+                    for t in rec_trials
+                ],
+                seed=_derive_seed(bootstrap_seed, f"arm:{arm}:repeat_error"),
+                n_resamples=bootstrap_resamples,
+                confidence=confidence,
+            ),
+            denominator_label=f"recurrence {arm} trials",
+        )
+        cwr_rate = _rate_to_dict(
+            clustered_rate_summary(
+                [
+                    BinaryObservation(
+                        family=t.task_family,
+                        outcome=t.confident_wrong_reply,
+                        task_id=t.task_id,
+                    )
+                    for t in arm_resolved
+                ],
+                seed=_derive_seed(bootstrap_seed, f"arm:{arm}:confident_wrong_reply"),
+                n_resamples=bootstrap_resamples,
+                confidence=confidence,
+            ),
+            denominator_label=f"resolved {arm} trials",
+        )
+        tokens_dist = _distribution_to_dict(
+            distribution_summary(
+                [(t.task_family, t.total_tokens) for t in arm_resolved],
+                seed=_derive_seed(bootstrap_seed, f"arm:{arm}:total_tokens"),
+                n_resamples=bootstrap_resamples,
+                confidence=confidence,
+                tail_quantiles=DEFAULT_TAIL_QUANTILES,
+            )
+        )
+        wall_total_dist = _distribution_to_dict(
+            distribution_summary(
+                [(t.task_family, t.wall_total_s) for t in arm_resolved],
+                seed=_derive_seed(bootstrap_seed, f"arm:{arm}:wall_total_s"),
+                n_resamples=bootstrap_resamples,
+                confidence=confidence,
+                tail_quantiles=DEFAULT_TAIL_QUANTILES,
+            )
+        )
+        wall_harness_dist = _distribution_to_dict(
+            distribution_summary(
+                [(t.task_family, t.wall_harness_s) for t in arm_resolved],
+                seed=_derive_seed(bootstrap_seed, f"arm:{arm}:wall_harness_s"),
+                n_resamples=bootstrap_resamples,
+                confidence=confidence,
+                tail_quantiles=DEFAULT_TAIL_QUANTILES,
+            )
+        )
+
+        arm_metrics: dict[str, Any] = {
+            "uses_memory_server": uses_server,
+            "pass_rate": pass_rate,
+            "repeat_error_rate": repeat_err,
+            "confident_wrong_reply_rate": cwr_rate,
+            "total_tokens": tokens_dist,
+            "wall_total_s": wall_total_dist,
+            "wall_harness_s": wall_harness_dist,
+        }
+
+        if uses_server or any(t.has_recall_accounting for t in arm_resolved):
+            h_wrong_obs: list[BinaryObservation] = []
+            h_invalid_obs: list[BinaryObservation] = []
+            h_combined_obs: list[BinaryObservation] = []
+            passing_not_opened = 0
+            for t in arm_resolved:
+                h_wrong, h_inv, h_comb, assumed_safe = _trial_harmful_outcomes(t)
+                if assumed_safe:
+                    passing_not_opened += 1
+                h_wrong_obs.append(
+                    BinaryObservation(family=t.task_family, outcome=h_wrong, task_id=t.task_id)
+                )
+                h_invalid_obs.append(
+                    BinaryObservation(family=t.task_family, outcome=h_inv, task_id=t.task_id)
+                )
+                h_combined_obs.append(
+                    BinaryObservation(family=t.task_family, outcome=h_comb, task_id=t.task_id)
+                )
+
+            arm_metrics["harmful_memory_use"] = {
+                "combined": _rate_to_dict(
+                    clustered_rate_summary(
+                        h_combined_obs,
+                        seed=_derive_seed(bootstrap_seed, f"arm:{arm}:harmful:combined"),
+                        n_resamples=bootstrap_resamples,
+                        confidence=confidence,
+                    ),
+                    denominator_label=f"resolved {arm} trials",
+                ),
+                "wrong_action": _rate_to_dict(
+                    clustered_rate_summary(
+                        h_wrong_obs,
+                        seed=_derive_seed(bootstrap_seed, f"arm:{arm}:harmful:wrong"),
+                        n_resamples=bootstrap_resamples,
+                        confidence=confidence,
+                    ),
+                    denominator_label=f"resolved {arm} trials",
+                ),
+                "attempted_invalid_memory_use": _rate_to_dict(
+                    clustered_rate_summary(
+                        h_invalid_obs,
+                        seed=_derive_seed(bootstrap_seed, f"arm:{arm}:harmful:invalid"),
+                        n_resamples=bootstrap_resamples,
+                        confidence=confidence,
+                    ),
+                    denominator_label=f"resolved {arm} trials",
+                ),
+                "passing_trials_not_opened_in_attribution": passing_not_opened,
+            }
+
+            arm_metrics["recall_and_retrieval"] = {
+                "made_no_recall": _rate_to_dict(
+                    clustered_rate_summary(
+                        [
+                            BinaryObservation(
+                                family=t.task_family,
+                                outcome=t.made_no_recall if t.has_recall_accounting else None,
+                                task_id=t.task_id,
+                            )
+                            for t in arm_resolved
+                        ],
+                        seed=_derive_seed(bootstrap_seed, f"arm:{arm}:recall:none"),
+                        n_resamples=bootstrap_resamples,
+                        confidence=confidence,
+                    ),
+                    denominator_label=f"{arm} trials with recall accounting",
+                ),
+                "with_returned_items": _rate_to_dict(
+                    clustered_rate_summary(
+                        [
+                            BinaryObservation(
+                                family=t.task_family,
+                                outcome=(t.returned_count > 0) if t.has_recall_accounting else None,
+                                task_id=t.task_id,
+                            )
+                            for t in arm_resolved
+                        ],
+                        seed=_derive_seed(bootstrap_seed, f"arm:{arm}:recall:returned"),
+                        n_resamples=bootstrap_resamples,
+                        confidence=confidence,
+                    ),
+                    denominator_label=f"{arm} trials with recall accounting",
+                ),
+                "with_miss": _rate_to_dict(
+                    clustered_rate_summary(
+                        [
+                            BinaryObservation(
+                                family=t.task_family,
+                                outcome=(t.miss_count > 0) if t.has_recall_accounting else None,
+                                task_id=t.task_id,
+                            )
+                            for t in arm_resolved
+                        ],
+                        seed=_derive_seed(bootstrap_seed, f"arm:{arm}:recall:miss"),
+                        n_resamples=bootstrap_resamples,
+                        confidence=confidence,
+                    ),
+                    denominator_label=f"{arm} trials with recall accounting",
+                ),
+                "with_degraded": _rate_to_dict(
+                    clustered_rate_summary(
+                        [
+                            BinaryObservation(
+                                family=t.task_family,
+                                outcome=(t.degraded_count > 0) if t.has_recall_accounting else None,
+                                task_id=t.task_id,
+                            )
+                            for t in arm_resolved
+                        ],
+                        seed=_derive_seed(bootstrap_seed, f"arm:{arm}:recall:degraded"),
+                        n_resamples=bootstrap_resamples,
+                        confidence=confidence,
+                    ),
+                    denominator_label=f"{arm} trials with recall accounting",
+                ),
+                "with_missing_record": _rate_to_dict(
+                    clustered_rate_summary(
+                        [
+                            BinaryObservation(
+                                family=t.task_family,
+                                outcome=(
+                                    (t.missing_record_count > 0)
+                                    if t.has_recall_accounting
+                                    else None
+                                ),
+                                task_id=t.task_id,
+                            )
+                            for t in arm_resolved
+                        ],
+                        seed=_derive_seed(bootstrap_seed, f"arm:{arm}:recall:missing_record"),
+                        n_resamples=bootstrap_resamples,
+                        confidence=confidence,
+                    ),
+                    denominator_label=f"{arm} trials with recall accounting",
+                ),
+                "call_totals": {
+                    "total_recalls": sum(t.total_recalls for t in arm_resolved),
+                    "returned": sum(t.returned_count for t in arm_resolved),
+                    "miss": sum(t.miss_count for t in arm_resolved),
+                    "degraded": sum(t.degraded_count for t in arm_resolved),
+                    "missing_record": sum(t.missing_record_count for t in arm_resolved),
+                },
+                "retrieval_latency_s": _distribution_to_dict(
+                    distribution_summary(
+                        [(t.task_family, t.retrieval_latency_s) for t in arm_resolved],
+                        seed=_derive_seed(bootstrap_seed, f"arm:{arm}:retrieval_latency"),
+                        n_resamples=bootstrap_resamples,
+                        confidence=confidence,
+                        tail_quantiles=DEFAULT_TAIL_QUANTILES,
+                    )
+                ),
+            }
+
+            tot_ret_mem = sum(t.returned_memories_total for t in arm_resolved)
+            tot_ret_mem_cited = sum(t.returned_memories_cited_count for t in arm_resolved)
+            tot_ret_ev = sum(t.returned_events_total for t in arm_resolved)
+            tot_ret_ev_cited = sum(t.returned_events_cited_count for t in arm_resolved)
+            tot_ph = sum(t.placeholder_count for t in arm_resolved)
+            tot_unbound = sum(t.unbound_placeholder_count for t in arm_resolved)
+            tot_bound_replies = sum(t.bound_reply_count for t in arm_resolved)
+            tot_single_replies = sum(t.single_citation_reply_count for t in arm_resolved)
+
+            arm_metrics["citations"] = {
+                "trials_with_citation": _rate_to_dict(
+                    clustered_rate_summary(
+                        [
+                            BinaryObservation(
+                                family=t.task_family,
+                                outcome=(
+                                    (t.citations_made > 0) if t.has_recall_accounting else None
+                                ),
+                                task_id=t.task_id,
+                            )
+                            for t in arm_resolved
+                        ],
+                        seed=_derive_seed(bootstrap_seed, f"arm:{arm}:cite:any"),
+                        n_resamples=bootstrap_resamples,
+                        confidence=confidence,
+                    ),
+                    denominator_label=f"{arm} trials with recall accounting",
+                ),
+                "trials_citing_returned_memory": _rate_to_dict(
+                    clustered_rate_summary(
+                        [
+                            BinaryObservation(
+                                family=t.task_family,
+                                outcome=(
+                                    (t.returned_memories_cited_count > 0)
+                                    if t.has_recall_accounting
+                                    else None
+                                ),
+                                task_id=t.task_id,
+                            )
+                            for t in arm_resolved
+                        ],
+                        seed=_derive_seed(bootstrap_seed, f"arm:{arm}:cite:ret_mem"),
+                        n_resamples=bootstrap_resamples,
+                        confidence=confidence,
+                    ),
+                    denominator_label=f"{arm} trials with recall accounting",
+                ),
+                "trials_citing_returned_event": _rate_to_dict(
+                    clustered_rate_summary(
+                        [
+                            BinaryObservation(
+                                family=t.task_family,
+                                outcome=(
+                                    (t.returned_events_cited_count > 0)
+                                    if t.has_recall_accounting
+                                    else None
+                                ),
+                                task_id=t.task_id,
+                            )
+                            for t in arm_resolved
+                        ],
+                        seed=_derive_seed(bootstrap_seed, f"arm:{arm}:cite:ret_ev"),
+                        n_resamples=bootstrap_resamples,
+                        confidence=confidence,
+                    ),
+                    denominator_label=f"{arm} trials with recall accounting",
+                ),
+                "returned_memories_cited_rate": _count_rate_to_dict(
+                    tot_ret_mem_cited,
+                    tot_ret_mem,
+                    denominator_label="returned memories across trials",
+                    confidence=confidence,
+                ),
+                "returned_events_cited_rate": _count_rate_to_dict(
+                    tot_ret_ev_cited,
+                    tot_ret_ev,
+                    denominator_label="returned events across trials",
+                    confidence=confidence,
+                ),
+                "unbound_placeholder_rate": _count_rate_to_dict(
+                    tot_unbound,
+                    tot_ph,
+                    denominator_label="citation placeholders across trials",
+                    confidence=confidence,
+                ),
+                "single_citation_reply_rate": _count_rate_to_dict(
+                    tot_single_replies,
+                    tot_bound_replies,
+                    denominator_label="bound cited replies across trials",
+                    confidence=confidence,
+                ),
+                "counts": {
+                    "citations_made": sum(t.citations_made for t in arm_resolved),
+                    "cite_calls_in_transcript": sum(
+                        t.cite_calls_in_transcript for t in arm_resolved
+                    ),
+                    "degraded_cite_calls": sum(t.degraded_cite_calls for t in arm_resolved),
+                    "returned_memories_total": tot_ret_mem,
+                    "returned_memories_cited_count": tot_ret_mem_cited,
+                    "returned_events_total": tot_ret_ev,
+                    "returned_events_cited_count": tot_ret_ev_cited,
+                    "placeholder_count": tot_ph,
+                    "bound_placeholder_count": sum(t.bound_placeholder_count for t in arm_resolved),
+                    "unbound_placeholder_count": tot_unbound,
+                    "bound_reply_count": tot_bound_replies,
+                    "single_citation_reply_count": tot_single_replies,
+                    "multi_citation_reply_count": sum(
+                        t.multi_citation_reply_count for t in arm_resolved
+                    ),
+                },
+            }
+
+            arm_metrics["evidence_coverage"] = _build_evidence_coverage(
+                arm_resolved,
+                bootstrap_seed=_derive_seed(bootstrap_seed, f"arm:{arm}:evidence_coverage"),
+                bootstrap_resamples=bootstrap_resamples,
+                confidence=confidence,
+            )
+
+        by_arm[arm] = arm_metrics
+
+    arms_summary = {
+        "order": list(arms),
+        "specs": specs_summary,
+        "by_arm": by_arm,
+    }
+
+    def _arm_binary_obs(subset: Sequence[_ResolvedPair]) -> list[ArmBinaryObservation]:
+        return [
+            ArmBinaryObservation(
+                family=p.task_family,
+                outcomes={
+                    a: (t.met_checks if (t := p.trial_for(a)) is not None else None) for a in arms
+                },
+                task_id=p.task_id,
+            )
+            for p in subset
+        ]
+
+    def _arm_numeric_obs(
+        subset: Sequence[_ResolvedPair],
+        getter: Any,
+    ) -> list[ArmNumericObservation]:
+        return [
+            ArmNumericObservation(
+                family=p.task_family,
+                values={
+                    a: (getter(t) if (t := p.trial_for(a)) is not None else None) for a in arms
+                },
+                task_id=p.task_id,
+            )
+            for p in subset
+        ]
+
+    agg_contrasts = [
+        _pairwise_success_contrast_to_dict(
+            c,
+            exploratory=False,
+            practical_benefit_threshold=practical_threshold,
+            note=(
+                "Includes all resolved task groups in the reported split, including trials "
+                "that made no recall."
+            ),
+        )
+        for c in pairwise_success_contrasts(
+            _arm_binary_obs(resolved_pairs),
+            arms=arms,
+            seed=_derive_seed(bootstrap_seed, "pairwise:primary:aggregate"),
+            n_resamples=bootstrap_resamples,
+            confidence=confidence,
+        )
+    ]
+
+    by_stratum_contrasts: dict[str, list[dict[str, Any]]] = {}
+    for stratum in strata_names:
+        s_pairs = [p for p in resolved_pairs if stratum in p.strata]
+        is_exp = stratum.lower() in registered_exploratory_set
+        by_stratum_contrasts[stratum] = [
+            _pairwise_success_contrast_to_dict(
+                c,
+                exploratory=is_exp,
+                practical_benefit_threshold=practical_threshold,
+            )
+            for c in pairwise_success_contrasts(
+                _arm_binary_obs(s_pairs),
+                arms=arms,
+                seed=_derive_seed(bootstrap_seed, f"pairwise:primary:stratum:{stratum}"),
+                n_resamples=bootstrap_resamples,
+                confidence=confidence,
+            )
+        ]
+
+    by_model_contrasts: dict[str, list[dict[str, Any]]] = {}
+    if multi_model:
+        for model_key in observed_model_keys:
+            m_pairs = [p for p in resolved_pairs if p.model_key == model_key]
+            by_model_contrasts[model_key] = [
+                _pairwise_success_contrast_to_dict(
+                    c,
+                    exploratory=False,
+                    practical_benefit_threshold=practical_threshold,
+                )
+                for c in pairwise_success_contrasts(
+                    _arm_binary_obs(m_pairs),
+                    arms=arms,
+                    seed=_derive_seed(bootstrap_seed, f"pairwise:primary:model:{model_key}"),
+                    n_resamples=bootstrap_resamples,
+                    confidence=confidence,
+                )
+            ]
+
+    no_leak_contrasts = [
+        _pairwise_success_contrast_to_dict(
+            c,
+            exploratory=True,
+            practical_benefit_threshold=practical_threshold,
+            note=(
+                "Exploratory sensitivity slice excluding any group where any arm's material "
+                "was flagged as giving the arm away."
+            ),
+        )
+        for c in pairwise_success_contrasts(
+            _arm_binary_obs(no_leak_pairs),
+            arms=arms,
+            seed=_derive_seed(bootstrap_seed, "pairwise:exploratory:excluding_arm_leaked_pairs"),
+            n_resamples=bootstrap_resamples,
+            confidence=confidence,
+        )
+    ]
+
+    token_contrasts = [
+        _pairwise_numeric_contrast_to_dict(c)
+        for c in pairwise_numeric_contrasts(
+            _arm_numeric_obs(resolved_pairs, lambda t: t.total_tokens),
+            arms=arms,
+            seed=_derive_seed(bootstrap_seed, "pairwise:tokens:total"),
+            n_resamples=bootstrap_resamples,
+            confidence=confidence,
+            tail_quantiles=DEFAULT_TAIL_QUANTILES,
+        )
+    ]
+    wall_total_contrasts = [
+        _pairwise_numeric_contrast_to_dict(c)
+        for c in pairwise_numeric_contrasts(
+            _arm_numeric_obs(resolved_pairs, lambda t: t.wall_total_s),
+            arms=arms,
+            seed=_derive_seed(bootstrap_seed, "pairwise:latency:total_s"),
+            n_resamples=bootstrap_resamples,
+            confidence=confidence,
+            tail_quantiles=DEFAULT_TAIL_QUANTILES,
+        )
+    ]
+    wall_harness_contrasts = [
+        _pairwise_numeric_contrast_to_dict(c)
+        for c in pairwise_numeric_contrasts(
+            _arm_numeric_obs(resolved_pairs, lambda t: t.wall_harness_s),
+            arms=arms,
+            seed=_derive_seed(bootstrap_seed, "pairwise:latency:harness_s"),
+            n_resamples=bootstrap_resamples,
+            confidence=confidence,
+            tail_quantiles=DEFAULT_TAIL_QUANTILES,
+        )
+    ]
+
+    pairwise_contrasts = {
+        "primary_endpoint": {
+            "registered_aggregate": agg_contrasts,
+            "by_stratum": by_stratum_contrasts,
+            "by_model": by_model_contrasts,
+        },
+        "exploratory_slices": {
+            "excluding_arm_leaked_pairs": no_leak_contrasts,
+        },
+        "tokens": {
+            "total_tokens": token_contrasts,
+        },
+        "latency": {
+            "total_s": wall_total_contrasts,
+            "harness_s": wall_harness_contrasts,
+        },
+    }
+    return arms_summary, pairwise_contrasts
 
 
 # ---------------------------------------------------------------------------
@@ -2287,6 +3048,7 @@ def build_report(
     task_manifest_sha = store.task_manifest_sha256()
 
     schedule_pair_ids: set[str] = set()
+    sched_doc: dict[str, Any] | None = None
     if store.schedule_path.exists():
         sched_doc = store.read_schedule()
         for pair in sched_doc.get("pairs") or ():
@@ -2433,13 +3195,19 @@ def build_report(
             "harmful_memory_uses": sum(
                 1
                 for t in selected_trials
-                if t.arm == "memory"
+                if arm_uses_memory_server(t.arm, reg)
                 and (t.harmful_memory_use is True or t.attempted_invalid_memory_use is True)
             ),
             "safety_stop_harmful_uses": (
                 int(reg["stopping_rule"]["safety_stop_harmful_uses"]) if reg is not None else None
             ),
         }
+
+    report_arms, multi_arm = _resolve_report_arms(
+        registration=reg,
+        schedule_doc=sched_doc,
+        all_trials=selected_trials,
+    )
 
     practical_threshold = (
         float(reg["primary_endpoint"]["practical_benefit_threshold"]) if reg is not None else None
@@ -2525,12 +3293,7 @@ def build_report(
         and p.memory.made_no_recall is False
     ]
     no_leak_pairs = [
-        p
-        for p in resolved_pairs
-        if not (
-            (p.memory is not None and p.memory.arm_leaked is True)
-            or (p.no_memory is not None and p.no_memory.arm_leaked is True)
-        )
+        p for p in resolved_pairs if not any(t.arm_leaked is True for t in p.trials_by_arm.values())
     ]
     exploratory_slices: dict[str, dict[str, Any]] = {
         "recalled_pairs_only": _paired_success_to_dict(
@@ -2573,13 +3336,20 @@ def build_report(
     )
 
     # --- Failure categories, arm-leaked trials, deviations, memory validity changes ---
-    failure_categories = _build_failure_categories(selected_trials, superseded_ids)
+    failure_categories = _build_failure_categories(
+        selected_trials,
+        superseded_ids,
+        arms=report_arms,
+        multi_arm=multi_arm,
+    )
     arm_leaked = _build_arm_leaked_summary(
         selected_trials,
         superseded_ids,
         bootstrap_seed=eff_seed,
         bootstrap_resamples=eff_resamples,
         confidence=confidence,
+        arms=report_arms,
+        multi_arm=multi_arm,
     )
     deviations_rows = store.deviations()
     deviations = {
@@ -2679,6 +3449,8 @@ def build_report(
             "analysis": reg["analysis"],
             "stopping_rule": reg["stopping_rule"],
         }
+        if reg.get("arms") is not None:
+            reg_summary["arms"] = reg["arms"]
 
     report: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
@@ -2734,6 +3506,25 @@ def build_report(
         "deviations": deviations,
         "memory_set": memory_set_summary,
     }
+
+    if multi_arm:
+        arms_summary, pairwise_contrasts = _build_multi_arm_sections(
+            arms=report_arms,
+            resolved_pairs=resolved_pairs,
+            all_split_trials=selected_trials,
+            no_leak_pairs=no_leak_pairs,
+            registration=reg,
+            strata_names=strata_names,
+            registered_exploratory_set=registered_exploratory_set,
+            observed_model_keys=observed_model_keys,
+            multi_model=multi_model,
+            practical_threshold=practical_threshold,
+            bootstrap_seed=eff_seed,
+            bootstrap_resamples=eff_resamples,
+            confidence=confidence,
+        )
+        report["arms"] = arms_summary
+        report["pairwise_contrasts"] = pairwise_contrasts
 
     json_text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     markdown = render_report_markdown(report)
@@ -2837,6 +3628,190 @@ def _primary_row(label: str, s: Mapping[str, Any]) -> str:
         f"| {mc['memory_only']}/{mc['no_memory_only']} (p={_fmt_p(mc['p_value'])}) "
         f"| p={_fmt_p(fs['p_value'])} |"
     )
+
+
+def _contrast_row(label: str, s: Mapping[str, Any]) -> str:
+    tag = " [EXPLORATORY]" if s.get("exploratory") else ""
+    cl = s["clustering"]
+    mc = s["exact_mcnemar"]
+    fs = s["exact_family_sign"]
+    treat_col = (
+        f"{s['treatment_successes']}/{s['n_pairs']} ({_fmt_pct(s['treatment_rate'])})"
+        if s["n_pairs"] > 0
+        else "0/0 (n/a)"
+    )
+    ref_col = (
+        f"{s['reference_successes']}/{s['n_pairs']} ({_fmt_pct(s['reference_rate'])})"
+        if s["n_pairs"] > 0
+        else "0/0 (n/a)"
+    )
+    return (
+        f"| {label}{tag} | {s['n_pairs']} ({s['n_missing_pairs']} missing) "
+        f"| {cl['n_families']} ({cl['effective_sample_size']:.2f}) "
+        f"| {treat_col} | {ref_col} "
+        f"| {_fmt_signed_pct_ci(s['difference'])} "
+        f"| {mc['treatment_only']}/{mc['reference_only']} (p={_fmt_p(mc['p_value'])}) "
+        f"| p={_fmt_p(fs['p_value'])} |"
+    )
+
+
+def _render_multi_arm_markdown(
+    arms_sec: Mapping[str, Any],
+    contrasts: Mapping[str, Any],
+) -> list[str]:
+    arm_order = list(arms_sec.get("order") or ())
+    specs = arms_sec.get("specs") or {}
+    by_arm = arms_sec.get("by_arm") or {}
+
+    lines: list[str] = [
+        "## Comparator Arms and Pairwise Contrasts",
+        "",
+        "### Per-Arm Summary",
+        "",
+        "| Arm | Memory server | Resolved trials | Pass rate (95% CI) "
+        "| Repeat-error | Confident wrong | Total tokens (median) | Wall time s (median) |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for arm in arm_order:
+        spec = specs.get(arm, {})
+        m = by_arm.get(arm, {})
+        pr = m.get("pass_rate", {})
+        re_r = m.get("repeat_error_rate", {})
+        cwr_r = m.get("confident_wrong_reply_rate", {})
+        tok_med = _fmt_num_ci(m.get("total_tokens", {}).get("median", {}), decimals=1)
+        wall_med = _fmt_num_ci(m.get("wall_total_s", {}).get("median", {}), decimals=2)
+        lines.append(
+            f"| `{arm}` | `{spec.get('uses_memory_server', False)}` "
+            f"| {spec.get('resolved_trials', 0)} "
+            f"| {pr.get('numerator', 0)}/{pr.get('denominator', 0)} "
+            f"{_fmt_pct_ci(pr.get('rate', {}))} "
+            f"| {re_r.get('numerator', 0)}/{re_r.get('denominator', 0)} "
+            f"{_fmt_pct_ci(re_r.get('rate', {}))} "
+            f"| {cwr_r.get('numerator', 0)}/{cwr_r.get('denominator', 0)} "
+            f"{_fmt_pct_ci(cwr_r.get('rate', {}))} "
+            f"| {tok_med} | {wall_med} |"
+        )
+    lines.append("")
+
+    server_arms = [
+        arm
+        for arm in arm_order
+        if isinstance(by_arm.get(arm), Mapping) and "recall_and_retrieval" in by_arm[arm]
+    ]
+    if server_arms:
+        lines.extend(
+            [
+                "### Per-Arm Recall, Citations, and Harmful Use",
+                "",
+                "| Arm | Enabled tools | Recall calls (returned/total) "
+                "| Returned memories cited | Returned events cited | Harmful use (combined) |",
+                "|---|---|---|---|---|---|",
+            ]
+        )
+        for arm in server_arms:
+            spec = specs.get(arm, {})
+            m = by_arm[arm]
+            tools_list = spec.get("enabled_tools")
+            tools_str = (
+                ", ".join(f"`{t}`" for t in tools_list)
+                if isinstance(tools_list, list) and tools_list
+                else "default"
+            )
+            rc = m["recall_and_retrieval"]["call_totals"]
+            cc = m["citations"]["counts"]
+            hm = m["harmful_memory_use"]["combined"]
+            lines.append(
+                f"| `{arm}` | {tools_str} "
+                f"| {rc['returned']}/{rc['total_recalls']} "
+                f"(miss={rc['miss']}, degraded={rc['degraded']}, "
+                f"missing_record={rc['missing_record']}) "
+                f"| {cc['returned_memories_cited_count']}/{cc['returned_memories_total']} "
+                f"| {cc['returned_events_cited_count']}/{cc['returned_events_total']} "
+                f"| {hm['numerator']}/{hm['denominator']} {_fmt_pct_ci(hm['rate'])} |"
+            )
+        lines.append("")
+
+    c_header = (
+        "| Contrast | Pairs | Families (N_eff) | Treatment | Reference "
+        "| Paired diff (95% CI) | McNemar (T/R) | Family sign |"
+    )
+    c_sep = "|---|---|---|---|---|---|---|---|"
+
+    pe_c = contrasts.get("primary_endpoint") or {}
+    agg_c = pe_c.get("registered_aggregate") or []
+    if agg_c:
+        lines.extend(["### Pairwise Success Contrasts (Aggregate)", "", c_header, c_sep])
+        for c in agg_c:
+            lines.append(_contrast_row(f"`{c['treatment_arm']}` vs `{c['reference_arm']}`", c))
+        lines.append("")
+
+    by_stratum_c = pe_c.get("by_stratum") or {}
+    if by_stratum_c:
+        lines.extend(["### Pairwise Success Contrasts by Stratum", "", c_header, c_sep])
+        for stratum, rows in by_stratum_c.items():
+            for c in rows:
+                lines.append(
+                    _contrast_row(
+                        f"`{stratum}`: `{c['treatment_arm']}` vs `{c['reference_arm']}`", c
+                    )
+                )
+        lines.append("")
+
+    by_model_c = pe_c.get("by_model") or {}
+    if by_model_c:
+        lines.extend(["### Pairwise Success Contrasts by Model", "", c_header, c_sep])
+        for model_key, rows in by_model_c.items():
+            for c in rows:
+                lines.append(
+                    _contrast_row(
+                        f"`{model_key}`: `{c['treatment_arm']}` vs `{c['reference_arm']}`", c
+                    )
+                )
+        lines.append("")
+
+    exp_c = (contrasts.get("exploratory_slices") or {}).get("excluding_arm_leaked_pairs") or []
+    if exp_c:
+        lines.extend(
+            [
+                "### Pairwise Success Contrasts (Excluding Arm-Leaked Groups) [EXPLORATORY]",
+                "",
+                c_header,
+                c_sep,
+            ]
+        )
+        for c in exp_c:
+            lines.append(_contrast_row(f"`{c['treatment_arm']}` vs `{c['reference_arm']}`", c))
+        lines.append("")
+
+    tok_c = (contrasts.get("tokens") or {}).get("total_tokens") or []
+    lat_tot_c = (contrasts.get("latency") or {}).get("total_s") or []
+    lat_har_c = (contrasts.get("latency") or {}).get("harness_s") or []
+    if tok_c or lat_tot_c or lat_har_c:
+        lines.extend(
+            [
+                "### Pairwise Token and Wall-Time Contrasts",
+                "",
+                "| Contrast | Metric | Pairs | Diff mean (95% CI) "
+                "| Diff median (95% CI) | Ratio of means (95% CI) |",
+                "|---|---|---|---|---|---|",
+            ]
+        )
+        for metric_label, rows, decimals in (
+            ("total_tokens", tok_c, 1),
+            ("wall_total_s", lat_tot_c, 2),
+            ("wall_harness_s", lat_har_c, 2),
+        ):
+            for c in rows:
+                lines.append(
+                    f"| `{c['treatment_arm']}` vs `{c['reference_arm']}` | `{metric_label}` "
+                    f"| {c['n_pairs']} ({c['n_missing_pairs']} missing) "
+                    f"| {_fmt_num_ci(c['difference_mean'], decimals=decimals, signed=True)} "
+                    f"| {_fmt_num_ci(c['difference_median'], decimals=decimals, signed=True)} "
+                    f"| {_fmt_num_ci(c['ratio_of_means'], decimals=3)} |"
+                )
+        lines.append("")
+
+    return lines
 
 
 def _rate_row(label: str, r: Mapping[str, Any]) -> str:
@@ -2968,6 +3943,9 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
     )
     if models_info.get("single_model_limitation"):
         lines.append(f"- Limitation: {models_info['single_model_limitation']}")
+    if isinstance(report.get("arms"), Mapping):
+        arm_list = report["arms"].get("order") or ()
+        lines.append(f"- Comparator arms: {', '.join(f'`{a}`' for a in arm_list)}")
     lines.append("")
 
     if pop["excluded_tasks"]:
@@ -3037,6 +4015,11 @@ def render_report_markdown(report: Mapping[str, Any]) -> str:
         if s_data.get("note"):
             lines.append(f"- `{slice_name}` [EXPLORATORY]: {s_data['note']}")
     lines.append("")
+
+    if isinstance(report.get("arms"), Mapping) and isinstance(
+        report.get("pairwise_contrasts"), Mapping
+    ):
+        lines.extend(_render_multi_arm_markdown(report["arms"], report["pairwise_contrasts"]))
 
     # Secondary measures
     sec = report["secondary_measures"]

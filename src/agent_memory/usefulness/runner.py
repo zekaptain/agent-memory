@@ -33,7 +33,11 @@ from ..config import Config, ConfigError
 from ..db import MemoryClient, MemoryServer, initialize_home
 from ..endpoints import REMOTE_ENV, Unreachable, is_loopback, remote_allowed, require_egress
 from ..judge.store import private_dir, utc_now_iso
-from ..mcp_server import MCP_WORDING_ENV, load_tool_wording_file, validate_tool_wording
+from ..mcp_server import (
+    MCP_WORDING_ENV,
+    load_tool_wording_profile,
+    validate_tool_wording_profile,
+)
 from ..smoke import free_port
 from .accounting import (
     RecallAccounting,
@@ -41,6 +45,15 @@ from .accounting import (
     account_trial_recall,
     capture_trial_baseline,
     import_trial_transcript,
+)
+from .arms import (
+    VALID_ARMS as VALID_ARMS,
+)
+from .arms import (
+    Arm,
+    arm_uses_memory_server,
+    default_wording_for_arm,
+    validate_arm_name,
 )
 from .registration import (
     default_trial_config_overrides,
@@ -54,8 +67,6 @@ from .tasks import TaskSpec, assert_hidden_tests_absent, load_task, load_verifie
 
 TRIAL_RECORD_SCHEMA_VERSION = 1
 
-Arm = Literal["memory", "no_memory"]
-VALID_ARMS: tuple[Arm, ...] = ("memory", "no_memory")
 VALID_AUTO_LEVELS: tuple[str, ...] = ("low", "medium", "high")
 
 DEFAULT_MEMORY_SERVER_NAME = "agent-memory"
@@ -268,7 +279,7 @@ class RepoChanges:
 
 @dataclass(frozen=True)
 class MemoryEndpoint:
-    """Connection settings for the memory arm's dedicated per-trial ``MemoryServer``."""
+    """Connection settings for a server-backed arm's dedicated per-trial ``MemoryServer``."""
 
     home: Path
     host: str
@@ -278,6 +289,7 @@ class MemoryEndpoint:
     server_name: str = DEFAULT_MEMORY_SERVER_NAME
     wording_path: Path | None = None
     wording_sha256: str | None = None
+    enabled_tools: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -1290,17 +1302,23 @@ class ScriptedHarnessAdapter:
 # ---------------------------------------------------------------------------
 
 
-def _allowed_tools_for_arm(config: TrialConfig) -> tuple[str, ...]:
+def _allowed_tools_for_arm(
+    config: TrialConfig,
+    *,
+    uses_memory_server: bool | None = None,
+) -> tuple[str, ...]:
     base = tuple(tool for tool in config.base_tools if tool)
-    if config.arm == "memory":
+    server_backed = (
+        uses_memory_server if uses_memory_server is not None else arm_uses_memory_server(config.arm)
+    )
+    if server_backed:
         extras = [t for t in ("ToolSearch", f"MCP:{config.memory_server_name}") if t not in base]
         return (*base, *extras)
     return base
 
 
 def _validate_trial_config(config: TrialConfig) -> None:
-    if config.arm not in VALID_ARMS:
-        raise UsefulnessError(f"invalid arm {config.arm!r}: expected one of {VALID_ARMS}")
+    validate_arm_name(config.arm)
     if config.auto_level not in VALID_AUTO_LEVELS:
         raise UsefulnessError(
             f"invalid auto_level {config.auto_level!r}: expected one of {VALID_AUTO_LEVELS}"
@@ -1356,25 +1374,50 @@ def _resolve_task_for_trial(
     return task, None
 
 
+type _ResolvedWording = tuple[str, dict[str, str], tuple[str, ...] | None, str]
+
+
 def _resolve_optional_wording(
     config: TrialConfig,
-) -> tuple[str, dict[str, str], str] | None:
+) -> _ResolvedWording | None:
     if config.memory_tool_wording is not None and config.memory_tool_wording_file is not None:
         raise UsefulnessError(
             "specify at most one of memory_tool_wording or memory_tool_wording_file"
         )
     if config.memory_tool_wording_file is not None:
         try:
-            instr, descs = load_tool_wording_file(config.memory_tool_wording_file)
+            instr, descs, enabled = load_tool_wording_profile(config.memory_tool_wording_file)
         except ConfigError as exc:
             raise UsefulnessError(str(exc)) from None
-        return instr, descs, memory_tool_wording_sha256(instr, descs)
+        return (
+            instr,
+            descs,
+            enabled,
+            memory_tool_wording_sha256(instr, descs, enabled_tools=enabled),
+        )
     if config.memory_tool_wording is not None:
         try:
-            instr, descs = validate_tool_wording(config.memory_tool_wording)
+            instr, descs, enabled = validate_tool_wording_profile(config.memory_tool_wording)
         except ConfigError as exc:
             raise UsefulnessError(str(exc)) from None
-        return instr, descs, memory_tool_wording_sha256(instr, descs)
+        return (
+            instr,
+            descs,
+            enabled,
+            memory_tool_wording_sha256(instr, descs, enabled_tools=enabled),
+        )
+    # Unregistered comparator arms with built-in tool profiles (e.g. raw_event_rag,
+    # curated_memory, hybrid_layered) still enforce their toolset automatically.
+    if config.arm != "memory":
+        builtin_wording = default_wording_for_arm(config.arm)
+        if builtin_wording is not None:
+            instr, descs, enabled = validate_tool_wording_profile(builtin_wording)
+            return (
+                instr,
+                descs,
+                enabled,
+                memory_tool_wording_sha256(instr, descs, enabled_tools=enabled),
+            )
     return None
 
 
@@ -1397,10 +1440,10 @@ def resolve_trial_registration(
     task_split: str | None,
     config: TrialConfig,
     adapter: HarnessAdapter,
-) -> tuple[str | None, tuple[str, dict[str, str], str] | None, Path | None]:
+) -> tuple[str | None, _ResolvedWording | None, Path | None, bool]:
     """Enforce the held-out gate and pre-trial registration check.
 
-    Returns ``(registration_sha256, effective_wording, effective_source_home)``.
+    Returns ``(registration_sha256, effective_wording, effective_source_home, uses_memory_server)``.
     Raises ``UsefulnessError`` before any trial directory or schedule event is written
     when a held-out task has no registration or when a frozen registration does not
     match the live trial configuration.
@@ -1408,7 +1451,8 @@ def resolve_trial_registration(
     store = UsefulnessRunStore(experiment_home, run_id)
     registration_sha256: str | None = None
     effective_source_home: Path | None = config.source_home
-    effective_wording: tuple[str, dict[str, str], str] | None = None
+    effective_wording: _ResolvedWording | None = None
+    uses_memory_server = arm_uses_memory_server(config.arm)
 
     if task_split == "held_out" and not store.registration_path.exists():
         raise UsefulnessError(
@@ -1447,17 +1491,19 @@ def resolve_trial_registration(
             wording_file=config.memory_tool_wording_file,
         )
         registration_sha256 = verified_reg.registration_sha256
+        uses_memory_server = verified_reg.arm_uses_memory_server
         effective_wording = (
             verified_reg.memory_tools_instructions,
             verified_reg.memory_tools_descriptions,
+            verified_reg.memory_tools_enabled_tools,
             verified_reg.memory_tools_sha256,
         )
-        if config.arm == "memory" and effective_source_home is None:
+        if uses_memory_server and effective_source_home is None:
             effective_source_home = verified_reg.memory_set_dir
     else:
         effective_wording = _resolve_optional_wording(config)
 
-    return registration_sha256, effective_wording, effective_source_home
+    return registration_sha256, effective_wording, effective_source_home, uses_memory_server
 
 
 def run_trial(
@@ -1477,10 +1523,10 @@ def run_trial(
       manifest, memory set, environment manifest, and memory-tool wording
       whenever ``registration.json`` exists in the run.
     - Fresh git clone at ``task.commit`` with hidden tests verified absent and
-      repository-configured memory MCP servers stripped in both arms.
-    - Isolated per-trial ``MemoryServer`` and trial home in the memory arm only,
-      with ``AGENT_MEMORY_PROJECT=<task.project>`` and any registered MCP tool
-      wording injected via ``AGENT_MEMORY_MCP_WORDING_FILE``.
+      repository-configured memory MCP servers stripped in all arms.
+    - Isolated per-trial ``MemoryServer`` and trial home in server-backed arms
+      only, with ``AGENT_MEMORY_PROJECT=<task.project>`` and any registered or
+      arm-profile MCP tool wording injected via ``AGENT_MEMORY_MCP_WORDING_FILE``.
     - Wall-time enforcement and retained trial records on failure or timeout.
     """
     _validate_trial_config(config)
@@ -1491,9 +1537,13 @@ def run_trial(
     )
 
     active_adapter: HarnessAdapter = adapter if adapter is not None else DroidHarnessAdapter()
-    allowed_tools = _allowed_tools_for_arm(config)
 
-    registration_sha256, effective_wording, effective_source_home = resolve_trial_registration(
+    (
+        registration_sha256,
+        effective_wording,
+        effective_source_home,
+        uses_memory_server,
+    ) = resolve_trial_registration(
         experiment_home,
         run_id,
         task.task_id,
@@ -1501,13 +1551,14 @@ def run_trial(
         config,
         active_adapter,
     )
+    allowed_tools = _allowed_tools_for_arm(config, uses_memory_server=uses_memory_server)
 
     # Validate source_home early (including refusing DEFAULT_HOME) before creating trial dirs.
     if effective_source_home is not None:
         from .store import ensure_experiment_home
 
         resolved_src = ensure_experiment_home(effective_source_home)
-        if config.arm == "memory":
+        if uses_memory_server:
             if not (resolved_src / "memory.duckdb").is_file():
                 raise UsefulnessError(
                     f"source home has no database file: {resolved_src / 'memory.duckdb'}"
@@ -1537,7 +1588,7 @@ def run_trial(
     sanitized_files = _sanitize_repo_mcp_configs(clone_dir)
     clone_s = time.monotonic() - t_clone_start
 
-    # 2. Setup trial home & dedicated MemoryServer (memory arm only).
+    # 2. Setup trial home & dedicated MemoryServer (server-backed arms only).
     t_setup_start = time.monotonic()
     server: MemoryServer | None = None
     trial_cfg: Config | None = None
@@ -1546,18 +1597,23 @@ def run_trial(
     memory_endpoint: MemoryEndpoint | None = None
     wording_path: Path | None = None
     wording_sha256: str | None = None
+    wording_enabled_tools: tuple[str, ...] | None = None
     setup_error: str | None = None
 
     try:
-        if config.arm == "memory":
+        if uses_memory_server:
             if effective_wording is not None:
-                w_instr, w_descs, w_sha = effective_wording
+                w_instr, w_descs, w_enabled, w_sha = effective_wording
                 wording_path = harness_home / "memory-tool-wording.json"
-                write_once_json(
-                    wording_path,
-                    {"instructions": w_instr, "descriptions": w_descs},
-                )
+                wording_payload: dict[str, Any] = {
+                    "instructions": w_instr,
+                    "descriptions": w_descs,
+                }
+                if w_enabled is not None:
+                    wording_payload["enabled_tools"] = list(w_enabled)
+                write_once_json(wording_path, wording_payload)
                 wording_sha256 = w_sha
+                wording_enabled_tools = w_enabled
             trial_home_path = trial_dir / "trial-home"
             port = free_port()
             trial_cfg = _prepare_trial_home(trial_home_path, effective_source_home, port)
@@ -1577,6 +1633,7 @@ def run_trial(
                 server_name=config.memory_server_name,
                 wording_path=wording_path,
                 wording_sha256=wording_sha256,
+                enabled_tools=wording_enabled_tools,
             )
     except Exception as exc:
         if server is not None:
@@ -1624,11 +1681,11 @@ def run_trial(
             )
     harness_s = time.monotonic() - t_harness_start
 
-    # 4. Teardown: import transcript & account recalls (memory arm), stop server, capture diff.
+    # 4. Teardown: import transcript & account recalls (server-backed arms), stop server, diff.
     t_teardown_start = time.monotonic()
     recall_accounting: RecallAccounting | None = None
     try:
-        if config.arm == "memory" and server is not None and trial_cfg is not None:
+        if uses_memory_server and server is not None and trial_cfg is not None:
             transcript_harness = harness_result.transcript_harness or active_adapter.name
             import_summary, parsed_records = import_trial_transcript(
                 trial_cfg,
@@ -1709,14 +1766,16 @@ def run_trial(
         "wall_time_limit_s": config.wall_time_limit_s,
         "model_base_url": config.model_base_url,
         "egress_mode": egress_mode,
-        "project": task.project if config.arm == "memory" else None,
-        "memory_server_name": config.memory_server_name if config.arm == "memory" else None,
-        "memory_tools_wording_sha256": wording_sha256 if config.arm == "memory" else None,
+        "project": task.project if uses_memory_server else None,
+        "memory_server_name": config.memory_server_name if uses_memory_server else None,
+        "memory_tools_wording_sha256": wording_sha256 if uses_memory_server else None,
         "sanitized_repo_mcp_files": [
             {"path": item.rel_path, "removed_servers": list(item.removed_servers)}
             for item in sanitized_files
         ],
     }
+    if uses_memory_server and wording_enabled_tools is not None:
+        environment["enabled_tools"] = list(wording_enabled_tools)
 
     record_path = trial_dir / "record.json"
     record_body: dict[str, Any] = {

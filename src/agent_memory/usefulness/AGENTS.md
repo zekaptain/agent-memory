@@ -25,21 +25,26 @@ are in `docs/memory-utility-evaluation-spec.md`, and its terms are in
   the shared `judge.label_frontend.drive` loop with the `"Trial"`
   subject (on both the Python and Go helper sides, and `--plain`),
   leaving judge labeling and admission review unchanged. Blind grading
-  never exposes the arm, `trial_id`, trial paths in check output, memory
-  tool calls, or ledger content, and orders trials deterministically from
-  a seed without placing a pair's two trials back to back. Grades stay
-  correctable with append-only history until `grading.finalize_grades`
-  writes `grades-final.json`; memory-use attribution cannot open until
-  `grades-final.json` exists and matches `grades.jsonl`, reads trial
-  homes read-only, and never alters any grade.
+  never exposes the arm (including comparator arms such as
+  `raw_event_rag` and `hybrid_layered`), `trial_id`, trial paths in
+  check output, memory tool calls, or ledger content, and orders trials
+  deterministically from a seed without placing two trials of the same
+  task back to back when feasible. Grades stay correctable with
+  append-only history until `grading.finalize_grades` writes
+  `grades-final.json`; memory-use attribution cannot open until
+  `grades-final.json` exists and matches `grades.jsonl`, covers
+  server-backed memory and comparator arms, reads trial homes read-only,
+  and never alters any grade.
 - Held-out tasks cannot start a trial before `registration.json` is
   frozen (`registration.freeze_registration`). Once `registration.json`
   exists in a run, every trial verifies the live task manifest, memory
-  set, environment manifest, model/limits, and memory-tool wording
-  against it, records `registration_sha256` in `record.json`, and gives
-  the memory arm's `mem-mcp` the registered wording via
+  set, environment manifest, model/limits, and per-arm memory-tool
+  wording (and `enabled_tools` subset when configured in `arms`) against
+  it, records `registration_sha256` in `record.json`, and gives each
+  server-backed arm's `mem-mcp` the registered wording via
   `AGENT_MEMORY_MCP_WORDING_FILE` rather than assuming the installed
-  defaults.
+  defaults. Legacy two-arm runs (`memory` and `no_memory`) and their
+  reports must stay valid and reproducible without migration.
 - A memory set (`memory_set.py`) is copied once from a stopped home
   (never a home served by `mem serve`) and never written to afterwards.
   Every memory-arm trial clones a fresh trial home via

@@ -27,6 +27,7 @@ from agent_memory.usefulness import (
     UsefulnessError,
     UsefulnessRunStore,
     append_deviation,
+    build_arms_section,
     build_report,
     build_task_manifest,
     create_run_schedule,
@@ -1967,3 +1968,269 @@ def test_report_legacy_attributions_and_invalid_evidence_field_rejected(tmp_path
     store.append_attribution(bad_row)
     with pytest.raises(UsefulnessError, match="invalid evidence_retrieved"):
         build_report(fx["exp_home"], fx["run_id"], write=False)
+
+
+def test_report_multi_arm_comparator_arms_pairwise_contrasts_and_legacy_backcompat(
+    tmp_path: Path,
+) -> None:
+    """Multi-arm reports emit per-arm summaries and contrasts; legacy 2-arm stays unchanged."""
+    # 1. Legacy 2-arm run preserves exact legacy schema (no multi-arm keys or section).
+    legacy_fx = _build_rich_held_out_run(tmp_path / "legacy", run_id="legacy-two-arm")
+    legacy_res = build_report(legacy_fx["exp_home"], legacy_fx["run_id"], write=False)
+    assert "arms" not in legacy_res.report
+    assert "pairwise_contrasts" not in legacy_res.report
+    assert "by_arm" not in legacy_res.report["arm_leaked"]
+    assert "by_arm" not in legacy_res.report["failure_categories"]["graded_ordinary_wrong_answer"]
+    assert "## Comparator Arms and Pairwise Contrasts" not in legacy_res.markdown
+
+    # 2. Full held-out 4-arm run over the same immutable memory set.
+    multi_root = tmp_path / "multi"
+    multi_root.mkdir(parents=True)
+    repo, commit = _make_git_repo(multi_root)
+    source_home = _make_source_ledger_with_validity_crossings(multi_root)
+    exp_home = multi_root / "exp-home"
+    make_memory_set(
+        source_home,
+        exp_home,
+        cutoff="2026-10-01T00:00:00Z",
+        last_day="2026-10-31T23:59:59Z",
+    )
+    tasks_dir = exp_home / "tasks"
+    tasks_dir.mkdir(parents=True)
+    run_id = "multi-arm-held-out"
+
+    _write_task(
+        tasks_dir,
+        "cal-1",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-10-03T10:00:00Z",
+        task_family="fam-cal",
+        strata=["general"],
+    )
+    _write_task(
+        tasks_dir,
+        "h-t1",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-10-12T10:00:00Z",
+        task_family="fam-1",
+        strata=["general"],
+    )
+    _write_task(
+        tasks_dir,
+        "h-t2",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-10-13T10:00:00Z",
+        task_family="fam-2",
+        strata=["exact_value"],
+    )
+    _write_task(
+        tasks_dir,
+        "h-t3",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-10-14T10:00:00Z",
+        task_family="fam-3",
+        strata=["general"],
+    )
+
+    store = UsefulnessRunStore(exp_home, run_id)
+    manifest = build_task_manifest(
+        tasks_dir,
+        cutoff="2026-10-01T00:00:00Z",
+        calibration_ids=["cal-1"],
+        held_out_ids=["h-t1", "h-t2", "h-t3"],
+    )
+    store.write_task_manifest(manifest)
+    arms = ("no_memory", "memory", "raw_event_rag", "hybrid_layered")
+    spec = _registration_spec(
+        sample_size=3,
+        strata_rules={"general": "general tasks", "exact_value": "exact value tasks"},
+        bootstrap_seed=20261126,
+        bootstrap_resamples=100,
+    )
+    spec["arms"] = build_arms_section(arms)
+    reg = freeze_registration(exp_home, run_id, spec, created_at="2026-10-10T00:00:00Z")
+    create_run_schedule(exp_home, run_id, seed=17, split="held_out")
+
+    # Outcomes across 3 held-out tasks (h-t1, h-t2, h-t3):
+    #   no_memory:      F, F, T  (1/3)
+    #   memory:         T, F, T  (2/3)
+    #   raw_event_rag:  F, T, T  (2/3)
+    #   hybrid_layered: T, T, T  (3/3)
+    outcomes = {
+        "h-t1": {
+            "no_memory": (False, 1000, 10.0),
+            "memory": (True, 1100, 11.0),
+            "raw_event_rag": (False, 1300, 13.0),
+            "hybrid_layered": (True, 1200, 12.0),
+        },
+        "h-t2": {
+            "no_memory": (False, 2000, 20.0),
+            "memory": (False, 2100, 21.0),
+            "raw_event_rag": (True, 2300, 23.0),
+            "hybrid_layered": (True, 2200, 22.0),
+        },
+        "h-t3": {
+            "no_memory": (True, 1500, 15.0),
+            "memory": (True, 1600, 16.0),
+            "raw_event_rag": (True, 1800, 18.0),
+            "hybrid_layered": (True, 1700, 17.0),
+        },
+    }
+
+    def _arm_accounting(arm: str) -> dict[str, Any] | None:
+        if arm == "no_memory":
+            return None
+        ra = _recall_accounting(
+            returned_count=1,
+            returned_memory_ids=("m-1",) if arm != "raw_event_rag" else (),
+            returned_memories_cited_count=1 if arm != "raw_event_rag" else 0,
+            citations_made=1,
+        )
+        if arm in ("raw_event_rag", "hybrid_layered"):
+            ra["citations"]["returned_event_ids"] = ["e-1", "e-2"]
+            ra["citations"]["cited_event_ids"] = ["e-1"]
+            ra["citations"]["returned_events_cited_count"] = 1
+            ra["citations"]["returned_events_cited_ids"] = ["e-1"]
+            ra["citations"]["context_event_links"] = 1
+        return ra
+
+    # Write all trials except one hybrid_layered trial first to verify the stop gate refuses.
+    for tid, arm_map in outcomes.items():
+        tsha = manifest["tasks"][tid]["task_sha256"]
+        for arm, (_, tok, wall) in arm_map.items():
+            if tid == "h-t3" and arm == "hybrid_layered":
+                continue
+            _write_trial_record(
+                store,
+                trial_id=f"{tid}__r1__a1__{arm}",
+                task_id=tid,
+                task_sha256=tsha,
+                arm=arm,
+                registration_sha256=reg.registration_sha256,
+                total_tokens=tok,
+                wall_total_s=wall,
+                wall_harness_s=wall - 1.0,
+                recall_accounting=_arm_accounting(arm),
+            )
+            passed = outcomes[tid][arm][0]
+            record_grade(
+                exp_home,
+                run_id,
+                f"{tid}__r1__a1__{arm}",
+                met_checks=passed,
+                failure_category=None if passed else "ordinary_wrong_answer",
+                tasks_dir=tasks_dir,
+            )
+
+    # Even if we didn't finalize yet, missing comparator arm trial prevents held-out report.
+    with pytest.raises(UsefulnessError, match="finalize-grades"):
+        build_report(exp_home, run_id, write=False)
+
+    # Finish the final hybrid_layered trial, grade, finalize, and attribute a raw_event_rag failure.
+    _write_trial_record(
+        store,
+        trial_id="h-t3__r1__a1__hybrid_layered",
+        task_id="h-t3",
+        task_sha256=manifest["tasks"]["h-t3"]["task_sha256"],
+        arm="hybrid_layered",
+        registration_sha256=reg.registration_sha256,
+        total_tokens=1700,
+        wall_total_s=17.0,
+        wall_harness_s=16.0,
+        recall_accounting=_arm_accounting("hybrid_layered"),
+    )
+    record_grade(
+        exp_home,
+        run_id,
+        "h-t3__r1__a1__hybrid_layered",
+        met_checks=True,
+        tasks_dir=tasks_dir,
+    )
+    finalize_grades(exp_home, run_id, tasks_dir=tasks_dir)
+    record_attribution(
+        exp_home,
+        run_id,
+        "h-t1__r1__a1__raw_event_rag",
+        harmful_memory_use=False,
+        evidence_in_memory_set="in_active_memories",
+        evidence_retrieved="no",
+        note=CANARY_ATTR_NOTE,
+        tasks_dir=tasks_dir,
+    )
+
+    first = build_report(exp_home, run_id, write=True)
+    second = build_report(exp_home, run_id, write=False)
+    assert first.json_text == second.json_text
+    assert first.markdown == second.markdown
+
+    # Privacy check: no canary text leaks anywhere.
+    for canary in (
+        CANARY_TASK_REQUEST,
+        CANARY_REQUIRED_BEHAVIOR,
+        CANARY_HIDDEN_TEST,
+        CANARY_CHECK_OUTPUT,
+        CANARY_LAST_REPLY,
+        CANARY_DIFF_TEXT,
+        CANARY_TOOL_ARG,
+        CANARY_MEMORY_TEXT,
+        CANARY_ATTR_NOTE,
+    ):
+        assert canary not in first.json_text
+        assert canary not in first.markdown
+
+    rep = first.report
+    assert rep["arms"]["order"] == list(arms)
+    by_arm = rep["arms"]["by_arm"]
+    assert by_arm["no_memory"]["pass_rate"]["numerator"] == 1
+    assert by_arm["memory"]["pass_rate"]["numerator"] == 2
+    assert by_arm["raw_event_rag"]["pass_rate"]["numerator"] == 2
+    assert by_arm["hybrid_layered"]["pass_rate"]["numerator"] == 3
+
+    # Verify event citation accounting flows into multi-arm per-arm citations.
+    rag_cites = by_arm["raw_event_rag"]["citations"]["counts"]
+    assert rag_cites["returned_events_total"] == 6
+    assert rag_cites["returned_events_cited_count"] == 3
+    assert rag_cites["returned_memories_total"] == 0
+
+    hyb_cites = by_arm["hybrid_layered"]["citations"]["counts"]
+    assert hyb_cites["returned_memories_total"] == 3
+    assert hyb_cites["returned_memories_cited_count"] == 3
+    assert hyb_cites["returned_events_total"] == 6
+    assert hyb_cites["returned_events_cited_count"] == 3
+
+    # Verify all 6 pairwise contrasts (4 choose 2) with hand-worked differences.
+    agg_contrasts = rep["pairwise_contrasts"]["primary_endpoint"]["registered_aggregate"]
+    assert len(agg_contrasts) == 6
+    by_cid = {c["contrast_id"]: c for c in agg_contrasts}
+    assert by_cid["hybrid_layered_vs_no_memory"]["difference"]["estimate"] == pytest.approx(
+        2.0 / 3.0
+    )
+    assert by_cid["raw_event_rag_vs_no_memory"]["difference"]["estimate"] == pytest.approx(
+        1.0 / 3.0
+    )
+    assert by_cid["memory_vs_raw_event_rag"]["difference"]["estimate"] == pytest.approx(0.0)
+    assert by_cid["memory_vs_raw_event_rag"]["exact_mcnemar"]["treatment_only"] == 1
+    assert by_cid["memory_vs_raw_event_rag"]["exact_mcnemar"]["reference_only"] == 1
+    assert by_cid["raw_event_rag_vs_hybrid_layered"]["difference"]["estimate"] == pytest.approx(
+        -1.0 / 3.0
+    )
+
+    # Verify numeric token contrasts match hand-worked diffs: raw_event_rag - no_memory = +300.
+    tok_by_cid = {c["contrast_id"]: c for c in rep["pairwise_contrasts"]["tokens"]["total_tokens"]}
+    assert tok_by_cid["raw_event_rag_vs_no_memory"]["difference_mean"]["estimate"] == pytest.approx(
+        300.0
+    )
+    assert tok_by_cid["hybrid_layered_vs_no_memory"]["difference_mean"][
+        "estimate"
+    ] == pytest.approx(200.0)
+
+    # Markdown renders multi-arm section cleanly.
+    assert "## Comparator Arms and Pairwise Contrasts" in first.markdown
+    assert "### Per-Arm Summary" in first.markdown
+    assert "### Pairwise Success Contrasts (Aggregate)" in first.markdown
+    assert "`raw_event_rag` vs `no_memory`" in first.markdown
+    assert "`hybrid_layered` vs `no_memory`" in first.markdown

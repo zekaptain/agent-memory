@@ -1155,6 +1155,55 @@ blind grading or the trial runner:
     counts and a denominator warning whenever passing memory-arm trials
     are unattributed or missing evidence fields.
 
+### Raw-event and multi-arm comparator support (`mcp_server/__init__.py`, `usefulness/arms.py`, `usefulness/accounting.py`, `usefulness/registration.py`, `usefulness/runner.py`, `usefulness/schedule.py`, `usefulness/grading.py`, `usefulness/stats.py`, `usefulness/report.py`, `usefulness/cli.py`, 2026-12-12, MEM-48)
+
+The usefulness pipeline supports registering and running named comparator
+arms over the same immutable memory set alongside `no_memory` and
+`memory`, while keeping legacy two-arm runs and their reports unchanged:
+
+- **Named comparator arms and MCP tool profiles:** `usefulness/arms.py`
+  defines built-in arm specifications (`no_memory`, `memory`,
+  `curated_memory`, `raw_event_rag`, `hybrid_layered`) and
+  `mcp_server/__init__.py` adds `enabled_tools` filtering to
+  `default_tool_wording`, `load_tool_wording_profile`, `build_server`,
+  and `mem-mcp` (`AGENT_MEMORY_MCP_WORDING_FILE`). `raw_event_rag`
+  exposes raw-event retrieval over the trial home (`recall_events`,
+  `event_context`, `cite`) without curated memory tools; `hybrid_layered`
+  exposes curated memory and raw-event tools together; `curated_memory`
+  exposes the curated memory surface without raw-event tools.
+- **Registration freeze and per-arm enforcement:** `registration.py`
+  accepts an optional `arms` section (`build_arms_section`) freezing the
+  ordered arm list and per-arm `uses_memory_server` and `memory_tools`
+  (`enabled_tools`, instructions, descriptions, SHA-256).
+  `verify_registration_for_trial` and `verify_registration_artifacts`
+  validate the requested arm against the frozen per-arm wording, and
+  `runner.py` writes the arm's `enabled_tools` into both the per-trial
+  `memory-tool-wording.json` and `record.json`'s `environment`.
+- **Multi-arm scheduling and blind grading:** `schedule.py` generalizes
+  within-pair arm order to deterministic k-arm permutations, records
+  `arms` in `schedule.json` only when the arm set differs from the
+  legacy two-arm pair, inherits registered arms when `--arms` is
+  omitted, and runs retries across all scheduled arms in the pair.
+  `grading.order_trials_blind` prevents any two trials of the same task
+  from appearing back to back across k >= 2 arms whenever the
+  pigeonhole condition permits; blind evidence and full views conceal
+  every comparator arm identity equally, and post-grading attribution
+  opens any server-backed arm and displays recalled and cited raw events
+  alongside curated memories.
+- **Raw-event recall and citation accounting:** `accounting.py` queries
+  `retrieval_event_items` (when present) alongside `retrieval_items` for
+  recalls recorded through `run_recall` (ADR 0007), reporting
+  `returned_event_ids`, `cited_event_ids`, `returned_events_cited_count`,
+  and `returned_events_cited_ids` per trial.
+- **Pairwise arm contrasts and backward compatibility:** `stats.py` adds
+  stdlib-only `pairwise_success_contrasts` and
+  `pairwise_numeric_contrasts` using the existing paired estimators.
+  `report.py` emits per-arm summaries and all ordered pairwise arm
+  contrasts (success rate, total tokens, wall-clock seconds, and
+  per-arm failure/leakage counts) for multi-arm runs while leaving
+  legacy `memory` vs `no_memory` JSON schemas and Markdown reports
+  unchanged without migration.
+
 ## Runs
 
 None yet. A run is listed here with the SHA-256 of its registration when

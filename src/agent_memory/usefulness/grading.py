@@ -46,6 +46,7 @@ from ..judge.label_controller import Action, Screen
 from ..judge.label_frontend import drive
 from ..judge.label_questions import Option, display_safe
 from ..judge.store import JudgeError, utc_now_iso
+from .arms import arm_uses_memory_server, validate_arm_name
 from .store import (
     UsefulnessError,
     UsefulnessRunStore,
@@ -321,9 +322,13 @@ def discover_run_trials(
             or not trial_id
             or not isinstance(task_id, str)
             or not task_id
-            or arm not in ("memory", "no_memory")
+            or not isinstance(arm, str)
         ):
             raise UsefulnessError(f"malformed trial record at {record_path}")
+        try:
+            validate_arm_name(arm)
+        except UsefulnessError:
+            raise UsefulnessError(f"malformed trial record at {record_path}") from None
 
         if task_id not in task_cache:
             tdir = effective_tasks_dir / task_id
@@ -432,29 +437,61 @@ def order_trials_blind(
         rng.shuffle(out)
         return out
 
-    # 1. Try direct seeded shuffles first (uniform over valid permutations).
+    # 1. When tasks can be separated (largest task count <= ceil(N / 2)), guarantee
+    #    no two trials of the same task (and hence no two trials of the same pair)
+    #    appear consecutively across any number of arms or repeats.
     if can_separate_tasks:
         for _ in range(128):
             cand = list(base)
             rng.shuffle(cand)
             if _no_adjacent_pairs(cand) and _no_adjacent_tasks(cand):
                 return cand
+
+        task_buckets: dict[str, list[TrialGradingTarget]] = defaultdict(list)
+        for t in base:
+            task_buckets[t.task_id].append(t)
+        for b in task_buckets.values():
+            rng.shuffle(b)
+
+        result: list[TrialGradingTarget] = []
+        last_task: str | None = None
+        remaining = n
+        while remaining > 0:
+            eligible_tasks = [tid for tid, v in task_buckets.items() if v and tid != last_task]
+            if not eligible_tasks:
+                eligible_tasks = [tid for tid, v in task_buckets.items() if v]
+            # Pigeonhole guard: any task with > (remaining - 1) // 2 trials left
+            # must be placed now to keep a non-adjacent continuation feasible.
+            max_len = max(len(task_buckets[tid]) for tid in eligible_tasks)
+            if max_len > (remaining - 1) // 2:
+                candidates = [tid for tid in eligible_tasks if len(task_buckets[tid]) == max_len]
+            else:
+                candidates = eligible_tasks
+            chosen_tid = rng.choice(candidates)
+            chosen = task_buckets[chosen_tid].pop()
+            result.append(chosen)
+            last_task = chosen.task_id
+            remaining -= 1
+        return result
+
+    # 2. If one task has > ceil(N / 2) trials (e.g. single task with repeats), still
+    #    separate pairs whenever feasible.
     for _ in range(128):
         cand = list(base)
         rng.shuffle(cand)
         if _no_adjacent_pairs(cand):
             return cand
 
-    # 2. Deterministic randomized greedy fallback with pigeonhole feasibility guard.
+    # Deterministic randomized greedy fallback bucketed by pair_key.
     buckets: dict[tuple[str, int], list[TrialGradingTarget]] = defaultdict(list)
     for t in base:
         buckets[t.pair_key].append(t)
     for b in buckets.values():
         rng.shuffle(b)
 
-    result: list[TrialGradingTarget] = []
+    result = []
     last_pair: tuple[str, int] | None = None
-    last_task: str | None = None
+    last_task = None
     remaining = n
     while remaining > 0:
         eligible = [k for k, v in buckets.items() if v and k != last_pair]
@@ -1420,6 +1457,63 @@ def _read_trial_memories_readonly(
     return [by_id[mid] for mid in unique_ids if mid in by_id]
 
 
+def _trial_uses_memory_server(
+    target: TrialGradingTarget,
+    registration: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True if ``target`` ran with an attached trial memory server."""
+    if arm_uses_memory_server(target.arm, registration):
+        return True
+    if target.record.get("recall_accounting") is not None:
+        return True
+    paths = target.record.get("paths")
+    return isinstance(paths, Mapping) and bool(paths.get("trial_home"))
+
+
+def _read_trial_events_readonly(
+    trial_home_raw: Any,
+    event_ids: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Read recalled/cited raw events read-only from a trial's own ``memory.duckdb``."""
+    if not event_ids or not isinstance(trial_home_raw, str) or not trial_home_raw:
+        return []
+    db_path = Path(trial_home_raw) / "memory.duckdb"
+    if not db_path.is_file():
+        return []
+    unique_ids = list(dict.fromkeys(event_ids))
+    conn: duckdb.DuckDBPyConnection | None = None
+    try:
+        conn = duckdb.connect(str(db_path), read_only=True)
+        placeholders = ", ".join("?" for _ in unique_ids)
+        rows = conn.execute(
+            f"""
+            SELECT CAST(e.event_id AS VARCHAR), CAST(e.session_id AS VARCHAR),
+                   e.kind, e.ts, e.content, s.project
+            FROM events e
+            LEFT JOIN sessions s ON s.session_id = e.session_id
+            WHERE CAST(e.event_id AS VARCHAR) IN ({placeholders})
+            """,
+            unique_ids,
+        ).fetchall()
+    except duckdb.Error:
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+    by_id: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        by_id[str(r[0])] = {
+            "event_id": str(r[0]),
+            "session_id": str(r[1]) if r[1] is not None else "",
+            "kind": str(r[2]) if r[2] is not None else "",
+            "ts": str(r[3]) if r[3] is not None else "",
+            "content": str(r[4]) if r[4] is not None else "",
+            "project": str(r[5]) if r[5] is not None else "",
+        }
+    return [by_id[eid] for eid in unique_ids if eid in by_id]
+
+
 def _format_attribution_bundle(
     target: TrialGradingTarget,
     final_grade: Mapping[str, Any],
@@ -1427,7 +1521,7 @@ def _format_attribution_bundle(
     trials_dir: Path,
     max_section_chars: int,
 ) -> str:
-    """Format unblinded trial details, recalls, citations, and memories for attribution."""
+    """Format unblinded trial details, recalls, citations, memories, and events for attribution."""
     lines: list[str] = [
         "=== FINALIZED GRADE (READ-ONLY) ===",
         f"Trial: {target.trial_id}  Task: {target.task_id}  Arm: {target.arm}",
@@ -1444,9 +1538,10 @@ def _format_attribution_bundle(
     if final_grade.get("note"):
         lines.append(f"Blind grade note: {final_grade['note']}")
 
-    # Recall accounting and recalled memories from trial home
+    # Recall accounting and recalled memories/events from trial home
     ra = target.record.get("recall_accounting")
     memory_ids: list[str] = []
+    event_ids: list[str] = []
     lines.append("\n=== RECALLS AND CITATIONS ===")
     if isinstance(ra, Mapping):
         lines.append(
@@ -1459,19 +1554,35 @@ def _format_attribution_bundle(
             if not isinstance(rec, Mapping):
                 continue
             rmids = [str(m) for m in (rec.get("returned_memory_ids") or ())]
+            reids = [str(e) for e in (rec.get("returned_event_ids") or ())]
             memory_ids.extend(rmids)
+            event_ids.extend(reids)
+            ev_suffix = f" event_ids={reids}" if reids else ""
             lines.append(
                 f"  [{idx}] op={rec.get('operation')} outcome={rec.get('outcome')} "
-                f"returned={rec.get('returned_count')} ids={rmids or '[]'}"
+                f"returned={rec.get('returned_count')} ids={rmids or '[]'}{ev_suffix}"
             )
         cit = ra.get("citations")
         if isinstance(cit, Mapping):
             cited_ids = [str(m) for m in (cit.get("cited_memory_ids") or ())]
+            cited_eids = [str(e) for e in (cit.get("cited_event_ids") or ())]
+            for crec in cit.get("citations") or ():
+                if isinstance(crec, Mapping):
+                    for ceid in crec.get("context_event_ids") or ():
+                        if str(ceid) not in cited_eids:
+                            cited_eids.append(str(ceid))
             memory_ids.extend(cited_ids)
+            event_ids.extend(cited_eids)
+            ev_cit_suffix = (
+                f" returned_events_cited={cit.get('returned_events_cited_count', 0)} "
+                f"cited_event_ids={cited_eids}"
+                if cited_eids or cit.get("returned_event_ids")
+                else ""
+            )
             lines.append(
                 f"Citations: made={cit.get('citations_made', 0)} "
                 f"returned_cited={cit.get('returned_memories_cited_count', 0)} "
-                f"cited_ids={cited_ids or '[]'}"
+                f"cited_ids={cited_ids or '[]'}{ev_cit_suffix}"
             )
     else:
         lines.append("(no recall accounting recorded)")
@@ -1501,11 +1612,34 @@ def _format_attribution_bundle(
                     "  content: " + _truncate_text(mem["content"].strip(), 2000, "memory content")
                 )
 
-    # Tool calls mentioning memory tools
+    events = _read_trial_events_readonly(trial_home_raw, event_ids)
+    if events:
+        lines.append("\n=== RECALLED / CITED EVENTS (FROM TRIAL HOME) ===")
+        for ev in events:
+            proj = f" project={ev['project']}" if ev["project"] else ""
+            lines.append(
+                f"- {ev['event_id']} [{ev['kind']}] session={ev['session_id']}{proj} ts={ev['ts']}"
+            )
+            if ev["content"]:
+                lines.append(
+                    "  content: " + _truncate_text(ev["content"].strip(), 2000, "event content")
+                )
+
+    # Tool calls mentioning memory/comparator server tools
+    env_meta = target.record.get("environment")
+    srv_name = (
+        str(env_meta.get("memory_server_name", "")).lower()
+        if isinstance(env_meta, Mapping) and env_meta.get("memory_server_name")
+        else ""
+    )
     mem_calls = [
         tc
         for tc in (target.record.get("tool_calls") or ())
-        if isinstance(tc, Mapping) and "memory" in str(tc.get("name", "")).lower()
+        if isinstance(tc, Mapping)
+        and (
+            "memory" in str(tc.get("name", "")).lower()
+            or (srv_name and srv_name in str(tc.get("name", "")).lower())
+        )
     ]
     if mem_calls:
         lines.append("\n=== MEMORY TOOL CALLS ===")
@@ -1563,10 +1697,11 @@ def record_attribution(
     if trial_id not in targets:
         raise UsefulnessError(f"trial {trial_id!r} not found in run {run_id!r}")
     target = targets[trial_id]
-    if target.arm != "memory":
+    reg_doc = store.read_registration() if store.registration_path.exists() else None
+    if not _trial_uses_memory_server(target, reg_doc):
         raise UsefulnessError(
             f"trial {trial_id!r} is in arm {target.arm!r}; "
-            "memory-use attribution applies only to memory-arm trials"
+            "memory-use attribution applies only to server-backed memory/comparator arms"
         )
     final_grades = final_doc.get("final_grades") or {}
     if trial_id not in final_grades:
@@ -1735,11 +1870,14 @@ class MemoryAttributionController:
             self.final_doc.get("final_grades") or {}
         )
         self.review = review
+        reg_doc = self.store.read_registration() if self.store.registration_path.exists() else None
         all_targets = discover_run_trials(
             experiment_home, run_id, tasks_dir=tasks_dir, require_checks=require_checks
         )
         memory_targets = [
-            t for t in all_targets if t.arm == "memory" and t.trial_id in self.final_grades
+            t
+            for t in all_targets
+            if _trial_uses_memory_server(t, reg_doc) and t.trial_id in self.final_grades
         ]
         if include_passed:
             eligible = memory_targets
@@ -1854,7 +1992,7 @@ class MemoryAttributionController:
         meta_parts = [
             f"Trial: {t.trial_id}",
             f"Task: {t.task_id}",
-            "Arm: memory",
+            f"Arm: {t.arm}",
             f"Grade: {grade_tag}",
         ]
         if prev_rev is not None:

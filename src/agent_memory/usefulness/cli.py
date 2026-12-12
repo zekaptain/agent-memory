@@ -10,6 +10,7 @@ from typing import Annotated
 import typer
 
 from ..config import command_config
+from .arms import is_legacy_two_arm, normalize_arms, validate_arm_name
 from .checks import DEFAULT_CHECK_TIMEOUT_S, run_trial_checks
 from .grading import (
     attribution_session,
@@ -29,7 +30,6 @@ from .runner import (
     DEFAULT_AUTO_LEVEL,
     DEFAULT_DROID_MODEL,
     DEFAULT_WALL_TIME_LIMIT_S,
-    VALID_ARMS,
     DroidHarnessAdapter,
     TrialConfig,
     run_trial,
@@ -185,7 +185,13 @@ def run_trial_command(
     ],
     arm: Annotated[
         str,
-        typer.Option("--arm", help="Arm to run: 'memory' or 'no_memory'."),
+        typer.Option(
+            "--arm",
+            help=(
+                "Arm to run (for example 'memory', 'no_memory', 'raw_event_rag', "
+                "'hybrid_layered', 'curated_memory', or a registered custom arm)."
+            ),
+        ),
     ],
     model: Annotated[
         str,
@@ -243,8 +249,7 @@ def run_trial_command(
     ] = False,
 ) -> None:
     """Run one trial of a task in a fresh clone and write its immutable trial record."""
-    if arm not in VALID_ARMS:
-        raise UsefulnessError(f"invalid arm {arm!r}: expected one of {VALID_ARMS}")
+    validate_arm_name(arm)
     cfg = command_config(ctx)
     task_dir = _resolve_task_arg(cfg.home, task)
     trial_cfg = TrialConfig(
@@ -289,12 +294,17 @@ def run_trial_command(
     if record.recall_accounting is not None:
         ra = record.recall_accounting
         ci = ra.citations
+        events_part = (
+            f", returned_events_cited={ci.returned_events_cited_count}"
+            if ci.returned_event_ids or ci.returned_events_cited_count
+            else ""
+        )
         print(
             f"recall      total={ra.total_recalls} "
             f"(returned={ra.returned_count}, miss={ra.miss_count}, "
             f"degraded={ra.degraded_count}, missing_record={ra.missing_record_count})  "
             f"citations={ci.citations_made} "
-            f"(returned_cited={ci.returned_memories_cited_count}, "
+            f"(returned_cited={ci.returned_memories_cited_count}{events_part}, "
             f"unbound={ci.unbound_placeholder_count}, "
             f"single_reply={ci.single_citation_reply_count})"
         )
@@ -393,6 +403,20 @@ def _parse_split_filter(raw: str) -> SplitFilter:
     raise UsefulnessError(f"invalid --split {raw!r}: expected one of {VALID_SPLIT_FILTERS}")
 
 
+def _parse_arms_option(entries: list[str] | None) -> tuple[str, ...] | None:
+    if not entries:
+        return None
+    parts: list[str] = []
+    for raw in entries:
+        for token in raw.split(","):
+            name = token.strip()
+            if name:
+                parts.append(name)
+    if not parts:
+        raise UsefulnessError("--arms must name at least two comparator arms")
+    return normalize_arms(parts)
+
+
 @usefulness_app.command("schedule")
 def schedule_command(
     ctx: typer.Context,
@@ -417,6 +441,16 @@ def schedule_command(
         typer.Option(
             "--task-repeat",
             help="Per-task repeat override as '<task_id>=<count>' (repeatable).",
+        ),
+    ] = None,
+    arms: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--arms",
+            help=(
+                "Comparator arms to schedule (comma-separated or repeatable; defaults to the "
+                "run's registered arms or 'memory,no_memory')."
+            ),
         ),
     ] = None,
     max_pair_retries: Annotated[
@@ -444,6 +478,7 @@ def schedule_command(
     cfg = command_config(ctx)
     split_filter = _parse_split_filter(split)
     overrides = _parse_task_repeats(task_repeat)
+    parsed_arms = _parse_arms_option(arms)
     rule = RetryRule(
         max_pair_retries=max_pair_retries,
         retryable_failure_categories=tuple(retry_category or ()),
@@ -456,6 +491,7 @@ def schedule_command(
         repeats=repeats,
         task_repeats=overrides,
         retry_rule=rule,
+        arms=parsed_arms,
     )
     if as_json:
         payload = {
@@ -467,6 +503,8 @@ def schedule_command(
 
     print(f"run         {schedule.run_id}")
     print(f"seed        {schedule.seed}  split={schedule.split}")
+    if not is_legacy_two_arm(schedule.arms):
+        print(f"arms        {', '.join(schedule.arms)}")
     print(f"pairs       {len(schedule.pairs)}  repeats={schedule.default_repeats}")
     print(
         f"retry rule  max_pair_retries={schedule.retry_rule.max_pair_retries}  "
@@ -671,6 +709,13 @@ def verify_registration_command(
             help="Optional memory-tool wording JSON file to verify against the registration.",
         ),
     ] = None,
+    arm: Annotated[
+        str | None,
+        typer.Option(
+            "--arm",
+            help="Optional arm name to verify wording against (defaults to 'memory').",
+        ),
+    ] = None,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Print the verified registration summary as JSON."),
@@ -678,7 +723,9 @@ def verify_registration_command(
 ) -> None:
     """Verify registration.json against the run's task manifest, memory set, and wording."""
     cfg = command_config(ctx)
-    result = verify_registration_artifacts(cfg, run_id, wording_file=wording_file)
+    if arm is not None:
+        validate_arm_name(arm)
+    result = verify_registration_artifacts(cfg, run_id, wording_file=wording_file, arm=arm)
     if as_json:
         print(
             json.dumps(
