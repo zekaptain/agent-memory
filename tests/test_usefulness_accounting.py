@@ -12,7 +12,11 @@ from typing import Any
 
 from agent_memory.config import Config
 from agent_memory.db import MemoryServer, initialize_home, open_direct
-from agent_memory.mcp_server import MemoryTools
+from agent_memory.mcp_server import (
+    RAW_EVENT_RAG_INSTRUCTIONS,
+    RAW_EVENT_RAG_TOOL_NAMES,
+    MemoryTools,
+)
 from agent_memory.smoke import free_port
 from agent_memory.usefulness import (
     HarnessInvocation,
@@ -1232,3 +1236,183 @@ def test_accounting_tracks_event_context_operations(tmp_path: Path):
     }
     assert ra.citations.context_event_links == 1
     assert ra.citations.bound_placeholder_count == 1
+    assert len(ra.citations.returned_event_ids) >= 2
+    assert ra.citations.returned_events_cited_count == 1
+    assert set(ra.citations.returned_events_cited_ids) == set(ra.citations.cited_event_ids)
+    assert all(len(r.returned_event_ids) >= 1 for r in ra.recalls)
+
+
+def test_raw_event_rag_arm_trial_wording_event_recalls_and_citations(tmp_path: Path) -> None:
+    """raw_event_rag arm serves event-only tools and accounts for event recalls & citations."""
+    from datetime import UTC, datetime, timedelta
+
+    from agent_memory.capture.pipeline import deliver
+    from agent_memory.capture.record import Record, SessionInfo
+
+    exp_home, task_dir = _make_repo_and_task(tmp_path, project="rag-proj")
+    seeded_home, _mem1, _mem2, _hist_rid = _make_seeded_home_with_history(
+        tmp_path / "seeded-home", "rag-proj"
+    )
+    seed_cfg = Config(home=seeded_home, port=free_port())
+    seed_srv = MemoryServer(seed_cfg)
+    seed_srv.start()
+    try:
+        t0 = datetime(2026, 11, 18, 14, 0, tzinfo=UTC)
+        ev_deliv = deliver(
+            seed_cfg,
+            [
+                Record(
+                    agent_id="factory-droid",
+                    harness_session_id="hist-rag-sess",
+                    kind="user_msg",
+                    ts=t0,
+                    source_key="rag-u-1",
+                    role="user",
+                    content="Which port does bluegreen rollout use on staging?",
+                    session=SessionInfo(project="rag-proj", scope="global"),
+                ),
+                Record(
+                    agent_id="factory-droid",
+                    harness_session_id="hist-rag-sess",
+                    kind="assistant_msg",
+                    ts=t0 + timedelta(seconds=1),
+                    source_key="rag-a-1",
+                    role="assistant",
+                    content="Ops note: bluegreen rollout uses port 5353 on staging.",
+                    session=SessionInfo(project="rag-proj", scope="global"),
+                ),
+            ],
+            deadline=10,
+        )
+        assert not ev_deliv.failed_paths
+    finally:
+        seed_srv.stop()
+    seen_enabled_tools: list[tuple[str, ...] | None] = []
+    seen_wording_file: list[dict[str, Any]] = []
+
+    def raw_rag_agent(inv: HarnessInvocation) -> HarnessResult:
+        assert inv.arm == "raw_event_rag"
+        assert inv.memory_endpoint is not None
+        ep = inv.memory_endpoint
+        seen_enabled_tools.append(ep.enabled_tools)
+        assert ep.wording_path is not None
+        assert ep.wording_path.is_file()
+        seen_wording_file.append(json.loads(ep.wording_path.read_text(encoding="utf-8")))
+
+        tools = MemoryTools(
+            Config(home=ep.home, host=ep.host, port=ep.port),
+            ep.agent_id,
+            project=ep.project,
+        )
+        try:
+            ev_hit = tools.recall_events("bluegreen 5353", context_window=0)
+            eid = str(ev_hit["sessions"][0]["best_event_id"])
+            nbr = tools.event_context(event_id=eid, before=1, after=1)
+            cite = tools.cite(retrieval_id=str(ev_hit["retrieval_id"]), context_event_ids=[eid])
+            placeholder = str(cite["answer_event_id"])
+        finally:
+            tools.close()
+
+        transcript = _write_jsonl(
+            inv.harness_home / ".factory" / "sessions" / "clone" / "sess-rag.jsonl",
+            [
+                {
+                    "type": "session_start",
+                    "id": "sess-rag",
+                    "timestamp": "2026-11-28T19:00:00Z",
+                    "cwd": str(inv.clone_dir),
+                },
+                _tool_call_msg(
+                    "r1",
+                    "2026-11-28T19:00:01Z",
+                    "call-re",
+                    "agent-memory___recall_events",
+                    {"query": "bluegreen 5353", "context_window": 0},
+                ),
+                _tool_result_msg(
+                    "r2",
+                    "2026-11-28T19:00:02Z",
+                    "call-re",
+                    json.dumps(
+                        {
+                            "degraded": False,
+                            "retrieval_id": ev_hit["retrieval_id"],
+                            "returned_events": ev_hit["returned_events"],
+                        }
+                    ),
+                ),
+                _tool_call_msg(
+                    "r3",
+                    "2026-11-28T19:00:03Z",
+                    "call-ec",
+                    "agent-memory___event_context",
+                    {"event_id": eid, "before": 1, "after": 1},
+                ),
+                _tool_result_msg(
+                    "r4",
+                    "2026-11-28T19:00:04Z",
+                    "call-ec",
+                    json.dumps(
+                        {
+                            "degraded": False,
+                            "retrieval_id": nbr["retrieval_id"],
+                            "returned_events": nbr["returned_events"],
+                        }
+                    ),
+                ),
+                _tool_call_msg(
+                    "r5",
+                    "2026-11-28T19:00:05Z",
+                    "call-cite",
+                    "agent-memory___cite",
+                    {
+                        "retrieval_id": str(ev_hit["retrieval_id"]),
+                        "context_event_ids": [eid],
+                    },
+                ),
+                _tool_result_msg(
+                    "r6",
+                    "2026-11-28T19:00:06Z",
+                    "call-cite",
+                    json.dumps({"degraded": False, "answer_event_id": placeholder, "links": 2}),
+                ),
+                _assistant_reply_msg("r7", "2026-11-28T19:00:07Z", "Staging uses port 5353."),
+                {"type": "agent_turn_outcome", "turnId": "t-rag", "resultKind": "text"},
+            ],
+        )
+        return HarnessResult(
+            status="completed",
+            last_reply="Staging uses port 5353.",
+            transcript_path=transcript,
+            harness_session_id="sess-rag",
+        )
+
+    rec = run_trial(
+        exp_home,
+        "run-raw-rag",
+        task_dir,
+        TrialConfig(
+            arm="raw_event_rag",
+            model="local-model",
+            model_base_url="http://127.0.0.1:8080/v1",
+            source_home=seeded_home,
+            trial_id="t-raw-rag",
+        ),
+        adapter=ScriptedHarnessAdapter(raw_rag_agent),
+    )
+    assert seen_enabled_tools == [RAW_EVENT_RAG_TOOL_NAMES]
+    assert seen_wording_file[0]["instructions"] == RAW_EVENT_RAG_INSTRUCTIONS
+    assert seen_wording_file[0]["enabled_tools"] == list(RAW_EVENT_RAG_TOOL_NAMES)
+    assert rec.environment["enabled_tools"] == list(RAW_EVENT_RAG_TOOL_NAMES)
+    assert rec.recall_accounting is not None
+    ra = rec.recall_accounting
+    assert ra.total_recalls == 2
+    assert ra.returned_count == 2
+    assert {(r.operation, r.source, r.outcome) for r in ra.recalls} == {
+        ("recall_events", "transcript_and_ledger", "returned"),
+        ("event_context", "transcript_and_ledger", "returned"),
+    }
+    assert ra.citations.citations_made == 1
+    assert ra.citations.bound_placeholder_count == 1
+    assert ra.citations.returned_events_cited_count == 1
+    assert ra.citations.returned_memories_cited_count == 0

@@ -19,8 +19,11 @@ from agent_memory.config import Config
 from agent_memory.db import MemoryServer, initialize_home
 from agent_memory.mcp_server import (
     DEFAULT_TOOL_DESCRIPTIONS,
+    HYBRID_LAYERED_TOOL_NAMES,
     INSTRUCTIONS,
     MCP_WORDING_ENV,
+    RAW_EVENT_RAG_INSTRUCTIONS,
+    RAW_EVENT_RAG_TOOL_NAMES,
     TOOL_NAMES,
     default_tool_wording,
 )
@@ -36,6 +39,7 @@ from agent_memory.usefulness import (
     UsefulnessError,
     UsefulnessRunStore,
     append_deviation,
+    build_arms_section,
     build_environment_manifest,
     build_memory_tool_wording,
     build_task_manifest,
@@ -1223,3 +1227,152 @@ def test_verify_registration_artifacts_and_helper_unit_checks(tmp_path: Path) ->
     assert verified.registration_sha256 == frozen.registration_sha256
     assert verified.memory_tools_instructions == CUSTOM_INSTRUCTIONS
     assert verified.memory_tools_descriptions == CUSTOM_DESCRIPTIONS
+
+
+def test_multi_arm_registration_freeze_verification_and_wording_enforcement(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Multi-arm registration freezes per-arm tool subsets and enforces them per trial."""
+    fx = _setup_run_fixtures(tmp_path, run_id="run-multi-arm")
+    arms = ("no_memory", "memory", "raw_event_rag", "hybrid_layered")
+    spec = copy.deepcopy(fx["spec"])
+    spec["arms"] = build_arms_section(arms)
+
+    frozen = freeze_registration(fx["exp_home"], fx["run_id"], spec)
+    reg = frozen.registration
+    assert reg["arms"]["order"] == list(arms)
+    assert reg["arms"]["specs"]["no_memory"]["uses_memory_server"] is False
+    assert reg["arms"]["specs"]["raw_event_rag"]["uses_memory_server"] is True
+    assert reg["arms"]["specs"]["raw_event_rag"]["memory_tools"]["enabled_tools"] == list(
+        RAW_EVENT_RAG_TOOL_NAMES
+    )
+    assert reg["arms"]["specs"]["hybrid_layered"]["memory_tools"]["enabled_tools"] == list(
+        HYBRID_LAYERED_TOOL_NAMES
+    )
+
+    # Per-arm verification succeeds for every registered arm and fails for an unregistered arm.
+    v_rag = verify_registration_for_trial(
+        fx["exp_home"],
+        fx["run_id"],
+        harness="scripted",
+        harness_version=fx["harness_version"],
+        repo_commit=fx["repo_commit"],
+        hardware_class=fx["hardware_class"],
+        allowed_base_tools=DEFAULT_BASE_TOOLS,
+        memory_server_name="agent-memory",
+        config_overrides=default_trial_config_overrides("high"),
+        model="local-test-model",
+        reasoning_effort="high",
+        wall_time_limit_s=60.0,
+        arm="raw_event_rag",
+    )
+    assert v_rag.arm_uses_memory_server is True
+    assert v_rag.memory_tools_enabled_tools == RAW_EVENT_RAG_TOOL_NAMES
+    assert v_rag.memory_tools_instructions == RAW_EVENT_RAG_INSTRUCTIONS
+    assert v_rag.registered_arms == arms
+
+    v_none = verify_registration_for_trial(
+        fx["exp_home"],
+        fx["run_id"],
+        harness="scripted",
+        harness_version=fx["harness_version"],
+        repo_commit=fx["repo_commit"],
+        hardware_class=fx["hardware_class"],
+        allowed_base_tools=DEFAULT_BASE_TOOLS,
+        memory_server_name="agent-memory",
+        config_overrides=default_trial_config_overrides("high"),
+        model="local-test-model",
+        reasoning_effort="high",
+        wall_time_limit_s=60.0,
+        arm="no_memory",
+    )
+    assert v_none.arm_uses_memory_server is False
+
+    with pytest.raises(UsefulnessError, match="not listed in registration arms"):
+        verify_registration_for_trial(
+            fx["exp_home"],
+            fx["run_id"],
+            harness="scripted",
+            harness_version=fx["harness_version"],
+            repo_commit=fx["repo_commit"],
+            hardware_class=fx["hardware_class"],
+            allowed_base_tools=DEFAULT_BASE_TOOLS,
+            memory_server_name="agent-memory",
+            config_overrides=default_trial_config_overrides("high"),
+            model="local-test-model",
+            reasoning_effort="high",
+            wall_time_limit_s=60.0,
+            arm="curated_memory",
+        )
+
+    # Drifted wording file for raw_event_rag is rejected by verify_registration_artifacts.
+    bad_wording = tmp_path / "bad-rag-wording.json"
+    bad_wording.write_text(json.dumps(default_tool_wording()), encoding="utf-8")
+    with pytest.raises(UsefulnessError, match="no longer matches registration"):
+        verify_registration_artifacts(
+            fx["exp_home"], fx["run_id"], wording_file=bad_wording, arm="raw_event_rag"
+        )
+
+    good_wording = tmp_path / "good-rag-wording.json"
+    good_wording.write_text(
+        json.dumps(
+            default_tool_wording(
+                enabled_tools=RAW_EVENT_RAG_TOOL_NAMES,
+                instructions=RAW_EVENT_RAG_INSTRUCTIONS,
+            )
+        ),
+        encoding="utf-8",
+    )
+    checked = verify_registration_artifacts(
+        fx["exp_home"], fx["run_id"], wording_file=good_wording, arm="raw_event_rag"
+    )
+    assert checked.registration_sha256 == frozen.registration_sha256
+
+    # CLI verify-registration accepts --arm.
+    rc = cli_main(
+        [
+            "--home",
+            str(fx["exp_home"]),
+            "usefulness",
+            "verify-registration",
+            "--run-id",
+            fx["run_id"],
+            "--arm",
+            "raw_event_rag",
+            "--wording-file",
+            str(good_wording),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["registration_sha256"] == frozen.registration_sha256
+
+    # Running a held-out raw_event_rag trial succeeds and binds registered enabled_tools.
+    captured_inv: list[HarnessInvocation] = []
+
+    def _capture_rag(inv: HarnessInvocation) -> HarnessResult:
+        captured_inv.append(inv)
+        return HarnessResult(status="completed", last_reply="Done.")
+
+    rec_rag = run_trial(
+        fx["exp_home"],
+        fx["run_id"],
+        fx["held_dir"],
+        _trial_config(fx, arm="raw_event_rag"),
+        adapter=ScriptedHarnessAdapter(_capture_rag),
+    )
+    assert rec_rag.registration_sha256 == frozen.registration_sha256
+    assert rec_rag.environment["enabled_tools"] == list(RAW_EVENT_RAG_TOOL_NAMES)
+    assert captured_inv[0].memory_endpoint is not None
+    assert captured_inv[0].memory_endpoint.enabled_tools == RAW_EVENT_RAG_TOOL_NAMES
+
+    rec_none = run_trial(
+        fx["exp_home"],
+        fx["run_id"],
+        fx["held_dir"],
+        _trial_config(fx, arm="no_memory"),
+        adapter=_ok_adapter(fx),
+    )
+    assert rec_none.registration_sha256 == frozen.registration_sha256
+    assert rec_none.recall_accounting is None

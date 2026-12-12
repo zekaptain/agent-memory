@@ -19,9 +19,10 @@ counted explicitly as missing; they are never read as zero.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import random
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from statistics import NormalDist
 
@@ -1015,3 +1016,171 @@ def clustered_rate_summary(
         seed=seed,
         confidence=confidence,
     )
+
+
+@dataclass(frozen=True)
+class ArmBinaryObservation:
+    """Paired binary outcomes across named arms for one task repeat in a task family."""
+
+    family: str
+    outcomes: Mapping[str, bool | None]
+    task_id: str = ""
+
+
+@dataclass(frozen=True)
+class ArmNumericObservation:
+    """Paired numeric measures across named arms for one task repeat in a task family."""
+
+    family: str
+    values: Mapping[str, float | None]
+    task_id: str = ""
+
+
+@dataclass(frozen=True)
+class PairwiseSuccessContrast:
+    """Paired binary contrast ``treatment_arm - reference_arm`` for two named arms."""
+
+    treatment_arm: str
+    reference_arm: str
+    summary: PairedSuccessSummary
+
+
+@dataclass(frozen=True)
+class PairwiseNumericContrast:
+    """Paired numeric contrast ``treatment_arm`` vs ``reference_arm`` for two named arms."""
+
+    treatment_arm: str
+    reference_arm: str
+    summary: PairedNumericSummary
+
+
+def _normalize_contrast_pairs(
+    arms: Sequence[str],
+    contrasts: Sequence[tuple[str, str]] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Resolve ordered ``(treatment_arm, reference_arm)`` pairs from arm names."""
+    if isinstance(arms, str) or len(arms) < 2:
+        raise ValueError("arms must contain at least 2 distinct arm names")
+    arm_list: list[str] = []
+    seen_arms: set[str] = set()
+    for arm in arms:
+        if not isinstance(arm, str) or not arm.strip():
+            raise ValueError(f"arm name must be a non-empty string, got {arm!r}")
+        if arm in seen_arms:
+            raise ValueError(f"duplicate arm name {arm!r}")
+        seen_arms.add(arm)
+        arm_list.append(arm)
+
+    if contrasts is not None:
+        out: list[tuple[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for pair in contrasts:
+            if len(pair) != 2:
+                raise ValueError(f"contrast must be a (treatment, reference) 2-tuple, got {pair!r}")
+            treat, ref = pair
+            if treat not in seen_arms or ref not in seen_arms:
+                raise ValueError(f"contrast {pair!r} references arm not in {arm_list!r}")
+            if treat == ref:
+                raise ValueError(f"contrast arms must be distinct, got {pair!r}")
+            key = (treat, ref)
+            if key in seen_pairs:
+                raise ValueError(f"duplicate contrast {key!r}")
+            seen_pairs.add(key)
+            out.append(key)
+        return tuple(out)
+
+    generated: list[tuple[str, str]] = []
+    for i in range(len(arm_list)):
+        for j in range(i + 1, len(arm_list)):
+            a, b = arm_list[i], arm_list[j]
+            if a == "no_memory":
+                generated.append((b, a))
+            else:
+                generated.append((a, b))
+    return tuple(generated)
+
+
+def _contrast_seed(base_seed: int, treatment_arm: str, reference_arm: str) -> int:
+    digest = hashlib.sha256(f"{base_seed}:{treatment_arm}:{reference_arm}".encode()).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def pairwise_success_contrasts(
+    observations: Sequence[ArmBinaryObservation],
+    *,
+    arms: Sequence[str],
+    seed: int,
+    n_resamples: int = 10_000,
+    confidence: float = 0.95,
+    contrasts: Sequence[tuple[str, str]] | None = None,
+) -> tuple[PairwiseSuccessContrast, ...]:
+    """Compute paired success summaries for every pairwise arm contrast."""
+    _validate_bootstrap_args(n_resamples, confidence)
+    pairs_spec = _normalize_contrast_pairs(arms, contrasts)
+    results: list[PairwiseSuccessContrast] = []
+    for treat, ref in pairs_spec:
+        binary_pairs = [
+            BinaryPair(
+                family=obs.family,
+                memory=obs.outcomes.get(treat),
+                no_memory=obs.outcomes.get(ref),
+                task_id=obs.task_id,
+            )
+            for obs in observations
+        ]
+        summary = paired_success_summary(
+            binary_pairs,
+            seed=_contrast_seed(seed, treat, ref),
+            n_resamples=n_resamples,
+            confidence=confidence,
+        )
+        results.append(
+            PairwiseSuccessContrast(
+                treatment_arm=treat,
+                reference_arm=ref,
+                summary=summary,
+            )
+        )
+    return tuple(results)
+
+
+def pairwise_numeric_contrasts(
+    observations: Sequence[ArmNumericObservation],
+    *,
+    arms: Sequence[str],
+    seed: int,
+    n_resamples: int = 10_000,
+    confidence: float = 0.95,
+    tail_quantiles: Sequence[float] = _DEFAULT_TAIL_QUANTILES,
+    contrasts: Sequence[tuple[str, str]] | None = None,
+) -> tuple[PairwiseNumericContrast, ...]:
+    """Compute paired numeric summaries for every pairwise arm contrast."""
+    _validate_bootstrap_args(n_resamples, confidence)
+    qs = _validate_quantiles(tail_quantiles)
+    pairs_spec = _normalize_contrast_pairs(arms, contrasts)
+    results: list[PairwiseNumericContrast] = []
+    for treat, ref in pairs_spec:
+        numeric_pairs = [
+            NumericPair(
+                family=obs.family,
+                memory=obs.values.get(treat),
+                no_memory=obs.values.get(ref),
+                task_id=obs.task_id,
+            )
+            for obs in observations
+        ]
+        summary = paired_numeric_summary(
+            numeric_pairs,
+            seed=_contrast_seed(seed, treat, ref),
+            n_resamples=n_resamples,
+            confidence=confidence,
+            tail_quantiles=qs,
+        )
+        results.append(
+            PairwiseNumericContrast(
+                treatment_arm=treat,
+                reference_arm=ref,
+                summary=summary,
+            )
+        )
+    return tuple(results)

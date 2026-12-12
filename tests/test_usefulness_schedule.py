@@ -28,6 +28,7 @@ from agent_memory.usefulness import (
     UsefulnessError,
     UsefulnessRunStore,
     arm_order_for_attempt,
+    build_arms_section,
     build_schedule,
     build_task_manifest,
     create_run_schedule,
@@ -754,3 +755,215 @@ def test_schedule_cli_commands_end_to_end(tmp_path: Path) -> None:
     assert run_payload["stopped_by_max_trials"] is True
     assert run_payload["progress"]["completed_trials"] == 2
     assert run_payload["progress"]["pending_trials"] == 2
+
+
+def test_multi_arm_schedule_determinism_resume_retries_and_cli(tmp_path: Path) -> None:
+    """Multi-arm schedules permute k>=3 arms deterministically, retry pairs, and work via CLI."""
+    exp_home, store, manifest = _setup_run_with_tasks(tmp_path, "run-multi-sched")
+    manifest_sha = store.task_manifest_sha256()
+    tasks_dir = exp_home / "tasks"
+    arms = ("no_memory", "raw_event_rag", "hybrid_layered")
+
+    # 1. Deterministic 3-arm permutation per pair & attempt; legacy 2-arm omits "arms" key.
+    s_legacy = build_schedule(
+        manifest,
+        run_id="run-legacy",
+        seed=77,
+        task_manifest_sha256=manifest_sha,
+        split="held_out",
+        created_at="2026-11-26T00:00:00Z",
+    )
+    assert "arms" not in s_legacy.to_dict()
+    assert s_legacy.arms == ("memory", "no_memory")
+
+    s_a = build_schedule(
+        manifest,
+        run_id="run-multi-sched",
+        seed=77,
+        task_manifest_sha256=manifest_sha,
+        split="held_out",
+        arms=arms,
+        created_at="2026-11-26T00:00:00Z",
+    )
+    s_b = build_schedule(
+        manifest,
+        run_id="run-multi-sched",
+        seed=77,
+        task_manifest_sha256=manifest_sha,
+        split="held_out",
+        arms=arms,
+        created_at="2026-11-26T00:00:00Z",
+    )
+    assert s_a.to_dict() == s_b.to_dict()
+    assert s_a.to_dict()["arms"] == list(arms)
+    assert len(s_a.pairs) == 3
+    for pair in s_a.pairs:
+        assert set(pair.arm_order) == set(arms)
+        assert len(pair.arm_order) == 3
+        att2 = arm_order_for_attempt(s_a.seed, pair, 2, arms=arms)
+        assert set(att2) == set(arms)
+
+    # 2. Create 3-arm calibration schedule with retry rule, fail once on raw_event_rag, and resume.
+    sched, _ = create_run_schedule(
+        exp_home,
+        "run-multi-sched",
+        seed=13,
+        split="calibration",
+        arms=arms,
+        retry_rule=RetryRule(max_pair_retries=1, retryable_failure_categories=("tool_outage",)),
+    )
+    assert len(sched.pairs) == 1
+    assert sched.arms == arms
+    loaded, _ = load_run_schedule(exp_home, "run-multi-sched")
+    assert loaded.arms == arms
+
+    seen: list[tuple[str, str, bool]] = []
+
+    def agent_fail_once(inv: HarnessInvocation) -> HarnessResult:
+        seen.append((inv.trial_id, inv.arm, inv.memory_endpoint is not None))
+        if inv.arm == "raw_event_rag" and "__a1__" in inv.trial_id:
+            return HarnessResult(
+                status="failed",
+                last_reply=None,
+                failure_category="tool_outage",
+                failure_detail="simulated outage on raw_event_rag",
+            )
+        return HarnessResult(status="completed", last_reply="ok")
+
+    run_cfg = ScheduleRunConfig(
+        model="local-model",
+        model_base_url="http://127.0.0.1:8080/v1",
+    )
+    # Run first 2 slots, then resume to complete attempt 1 and retry attempt 2 (3 more slots).
+    res1 = run_schedule(
+        exp_home,
+        "run-multi-sched",
+        run_cfg,
+        tasks_dir=tasks_dir,
+        adapter=ScriptedHarnessAdapter(agent_fail_once),
+        max_trials=2,
+    )
+    assert len(res1.executed_trial_ids) == 2
+    assert res1.stopped_by_max_trials is True
+    assert not res1.progress.is_complete
+
+    res2 = run_schedule(
+        exp_home,
+        "run-multi-sched",
+        run_cfg,
+        tasks_dir=tasks_dir,
+        adapter=ScriptedHarnessAdapter(agent_fail_once),
+    )
+    assert res2.progress.is_complete is True
+    assert res2.progress.retried_pairs == 1
+    assert res2.progress.completed_trials == 5
+    assert res2.progress.failed_trials == 1
+    # Verify no_memory never gets a memory server while raw_event_rag & hybrid_layered do.
+    for _, arm_name, has_srv in seen:
+        assert has_srv is (arm_name != "no_memory")
+
+    # 3. CLI --arms flag creates a 3-arm schedule; omitting --arms inherits registered arms.
+    cli_multi_dir = tmp_path / "cli-multi"
+    cli_multi_dir.mkdir(parents=True)
+    exp_home2, _, _ = _setup_run_with_tasks(cli_multi_dir, "run-cli-arms")
+    runner = CliRunner()
+    res_cli = runner.invoke(
+        app,
+        [
+            "--home",
+            str(exp_home2),
+            "usefulness",
+            "schedule",
+            "--run-id",
+            "run-cli-arms",
+            "--seed",
+            "99",
+            "--split",
+            "calibration",
+            "--arms",
+            "no_memory,raw_event_rag,hybrid_layered",
+            "--json",
+        ],
+    )
+    assert res_cli.exit_code == 0, res_cli.output
+    cli_payload = json.loads(res_cli.output)
+    assert cli_payload["schedule"]["arms"] == ["no_memory", "raw_event_rag", "hybrid_layered"]
+    assert len(cli_payload["schedule"]["pairs"][0]["arm_order"]) == 3
+
+    # Registered multi-arm run: schedule without --arms automatically inherits registered arms.
+    reg_inherit_dir = tmp_path / "reg-inherit"
+    reg_inherit_dir.mkdir(parents=True)
+    exp_home3, _, _ = _setup_run_with_tasks(reg_inherit_dir, "run-reg-arms")
+    source_home = tmp_path / "src-reg-arms"
+    initialize_home(Config(home=source_home))
+    make_memory_set(
+        source_home,
+        exp_home3,
+        cutoff="2026-11-01T00:00:00Z",
+        last_day="2026-11-14T23:59:59Z",
+    )
+    wording = default_tool_wording()
+    reg_arms = ("no_memory", "memory", "raw_event_rag", "hybrid_layered")
+    reg_spec = {
+        "primary_endpoint": {
+            "endpoint": "paired_blind_success_rate_diff",
+            "practical_benefit_threshold": 0.10,
+        },
+        "task_manifest": {
+            "population": "synthetic tasks",
+            "inclusion_exclusion_rules": ["include all"],
+            "sampling_seed": 11,
+            "sample_size": 3,
+            "trials_per_task": 1,
+            "strata_rules": {"general": "general", "exact_value": "exact"},
+        },
+        "models": {
+            "models": [
+                {
+                    "model": "local-model",
+                    "reasoning_effort": None,
+                    "model_base_url": "http://127.0.0.1:8080/v1",
+                }
+            ],
+            "harness_settings": {"auto_level": "high", "seed_supported": False},
+            "pooling": "single model",
+        },
+        "memory_tools": {
+            "instructions": wording["instructions"],
+            "descriptions": dict(wording["descriptions"]),
+        },
+        "arms": build_arms_section(reg_arms),
+        "calibration_settings": {"recall_limit": 8},
+        "environment_manifest": {
+            "harness": "scripted",
+            "harness_version": "scripted-1.0.0",
+            "repo_commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            "allowed_base_tools": list(DEFAULT_BASE_TOOLS),
+            "memory_server_name": "agent-memory",
+            "hardware_class": "darwin-arm64",
+            "config_overrides": default_trial_config_overrides("high"),
+        },
+        "limits": {
+            "tokens": None,
+            "wall_time_s": DEFAULT_WALL_TIME_LIMIT_S,
+            "tool_calls": None,
+            "retries": {"max_pair_retries": 0, "retryable_failure_categories": []},
+            "enforced": ["wall_time_s", "retries"],
+        },
+        "invalidation_rule": "blind defect only",
+        "analysis": {
+            "bootstrap_seed": 20261126,
+            "bootstrap_resamples": 100,
+            "secondary_measures": "all secondary measures",
+            "exploratory_slices": ["exact_value"],
+        },
+        "stopping_rule": {
+            "stop_at": {"kind": "sample_size", "held_out_pairs": 3},
+            "safety_stop_harmful_uses": 3,
+            "sequential_error_control": "none",
+        },
+    }
+    freeze_registration(exp_home3, "run-reg-arms", reg_spec)
+    inherited_sched, _ = create_run_schedule(exp_home3, "run-reg-arms", seed=5, split="held_out")
+    assert inherited_sched.arms == reg_arms
+    assert all(len(p.arm_order) == 4 for p in inherited_sched.pairs)

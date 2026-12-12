@@ -18,9 +18,21 @@ from agent_memory import db
 from agent_memory.capture import blobs, ids
 from agent_memory.capture.pipeline import deliver, replay_spool
 from agent_memory.capture.record import Record, SessionInfo, now
-from agent_memory.config import Config
+from agent_memory.config import Config, ConfigError
 from agent_memory.db import MemoryClient, MemoryServer, initialize_home, sql_literal
-from agent_memory.mcp_server import MemoryTools, ToolError, build_server
+from agent_memory.mcp_server import (
+    CURATED_MEMORY_TOOL_NAMES,
+    HYBRID_LAYERED_TOOL_NAMES,
+    MCP_WORDING_ENV,
+    RAW_EVENT_RAG_INSTRUCTIONS,
+    RAW_EVENT_RAG_TOOL_NAMES,
+    MemoryTools,
+    ToolError,
+    build_server,
+    default_tool_wording,
+    load_tool_wording_profile,
+    validate_tool_wording_profile,
+)
 from agent_memory.mcp_server.ranking import (
     DIGITS_MIGRATION,
     EVENT_NEIGHBORS_STRATEGY,
@@ -2041,3 +2053,97 @@ def test_event_context_quarantine_blobs_bounds_and_degraded(live_cfg, down_cfg, 
     finally:
         down_tools.close()
         tools.close()
+
+
+def test_enabled_tools_profiles_wording_validation_and_stdio(live_cfg, tmp_path):
+    import json
+
+    from mcp.client.session import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    t = MemoryTools(live_cfg, "jetbrains-junie", project="profile-test")
+    try:
+        raw_srv = build_server(t, enabled_tools=RAW_EVENT_RAG_TOOL_NAMES)
+        curated_srv = build_server(t, enabled_tools=CURATED_MEMORY_TOOL_NAMES)
+        hybrid_srv = build_server(t, enabled_tools=HYBRID_LAYERED_TOOL_NAMES)
+
+        async def list_names(srv) -> list[str]:
+            return sorted(tool.name for tool in await srv.list_tools())
+
+        assert asyncio.run(list_names(raw_srv)) == sorted(RAW_EVENT_RAG_TOOL_NAMES)
+        assert asyncio.run(list_names(curated_srv)) == sorted(CURATED_MEMORY_TOOL_NAMES)
+        assert asyncio.run(list_names(hybrid_srv)) == sorted(HYBRID_LAYERED_TOOL_NAMES)
+    finally:
+        t.close()
+
+    # Validate wording profiles with and without enabled_tools.
+    raw_wording = default_tool_wording(
+        enabled_tools=RAW_EVENT_RAG_TOOL_NAMES,
+        instructions=RAW_EVENT_RAG_INSTRUCTIONS,
+    )
+    instr, descs, enabled = validate_tool_wording_profile(raw_wording)
+    assert instr == RAW_EVENT_RAG_INSTRUCTIONS
+    assert set(descs) == set(RAW_EVENT_RAG_TOOL_NAMES)
+    assert enabled == RAW_EVENT_RAG_TOOL_NAMES
+
+    legacy_wording = default_tool_wording()
+    assert "enabled_tools" not in legacy_wording
+    _, _, legacy_enabled = validate_tool_wording_profile(legacy_wording)
+    assert legacy_enabled is None
+
+    # Invalid enabled_tools or mismatched descriptions are refused.
+    with pytest.raises(ConfigError, match="unknown tool"):
+        validate_tool_wording_profile(
+            {
+                "instructions": "Test",
+                "enabled_tools": ["recall_events", "not_a_tool"],
+                "descriptions": {"recall_events": "r", "not_a_tool": "x"},
+            }
+        )
+    with pytest.raises(ConfigError, match="missing descriptions"):
+        validate_tool_wording_profile(
+            {
+                "instructions": "Test",
+                "enabled_tools": ["recall_events", "cite"],
+                "descriptions": {"recall_events": "r"},
+            }
+        )
+    with pytest.raises(ConfigError, match="unknown tool"):
+        validate_tool_wording_profile(
+            {
+                "instructions": "Test",
+                "enabled_tools": ["recall_events"],
+                "descriptions": {"recall_events": "r", "recall": "extra"},
+            }
+        )
+
+    # stdio mem-mcp loads enabled_tools from AGENT_MEMORY_MCP_WORDING_FILE.
+    wording_file = tmp_path / "raw-event-rag-wording.json"
+    wording_file.write_text(json.dumps(raw_wording), encoding="utf-8")
+    loaded_instr, loaded_descs, loaded_enabled = load_tool_wording_profile(wording_file)
+    assert loaded_instr == RAW_EVENT_RAG_INSTRUCTIONS
+    assert loaded_enabled == RAW_EVENT_RAG_TOOL_NAMES
+    assert set(loaded_descs) == set(RAW_EVENT_RAG_TOOL_NAMES)
+
+    env = {
+        **os.environ,
+        "AGENT_MEMORY_HOME": str(live_cfg.home),
+        "AGENT_MEMORY_PORT": str(live_cfg.port),
+        "AGENT_MEMORY_AGENT": "jetbrains-junie",
+        "AGENT_MEMORY_PROJECT": "profile-stdio",
+        MCP_WORDING_ENV: str(wording_file),
+    }
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "agent_memory.mcp_server"], env=env
+    )
+
+    async def go():
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            init = await session.initialize()
+            assert init.instructions == RAW_EVENT_RAG_INSTRUCTIONS
+            names = sorted(tool.name for tool in (await session.list_tools()).tools)
+            assert names == ["cite", "event_context", "recall_events", "status"]
+            res = await session.call_tool("recall_events", {"query": "anything"})
+            assert not res.is_error
+
+    asyncio.run(go())
