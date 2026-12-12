@@ -94,6 +94,7 @@ def evidence_from_records(records: Sequence[Record]) -> list[dict[str, Any]]:
                 or _memory_tool(call.payload or {}, "graph")
                 or _memory_tool(call.payload or {}, "sources")
                 or _memory_tool(call.payload or {}, "recall_events")
+                or _memory_tool(call.payload or {}, "event_context")
             )
             and (retrieval_id := _result_id(rec.content, "retrieval_id"))
         ):

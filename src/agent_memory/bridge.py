@@ -33,6 +33,7 @@ SUPPORTED_OPS = frozenset(
     {
         "recall",
         "recall_events",
+        "event_context",
         "remember",
         "cite",
         "review",
@@ -51,6 +52,19 @@ _RECALL_EVENTS_KEYS = frozenset(
         "since",
         "context_window",
         "max_sessions",
+        "max_chars",
+    }
+)
+_EVENT_CONTEXT_KEYS = frozenset(
+    {
+        "event_id",
+        "session_id",
+        "before",
+        "after",
+        "first",
+        "last",
+        "scopes",
+        "include_tools",
         "max_chars",
     }
 )
@@ -203,6 +217,19 @@ def _dispatch(tools: MemoryTools, op: str, args: Mapping[str, Any]) -> dict[str,
             ),
             max_sessions=_opt_int(args, "max_sessions", ranking.EVENT_TEXT_DEFAULT_MAX_SESSIONS),
             max_chars=_opt_int(args, "max_chars", ranking.EVENT_TEXT_DEFAULT_MAX_CHARS),
+        )
+    if op == "event_context":
+        _check_allowed_keys(args, _EVENT_CONTEXT_KEYS, op)
+        return tools.event_context(
+            event_id=_opt_str(args, "event_id"),
+            session_id=_opt_str(args, "session_id"),
+            before=_opt_int(args, "before", ranking.EVENT_NEIGHBORS_DEFAULT_BEFORE),
+            after=_opt_int(args, "after", ranking.EVENT_NEIGHBORS_DEFAULT_AFTER),
+            first=_opt_int(args, "first", ranking.SESSION_EDGES_DEFAULT_FIRST),
+            last=_opt_int(args, "last", ranking.SESSION_EDGES_DEFAULT_LAST),
+            scopes=_opt_str_list(args, "scopes"),
+            include_tools=_opt_bool(args, "include_tools", False),
+            max_chars=_opt_int(args, "max_chars", ranking.EVENT_CONTEXT_DEFAULT_MAX_CHARS),
         )
     if op == "remember":
         _check_allowed_keys(args, _REMEMBER_KEYS, op)

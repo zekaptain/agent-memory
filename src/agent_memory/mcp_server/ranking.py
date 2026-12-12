@@ -24,6 +24,8 @@ RECENT_STRATEGY = "recent_v1"
 SESSION_START_STRATEGY = "session_start_v1"
 MEMORY_SOURCES_STRATEGY = "memory_sources_v1"
 EVENT_TEXT_STRATEGY = "event_text_v1"
+EVENT_NEIGHBORS_STRATEGY = "event_neighbors_v1"
+SESSION_EDGES_STRATEGY = "session_edges_v1"
 CANDIDATE_CAP = 50
 SESSION_START_DEFAULT_MAX_ITEMS = 12
 SESSION_START_MIN_ITEMS = 1
@@ -56,6 +58,20 @@ EVENT_TEXT_DEFAULT_MAX_CHARS = 6000
 EVENT_TEXT_MIN_CHARS = 200
 EVENT_TEXT_MAX_CHARS = 16000
 EVENT_TEXT_MAX_TERMS = 8
+
+EVENT_NEIGHBORS_DEFAULT_BEFORE = 2
+EVENT_NEIGHBORS_DEFAULT_AFTER = 2
+EVENT_NEIGHBORS_MIN_COUNT = 0
+EVENT_NEIGHBORS_MAX_COUNT = 10
+
+SESSION_EDGES_DEFAULT_FIRST = 3
+SESSION_EDGES_DEFAULT_LAST = 3
+SESSION_EDGES_MIN_COUNT = 0
+SESSION_EDGES_MAX_COUNT = 10
+
+EVENT_CONTEXT_DEFAULT_MAX_CHARS = 6000
+EVENT_CONTEXT_MIN_CHARS = 200
+EVENT_CONTEXT_MAX_CHARS = 16000
 _OUTER_PUNCT = ".,;:!?()[]{}\"'`"
 
 _COLUMNS = (
@@ -793,6 +809,445 @@ class EventTextMatch:
                 kept_all.extend(session_kept)
 
         return kept_all
+
+
+def clamp_event_neighbors_count(value: int) -> int:
+    return max(EVENT_NEIGHBORS_MIN_COUNT, min(value, EVENT_NEIGHBORS_MAX_COUNT))
+
+
+def clamp_session_edges_count(value: int) -> int:
+    return max(SESSION_EDGES_MIN_COUNT, min(value, SESSION_EDGES_MAX_COUNT))
+
+
+def clamp_event_context_max_chars(value: int) -> int:
+    return max(EVENT_CONTEXT_MIN_CHARS, min(value, EVENT_CONTEXT_MAX_CHARS))
+
+
+def _event_scope_where(scopes: Sequence[str]) -> str:
+    return (
+        "TRUE"
+        if "*" in scopes
+        else f"coalesce(nullif(trim(ss.project), ''), ss.scope, 'global') IN ({_in_list(scopes)})"
+    )
+
+
+def event_neighbors_sql(
+    *,
+    event_id: str,
+    scopes: Sequence[str],
+    include_tools: bool = False,
+    before: int = EVENT_NEIGHBORS_DEFAULT_BEFORE,
+    after: int = EVENT_NEIGHBORS_DEFAULT_AFTER,
+) -> str:
+    """Bounded read of events before and after a recalled anchor event in the same session.
+
+    Uses the same session timeline ordering and eligibility rules as `event_text_sql`:
+    excludes `memory_recall`, `memory_write`, placeholder replies, and thinking parts,
+    and omits `tool_call` / `tool_result` unless `include_tools` is True.
+    """
+    allowed_kinds = SOURCES_ALLOWED_WITH_TOOLS if include_tools else SOURCES_DEFAULT_KINDS
+    clamped_before = clamp_event_neighbors_count(before)
+    clamped_after = clamp_event_neighbors_count(after)
+    scope_where = _event_scope_where(scopes)
+    eid_lit = sql_literal(event_id)
+    return (
+        "WITH anchor AS ("
+        "SELECT e.event_id, e.session_id, ss.project, ss.scope, ss.agent_id, "
+        "ss.title, ss.started_at "
+        "FROM events e "
+        "JOIN session_summary ss ON ss.session_id = e.session_id "
+        f"WHERE e.event_id = {eid_lit} "
+        f"AND {scope_where} "
+        f"AND e.kind IN ({_in_list(SOURCES_ALLOWED_WITH_TOOLS)}) "
+        "AND (e.content IS NOT NULL OR e.blob_ref IS NOT NULL) "
+        "AND NOT coalesce("
+        "try_cast(json_extract_string(e.payload::JSON, '$.placeholder') AS BOOLEAN), false) "
+        "AND coalesce(json_extract_string(e.payload::JSON, '$.part'), '') != 'thinking'), "
+        "session_timeline AS ("
+        "SELECT e.event_id, e.session_id, e.seq, e.kind, e.role, "
+        "e.content, e.content_hash, e.content_bytes, e.truncated, e.blob_ref, e.ts, "
+        "row_number() OVER (ORDER BY e.ts ASC, e.seq ASC, e.event_id ASC) AS pos, "
+        "count(*) OVER () AS total_timeline "
+        "FROM events e "
+        "JOIN anchor a ON a.session_id = e.session_id "
+        f"WHERE (e.kind IN ({_in_list(allowed_kinds)}) OR e.event_id = a.event_id) "
+        "AND (e.content IS NOT NULL OR e.blob_ref IS NOT NULL) "
+        "AND NOT coalesce("
+        "try_cast(json_extract_string(e.payload::JSON, '$.placeholder') AS BOOLEAN), false) "
+        "AND coalesce(json_extract_string(e.payload::JSON, '$.part'), '') != 'thinking'), "
+        "anchor_pos AS ("
+        "SELECT st.session_id, st.event_id AS anchor_event_id, st.pos AS anchor_pos, "
+        "st.total_timeline "
+        "FROM session_timeline st "
+        "JOIN anchor a ON a.event_id = st.event_id) "
+        "SELECT st.event_id::VARCHAR, st.session_id::VARCHAR, st.seq, st.kind, st.role, "
+        "st.content, st.content_hash, st.content_bytes, st.truncated, st.blob_ref, "
+        "st.ts::VARCHAR, a.project, a.scope, a.agent_id, a.title, a.started_at::VARCHAR, "
+        "ap.anchor_event_id::VARCHAR, (st.pos - ap.anchor_pos) AS offset_from_anchor, "
+        "(st.event_id = ap.anchor_event_id) AS is_anchor, "
+        "(ap.anchor_pos - 1) AS total_before, "
+        "(ap.total_timeline - ap.anchor_pos) AS total_after "
+        "FROM session_timeline st "
+        "JOIN anchor_pos ap ON ap.session_id = st.session_id "
+        "JOIN anchor a ON a.session_id = st.session_id "
+        f"WHERE st.kind IN ({_in_list(allowed_kinds)}) "
+        f"AND st.pos BETWEEN ap.anchor_pos - {clamped_before} "
+        f"AND ap.anchor_pos + {clamped_after} "
+        "ORDER BY st.pos ASC"
+    )
+
+
+@dataclass(frozen=True)
+class EventNeighbors:
+    """Bounded read of events around a recalled event within the same session."""
+
+    event_id: str
+    scopes: Sequence[str]
+    include_tools: bool = False
+    before: int = EVENT_NEIGHBORS_DEFAULT_BEFORE
+    after: int = EVENT_NEIGHBORS_DEFAULT_AFTER
+    max_chars: int = EVENT_CONTEXT_DEFAULT_MAX_CHARS
+
+    @property
+    def name(self) -> str:
+        return EVENT_NEIGHBORS_STRATEGY
+
+    @property
+    def query_text(self) -> str:
+        return self.event_id
+
+    @property
+    def sql(self) -> str:
+        return event_neighbors_sql(
+            event_id=self.event_id,
+            scopes=self.scopes,
+            include_tools=self.include_tools,
+            before=self.before,
+            after=self.after,
+        )
+
+    @property
+    def params(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "include_tools": self.include_tools,
+            "before": clamp_event_neighbors_count(self.before),
+            "after": clamp_event_neighbors_count(self.after),
+            "max_chars": clamp_event_context_max_chars(self.max_chars),
+        }
+
+    @property
+    def request(self) -> dict[str, Any]:
+        return {
+            "scopes": list(self.scopes),
+            "event_id": self.event_id,
+            "include_tools": self.include_tools,
+            "before": clamp_event_neighbors_count(self.before),
+            "after": clamp_event_neighbors_count(self.after),
+            "max_chars": clamp_event_context_max_chars(self.max_chars),
+        }
+
+    def items(self, rows: Sequence[tuple]) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        clamped_chars = clamp_event_context_max_chars(self.max_chars)
+        prepared: list[tuple[dict[str, Any], str, bool, bool]] = []
+        for row in rows:
+            (
+                event_id,
+                session_id,
+                seq,
+                kind,
+                role,
+                raw_content,
+                content_hash,
+                content_bytes,
+                _ev_truncated,
+                blob_ref,
+                ts,
+                ev_project,
+                _ev_scope,
+                ev_agent_id,
+                ev_title,
+                ev_started_at,
+                anchor_event_id,
+                offset_from_anchor,
+                is_anchor,
+                total_before,
+                total_after,
+            ) = row
+            record, inner_body, is_tool, quarantined = _prepare_source_event(
+                event_id=str(event_id),
+                session_id=str(session_id),
+                kind=str(kind),
+                role=str(role) if role is not None else None,
+                raw_content=str(raw_content) if raw_content is not None else None,
+                content_hash=str(content_hash) if content_hash is not None else None,
+                content_bytes=int(content_bytes) if content_bytes is not None else None,
+                blob_ref=str(blob_ref) if blob_ref is not None else None,
+                ts=str(ts) if ts is not None else None,
+                project=str(ev_project) if ev_project is not None else None,
+                agent_id=str(ev_agent_id) if ev_agent_id is not None else None,
+                relations=[],
+            )
+            record.pop("relations", None)
+            offset = int(offset_from_anchor or 0)
+            anchor_flag = bool(is_anchor)
+            record.update(
+                {
+                    "seq": int(seq) if seq is not None else None,
+                    "session_title": str(ev_title) if ev_title is not None else None,
+                    "session_started_at": str(ev_started_at) if ev_started_at is not None else None,
+                    "anchor_event_id": str(anchor_event_id),
+                    "offset_from_anchor": offset,
+                    "is_anchor": anchor_flag,
+                    "total_before": int(total_before or 0),
+                    "total_after": int(total_after or 0),
+                    "score": round(1.0 / (1.0 + abs(offset)), 4),
+                    "score_components": {
+                        "is_anchor": 1.0 if anchor_flag else 0.0,
+                        "offset": float(offset),
+                    },
+                    "injected": True,
+                }
+            )
+            prepared.append((record, inner_body, is_tool, quarantined))
+
+        # Budget the anchor first, then expand outward so large distant events do not crowd it out.
+        prioritized = sorted(
+            prepared,
+            key=lambda entry: (
+                0 if entry[0]["is_anchor"] else 1,
+                abs(int(entry[0]["offset_from_anchor"])),
+                int(entry[0]["offset_from_anchor"]),
+            ),
+        )
+        kept: list[dict[str, Any]] = []
+        used_chars = 0
+        for record, inner_body, is_tool, quarantined in prioritized:
+            remaining = clamped_chars - used_chars
+            if remaining <= 0:
+                break
+            fitted = _clip_event_record(
+                record,
+                inner_body,
+                is_tool=is_tool,
+                quarantined=quarantined,
+                remaining=remaining,
+                has_prior=bool(kept),
+            )
+            if fitted is None:
+                break
+            kept.append(fitted)
+            used_chars += len(str(fitted["content"]))
+            if fitted["truncated"]:
+                break
+
+        kept.sort(key=lambda ev: int(ev["offset_from_anchor"]))
+        return kept
+
+
+def session_edges_sql(
+    *,
+    session_id: str,
+    scopes: Sequence[str],
+    include_tools: bool = False,
+    first: int = SESSION_EDGES_DEFAULT_FIRST,
+    last: int = SESSION_EDGES_DEFAULT_LAST,
+) -> str:
+    """Bounded read of a session's first and last messages."""
+    allowed_kinds = SOURCES_ALLOWED_WITH_TOOLS if include_tools else SOURCES_DEFAULT_KINDS
+    clamped_first = clamp_session_edges_count(first)
+    clamped_last = clamp_session_edges_count(last)
+    scope_where = _event_scope_where(scopes)
+    sid_lit = sql_literal(session_id)
+    first_cond = f"st.pos <= {clamped_first}" if clamped_first > 0 else "FALSE"
+    last_cond = f"st.pos > (st.total_events - {clamped_last})" if clamped_last > 0 else "FALSE"
+    return (
+        "WITH target_session AS ("
+        "SELECT ss.session_id, ss.project, ss.scope, ss.agent_id, ss.title, ss.started_at "
+        "FROM session_summary ss "
+        f"WHERE ss.session_id = {sid_lit} "
+        f"AND {scope_where}), "
+        "session_timeline AS ("
+        "SELECT e.event_id, e.session_id, e.seq, e.kind, e.role, "
+        "e.content, e.content_hash, e.content_bytes, e.truncated, e.blob_ref, e.ts, "
+        "row_number() OVER (ORDER BY e.ts ASC, e.seq ASC, e.event_id ASC) AS pos, "
+        "count(*) OVER () AS total_events "
+        "FROM events e "
+        "JOIN target_session ts ON ts.session_id = e.session_id "
+        f"WHERE e.kind IN ({_in_list(allowed_kinds)}) "
+        "AND (e.content IS NOT NULL OR e.blob_ref IS NOT NULL) "
+        "AND NOT coalesce("
+        "try_cast(json_extract_string(e.payload::JSON, '$.placeholder') AS BOOLEAN), false) "
+        "AND coalesce(json_extract_string(e.payload::JSON, '$.part'), '') != 'thinking') "
+        "SELECT st.event_id::VARCHAR, st.session_id::VARCHAR, st.seq, st.kind, st.role, "
+        "st.content, st.content_hash, st.content_bytes, st.truncated, st.blob_ref, "
+        "st.ts::VARCHAR, ts.project, ts.scope, ts.agent_id, ts.title, ts.started_at::VARCHAR, "
+        "st.pos, st.total_events "
+        "FROM session_timeline st "
+        "JOIN target_session ts ON ts.session_id = st.session_id "
+        f"WHERE ({first_cond} OR {last_cond}) "
+        "ORDER BY st.pos ASC"
+    )
+
+
+@dataclass(frozen=True)
+class SessionEdges:
+    """Bounded read of a session's first and last eligible messages."""
+
+    session_id: str
+    scopes: Sequence[str]
+    include_tools: bool = False
+    first: int = SESSION_EDGES_DEFAULT_FIRST
+    last: int = SESSION_EDGES_DEFAULT_LAST
+    max_chars: int = EVENT_CONTEXT_DEFAULT_MAX_CHARS
+
+    @property
+    def name(self) -> str:
+        return SESSION_EDGES_STRATEGY
+
+    @property
+    def query_text(self) -> str:
+        return self.session_id
+
+    @property
+    def sql(self) -> str:
+        return session_edges_sql(
+            session_id=self.session_id,
+            scopes=self.scopes,
+            include_tools=self.include_tools,
+            first=self.first,
+            last=self.last,
+        )
+
+    @property
+    def params(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "include_tools": self.include_tools,
+            "first": clamp_session_edges_count(self.first),
+            "last": clamp_session_edges_count(self.last),
+            "max_chars": clamp_event_context_max_chars(self.max_chars),
+        }
+
+    @property
+    def request(self) -> dict[str, Any]:
+        return {
+            "scopes": list(self.scopes),
+            "session_id": self.session_id,
+            "include_tools": self.include_tools,
+            "first": clamp_session_edges_count(self.first),
+            "last": clamp_session_edges_count(self.last),
+            "max_chars": clamp_event_context_max_chars(self.max_chars),
+        }
+
+    def items(self, rows: Sequence[tuple]) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        clamped_first = clamp_session_edges_count(self.first)
+        clamped_last = clamp_session_edges_count(self.last)
+        clamped_chars = clamp_event_context_max_chars(self.max_chars)
+        prepared: list[tuple[dict[str, Any], str, bool, bool, tuple[int, int, int]]] = []
+
+        for row in rows:
+            (
+                event_id,
+                session_id,
+                seq,
+                kind,
+                role,
+                raw_content,
+                content_hash,
+                content_bytes,
+                _ev_truncated,
+                blob_ref,
+                ts,
+                ev_project,
+                _ev_scope,
+                ev_agent_id,
+                ev_title,
+                ev_started_at,
+                pos_raw,
+                total_raw,
+            ) = row
+            record, inner_body, is_tool, quarantined = _prepare_source_event(
+                event_id=str(event_id),
+                session_id=str(session_id),
+                kind=str(kind),
+                role=str(role) if role is not None else None,
+                raw_content=str(raw_content) if raw_content is not None else None,
+                content_hash=str(content_hash) if content_hash is not None else None,
+                content_bytes=int(content_bytes) if content_bytes is not None else None,
+                blob_ref=str(blob_ref) if blob_ref is not None else None,
+                ts=str(ts) if ts is not None else None,
+                project=str(ev_project) if ev_project is not None else None,
+                agent_id=str(ev_agent_id) if ev_agent_id is not None else None,
+                relations=[],
+            )
+            record.pop("relations", None)
+            pos = int(pos_raw)
+            total = int(total_raw)
+            in_first = clamped_first > 0 and pos <= clamped_first
+            in_last = clamped_last > 0 and pos > (total - clamped_last)
+            if in_first and in_last:
+                edge = "both"
+            elif in_first:
+                edge = "first"
+            else:
+                edge = "last"
+            dists: list[int] = []
+            if in_first:
+                dists.append(pos - 1)
+            if in_last:
+                dists.append(total - pos)
+            edge_dist = min(dists) if dists else 0
+            priority = (edge_dist, 0 if in_first else 1, pos)
+            record.update(
+                {
+                    "seq": int(seq) if seq is not None else None,
+                    "session_title": str(ev_title) if ev_title is not None else None,
+                    "session_started_at": str(ev_started_at) if ev_started_at is not None else None,
+                    "session_position": pos,
+                    "edge": edge,
+                    "total_events": total,
+                    "score": round(1.0 / (1.0 + edge_dist), 4),
+                    "score_components": {
+                        "pos": float(pos),
+                        "total_events": float(total),
+                        "is_first": 1.0 if in_first else 0.0,
+                        "is_last": 1.0 if in_last else 0.0,
+                    },
+                    "injected": True,
+                }
+            )
+            prepared.append((record, inner_body, is_tool, quarantined, priority))
+
+        # Budget from the outermost edges inward so opening and closing messages fit first.
+        prepared.sort(key=lambda entry: entry[4])
+        kept: list[dict[str, Any]] = []
+        used_chars = 0
+        for record, inner_body, is_tool, quarantined, _priority in prepared:
+            remaining = clamped_chars - used_chars
+            if remaining <= 0:
+                break
+            fitted = _clip_event_record(
+                record,
+                inner_body,
+                is_tool=is_tool,
+                quarantined=quarantined,
+                remaining=remaining,
+                has_prior=bool(kept),
+            )
+            if fitted is None:
+                break
+            kept.append(fitted)
+            used_chars += len(str(fitted["content"]))
+            if fitted["truncated"]:
+                break
+
+        kept.sort(key=lambda ev: int(ev["session_position"]))
+        return kept
 
 
 def for_query(

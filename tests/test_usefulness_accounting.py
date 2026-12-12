@@ -1083,3 +1083,152 @@ def test_accounting_tracks_recall_events_operations(tmp_path: Path):
     ]
     assert ra.citations.context_event_links == 1
     assert ra.citations.bound_placeholder_count == 1
+
+
+def test_accounting_tracks_event_context_operations(tmp_path: Path):
+    from datetime import UTC, datetime, timedelta
+
+    from agent_memory.capture.pipeline import deliver
+    from agent_memory.capture.record import Record, SessionInfo
+
+    exp_home, task_dir = _make_repo_and_task(tmp_path, project="ctx-acct")
+    seeded_home, _mem1, _mem2, _hist_rid = _make_seeded_home_with_history(
+        tmp_path / "seeded-home", "ctx-acct"
+    )
+    seed_cfg = Config(home=seeded_home, port=free_port())
+    seed_srv = MemoryServer(seed_cfg)
+    seed_srv.start()
+    try:
+        t0 = datetime(2026, 11, 18, 13, 0, tzinfo=UTC)
+        ev_deliv = deliver(
+            seed_cfg,
+            [
+                Record(
+                    agent_id="factory-droid",
+                    harness_session_id="hist-ctx-sess",
+                    kind="user_msg",
+                    ts=t0,
+                    source_key="u-1",
+                    role="user",
+                    content="Which port should bluegreen listen on?",
+                    session=SessionInfo(project="ctx-acct", scope="global"),
+                ),
+                Record(
+                    agent_id="factory-droid",
+                    harness_session_id="hist-ctx-sess",
+                    kind="assistant_msg",
+                    ts=t0 + timedelta(seconds=1),
+                    source_key="a-1",
+                    role="assistant",
+                    content="Use bluegreen port 5353.",
+                    session=SessionInfo(project="ctx-acct", scope="global"),
+                ),
+            ],
+            deadline=10,
+        )
+        assert not ev_deliv.failed_paths
+    finally:
+        seed_srv.stop()
+
+    def event_context_agent(inv: HarnessInvocation) -> HarnessResult:
+        assert inv.memory_endpoint is not None
+        ep = inv.memory_endpoint
+        tools = MemoryTools(
+            Config(home=ep.home, host=ep.host, port=ep.port),
+            ep.agent_id,
+            project=ep.project,
+        )
+        try:
+            hit = tools.recall_events("bluegreen 5353", context_window=0)
+            eid = str(hit["sessions"][0]["best_event_id"])
+            sid = str(hit["sessions"][0]["session_id"])
+            nbr = tools.event_context(event_id=eid, before=1, after=0)
+            assert not nbr["degraded"]
+            assert nbr["found"] is True
+            edges = tools.event_context(session_id=sid, first=1, last=1)
+            assert not edges["degraded"]
+            assert edges["found"] is True
+            cite = tools.cite(retrieval_id=str(nbr["retrieval_id"]), context_event_ids=[eid])
+            placeholder = str(cite["answer_event_id"])
+        finally:
+            tools.close()
+
+        transcript = _write_jsonl(
+            inv.harness_home / ".factory" / "sessions" / "clone" / "sess-ectx.jsonl",
+            [
+                {
+                    "type": "session_start",
+                    "id": "sess-ectx",
+                    "timestamp": "2026-11-28T18:00:00Z",
+                    "cwd": str(inv.clone_dir),
+                },
+                _tool_call_msg(
+                    "c1",
+                    "2026-11-28T18:00:01Z",
+                    "call-ectx",
+                    "agent-memory___event_context",
+                    {"event_id": eid, "before": 1, "after": 0},
+                ),
+                _tool_result_msg(
+                    "c2",
+                    "2026-11-28T18:00:02Z",
+                    "call-ectx",
+                    json.dumps(
+                        {
+                            "degraded": False,
+                            "retrieval_id": nbr["retrieval_id"],
+                            "returned_events": nbr["returned_events"],
+                        }
+                    ),
+                ),
+                _tool_call_msg(
+                    "c3",
+                    "2026-11-28T18:00:03Z",
+                    "call-cite",
+                    "agent-memory___cite",
+                    {
+                        "retrieval_id": str(nbr["retrieval_id"]),
+                        "context_event_ids": [eid],
+                    },
+                ),
+                _tool_result_msg(
+                    "c4",
+                    "2026-11-28T18:00:04Z",
+                    "call-cite",
+                    json.dumps({"degraded": False, "answer_event_id": placeholder, "links": 2}),
+                ),
+                _assistant_reply_msg("c5", "2026-11-28T18:00:05Z", "Port is 5353."),
+                {"type": "agent_turn_outcome", "turnId": "t-ectx", "resultKind": "text"},
+            ],
+        )
+        return HarnessResult(
+            status="completed",
+            last_reply="Port is 5353.",
+            transcript_path=transcript,
+            harness_session_id="sess-ectx",
+        )
+
+    rec = run_trial(
+        exp_home,
+        "run-ectx",
+        task_dir,
+        TrialConfig(
+            arm="memory",
+            model="local-model",
+            model_base_url="http://127.0.0.1:8080/v1",
+            source_home=seeded_home,
+            trial_id="t-ectx",
+        ),
+        adapter=ScriptedHarnessAdapter(event_context_agent),
+    )
+    assert rec.recall_accounting is not None
+    ra = rec.recall_accounting
+    assert ra.total_recalls == 3
+    assert ra.returned_count == 3
+    assert {(r.operation, r.source, r.outcome, r.strategy) for r in ra.recalls} == {
+        ("recall_events", "ledger_only", "returned", "event_text_v1"),
+        ("event_context", "transcript_and_ledger", "returned", "event_neighbors_v1"),
+        ("event_context", "ledger_only", "returned", "session_edges_v1"),
+    }
+    assert ra.citations.context_event_links == 1
+    assert ra.citations.bound_placeholder_count == 1

@@ -353,6 +353,227 @@ class MemoryTools:
             ),
         }
 
+    def event_context(
+        self,
+        event_id: str | None = None,
+        session_id: str | None = None,
+        before: int = ranking.EVENT_NEIGHBORS_DEFAULT_BEFORE,
+        after: int = ranking.EVENT_NEIGHBORS_DEFAULT_AFTER,
+        first: int = ranking.SESSION_EDGES_DEFAULT_FIRST,
+        last: int = ranking.SESSION_EDGES_DEFAULT_LAST,
+        scopes: Sequence[str] | None = None,
+        include_tools: bool = False,
+        max_chars: int = ranking.EVENT_CONTEXT_DEFAULT_MAX_CHARS,
+    ) -> dict[str, Any]:
+        has_event = bool(event_id and event_id.strip())
+        has_session = bool(session_id and session_id.strip())
+        if has_event == has_session:
+            if has_event:
+                raise ToolError("pass either event_id or session_id, not both")
+            raise ToolError("event_id or session_id is required")
+
+        resolved_scopes = self._event_scopes(scopes)
+        clamped_chars = ranking.clamp_event_context_max_chars(max_chars)
+        strategy: Strategy
+
+        if has_event:
+            assert event_id is not None
+            norm_event_id = _uuid(event_id, "event_id")
+            if before < 0 or after < 0:
+                raise ToolError("before and after must be non-negative")
+            clamped_before = ranking.clamp_event_neighbors_count(before)
+            clamped_after = ranking.clamp_event_neighbors_count(after)
+            mode = "neighbors"
+            strategy = ranking.EventNeighbors(
+                event_id=norm_event_id,
+                scopes=resolved_scopes,
+                include_tools=include_tools,
+                before=clamped_before,
+                after=clamped_after,
+                max_chars=clamped_chars,
+            )
+            asked = norm_event_id
+            got = self._recall(strategy, asked)
+            if got.reason is not None:
+                return {
+                    "degraded": True,
+                    "reason": got.reason,
+                    "retrieval_id": None,
+                    "request_event_id": None,
+                    "strategy": ranking.EVENT_NEIGHBORS_STRATEGY,
+                    "mode": mode,
+                    "scopes": resolved_scopes,
+                    "found": False,
+                    "event_id": norm_event_id,
+                    "session_id": None,
+                    "events": [],
+                    "returned_events": 0,
+                    "truncated": False,
+                }
+            meta_keys = {
+                "session_title",
+                "session_started_at",
+                "anchor_event_id",
+                "total_before",
+                "total_after",
+            }
+            events, meta, char_count, quarantined_events, any_clipped = (
+                self._extract_event_context_items(got.items, meta_keys)
+            )
+            total_before = int(meta.get("total_before") or 0)
+            total_after = int(meta.get("total_after") or 0)
+            returned_before = sum(1 for ev in events if int(ev.get("offset_from_anchor", 0)) < 0)
+            returned_after = sum(1 for ev in events if int(ev.get("offset_from_anchor", 0)) > 0)
+            has_more_before = total_before > returned_before
+            has_more_after = total_after > returned_after
+            bounds_cut = (before > clamped_before and total_before > clamped_before) or (
+                after > clamped_after and total_after > clamped_after
+            )
+            truncated = any_clipped or len(events) < got.candidates or bounds_cut
+            found = bool(events)
+            return {
+                "degraded": False,
+                "retrieval_id": got.retrieval_id,
+                "request_event_id": got.request_event_id,
+                "strategy": got.strategy,
+                "mode": mode,
+                "scopes": resolved_scopes,
+                "found": found,
+                "event_id": norm_event_id,
+                "session_id": meta.get("session_id"),
+                "project": meta.get("project"),
+                "agent_id": meta.get("agent_id"),
+                "title": meta.get("session_title"),
+                "started_at": meta.get("session_started_at"),
+                "before": clamped_before,
+                "after": clamped_after,
+                "has_more_before": has_more_before,
+                "has_more_after": has_more_after,
+                "candidates": got.candidates,
+                "returned_events": len(events),
+                "events": events,
+                "truncated": truncated,
+                "quarantined_events": quarantined_events,
+                "char_count": char_count,
+                "max_chars": clamped_chars,
+                "hint": (
+                    "Pass retrieval_id (and context_event_ids for the events you relied on) "
+                    "to cite when you answer."
+                    if found
+                    else "Event was not found as eligible in the requested scopes."
+                ),
+            }
+
+        assert session_id is not None
+        norm_session_id = _uuid(session_id, "session_id")
+        if first < 0 or last < 0:
+            raise ToolError("first and last must be non-negative")
+        if first == 0 and last == 0:
+            raise ToolError("at least one of first or last must be positive")
+        clamped_first = ranking.clamp_session_edges_count(first)
+        clamped_last = ranking.clamp_session_edges_count(last)
+        mode = "session_edges"
+        strategy = ranking.SessionEdges(
+            session_id=norm_session_id,
+            scopes=resolved_scopes,
+            include_tools=include_tools,
+            first=clamped_first,
+            last=clamped_last,
+            max_chars=clamped_chars,
+        )
+        got = self._recall(strategy, norm_session_id)
+        if got.reason is not None:
+            return {
+                "degraded": True,
+                "reason": got.reason,
+                "retrieval_id": None,
+                "request_event_id": None,
+                "strategy": ranking.SESSION_EDGES_STRATEGY,
+                "mode": mode,
+                "scopes": resolved_scopes,
+                "found": False,
+                "event_id": None,
+                "session_id": norm_session_id,
+                "events": [],
+                "returned_events": 0,
+                "truncated": False,
+            }
+        meta_keys = {
+            "session_title",
+            "session_started_at",
+            "total_events",
+        }
+        events, meta, char_count, quarantined_events, any_clipped = (
+            self._extract_event_context_items(got.items, meta_keys)
+        )
+        total_events = int(meta.get("total_events") or 0)
+        omitted_middle_events = max(0, total_events - got.candidates)
+        requested_total = min(total_events, first + last)
+        bounds_cut = (first > clamped_first or last > clamped_last) and (
+            got.candidates < requested_total
+        )
+        truncated = any_clipped or len(events) < got.candidates or bounds_cut
+        found = bool(events)
+        return {
+            "degraded": False,
+            "retrieval_id": got.retrieval_id,
+            "request_event_id": got.request_event_id,
+            "strategy": got.strategy,
+            "mode": mode,
+            "scopes": resolved_scopes,
+            "found": found,
+            "event_id": None,
+            "session_id": norm_session_id,
+            "project": meta.get("project"),
+            "agent_id": meta.get("agent_id"),
+            "title": meta.get("session_title"),
+            "started_at": meta.get("session_started_at"),
+            "first": clamped_first,
+            "last": clamped_last,
+            "total_events": total_events,
+            "omitted_middle_events": omitted_middle_events,
+            "candidates": got.candidates,
+            "returned_events": len(events),
+            "events": events,
+            "truncated": truncated,
+            "quarantined_events": quarantined_events,
+            "char_count": char_count,
+            "max_chars": clamped_chars,
+            "hint": (
+                "Pass retrieval_id (and context_event_ids for the events you relied on) "
+                "to cite when you answer."
+                if found
+                else "Session was not found with eligible events in the requested scopes."
+            ),
+        }
+
+    @staticmethod
+    def _extract_event_context_items(
+        items: Sequence[dict[str, Any]],
+        meta_keys: set[str],
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], int, int, bool]:
+        events: list[dict[str, Any]] = []
+        meta: dict[str, Any] = {}
+        char_count = 0
+        quarantined_events = 0
+        any_clipped = False
+        for item in items:
+            if not meta:
+                meta = {
+                    "session_id": item.get("session_id"),
+                    "project": item.get("project"),
+                    "agent_id": item.get("agent_id"),
+                    **{k: item.get(k) for k in meta_keys},
+                }
+            ev = {k: v for k, v in item.items() if k not in meta_keys}
+            events.append(ev)
+            char_count += len(str(ev.get("content") or ""))
+            if ev.get("quarantined"):
+                quarantined_events += 1
+            if ev.get("truncated"):
+                any_clipped = True
+        return events, meta, char_count, quarantined_events, any_clipped
+
     def sources(
         self,
         memory_id: str,

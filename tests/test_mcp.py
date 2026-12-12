@@ -23,8 +23,10 @@ from agent_memory.db import MemoryClient, MemoryServer, initialize_home, sql_lit
 from agent_memory.mcp_server import MemoryTools, ToolError, build_server
 from agent_memory.mcp_server.ranking import (
     DIGITS_MIGRATION,
+    EVENT_NEIGHBORS_STRATEGY,
     EVENT_TEXT_STRATEGY,
     MEMORY_SOURCES_STRATEGY,
+    SESSION_EDGES_STRATEGY,
     UNTRUSTED_TOOL_FOOTER,
     UNTRUSTED_TOOL_HEADER,
     normalize_query,
@@ -395,6 +397,26 @@ def test_normalize_query():
             "reason is required",
         ),
         (lambda t: t.sources("not-a-uuid"), "must be a UUID"),
+        (lambda t: t.event_context(), "event_id or session_id is required"),
+        (
+            lambda t: t.event_context(
+                event_id="00000000-0000-0000-0000-000000000001",
+                session_id="00000000-0000-0000-0000-000000000002",
+            ),
+            "not both",
+        ),
+        (lambda t: t.event_context(event_id="not-a-uuid"), "must be a UUID"),
+        (lambda t: t.event_context(session_id="not-a-uuid"), "must be a UUID"),
+        (
+            lambda t: t.event_context(event_id="00000000-0000-0000-0000-000000000001", before=-1),
+            "non-negative",
+        ),
+        (
+            lambda t: t.event_context(
+                session_id="00000000-0000-0000-0000-000000000001", first=0, last=0
+            ),
+            "positive",
+        ),
     ],
 )
 def test_bad_arguments_raise_tool_errors(tools, call, message):
@@ -413,6 +435,7 @@ def test_mcp_server_exposes_tools_and_keeps_error_messages(tools, live_client):
         assert names == [
             "recall",
             "recall_events",
+            "event_context",
             "remember",
             "cite",
             "review",
@@ -453,6 +476,17 @@ TOOL_INPUTS = {
         "since": "string | null = None",
         "context_window": "integer = 1",
         "max_sessions": "integer = 5",
+        "max_chars": "integer = 6000",
+    },
+    "event_context": {
+        "event_id": "string | null = None",
+        "session_id": "string | null = None",
+        "before": "integer = 2",
+        "after": "integer = 2",
+        "first": "integer = 3",
+        "last": "integer = 3",
+        "scopes": "array of string | null = None",
+        "include_tools": "boolean = False",
         "max_chars": "integer = 6000",
     },
     "remember": {
@@ -665,6 +699,7 @@ def test_mem_mcp_runs_over_stdio(live_cfg):
             names = sorted(t.name for t in (await session.list_tools()).tools)
             assert names == [
                 "cite",
+                "event_context",
                 "graph",
                 "recall",
                 "recall_events",
@@ -1614,6 +1649,395 @@ def test_recall_events_quarantine_blobs_budget_and_degraded(live_cfg, down_cfg):
         assert degraded["degraded"] is True
         assert degraded["retrieval_id"] is None
         assert degraded["sessions"] == []
+    finally:
+        down_tools.close()
+        tools.close()
+
+
+def test_event_context_neighbors_and_session_edges_recorded_and_citable(live_cfg, live_client):
+    from agent_memory.audit import check as audit_check
+
+    t0 = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+    # Build a 7-message session with a tool result, a thinking block, and a memory_recall.
+    m0 = _deliver_event(
+        live_cfg,
+        harness_session_id="ctx-s1",
+        project="demo",
+        kind="user_msg",
+        source_key="u0",
+        content="Opening request: plan the rollback.",
+        ts=t0,
+        role="user",
+    )
+    m1 = _deliver_event(
+        live_cfg,
+        harness_session_id="ctx-s1",
+        project="demo",
+        kind="assistant_msg",
+        source_key="a1",
+        content="Checking current release hash.",
+        ts=t0 + timedelta(seconds=1),
+        role="assistant",
+    )
+    m2 = _deliver_event(
+        live_cfg,
+        harness_session_id="ctx-s1",
+        project="demo",
+        kind="user_msg",
+        source_key="u2",
+        content="What canary host failed?",
+        ts=t0 + timedelta(seconds=2),
+        role="user",
+    )
+    m_tool = _deliver_event(
+        live_cfg,
+        harness_session_id="ctx-s1",
+        project="demo",
+        kind="tool_result",
+        source_key="tr3",
+        content="canary-west-04 returned 503",
+        ts=t0 + timedelta(seconds=3),
+        role="tool",
+    )
+    thinking_rec = Record(
+        agent_id="factory-droid",
+        harness_session_id="ctx-s1",
+        kind="assistant_msg",
+        ts=t0 + timedelta(seconds=4),
+        source_key="a-think",
+        role="assistant",
+        content="private reasoning about canary-west-04",
+        payload={"part": "thinking"},
+        session=SessionInfo(project="demo", scope="global"),
+    )
+    assert not deliver(live_cfg, [thinking_rec], deadline=10).failed_paths
+    _deliver_event(
+        live_cfg,
+        harness_session_id="ctx-s1",
+        project="demo",
+        kind="memory_recall",
+        source_key="mr5",
+        content="canary-west-04",
+        ts=t0 + timedelta(seconds=5),
+        role=None,
+    )
+    m3 = _deliver_event(
+        live_cfg,
+        harness_session_id="ctx-s1",
+        project="demo",
+        kind="assistant_msg",
+        source_key="a4",
+        content="canary-west-04 failed health checks after deploy 91.",
+        ts=t0 + timedelta(seconds=6),
+        role="assistant",
+    )
+    m4 = _deliver_event(
+        live_cfg,
+        harness_session_id="ctx-s1",
+        project="demo",
+        kind="user_msg",
+        source_key="u5",
+        content="Drain canary-west-04 and revert.",
+        ts=t0 + timedelta(seconds=7),
+        role="user",
+    )
+    m5 = _deliver_event(
+        live_cfg,
+        harness_session_id="ctx-s1",
+        project="demo",
+        kind="assistant_msg",
+        source_key="a6",
+        content="Drained and reverted to deploy 90.",
+        ts=t0 + timedelta(seconds=8),
+        role="assistant",
+    )
+    m6 = _deliver_event(
+        live_cfg,
+        harness_session_id="ctx-s1",
+        project="demo",
+        kind="user_msg",
+        source_key="u7",
+        content="Closing note: verify metrics in 10 minutes.",
+        ts=t0 + timedelta(seconds=9),
+        role="user",
+    )
+
+    # Short session to verify first/last overlap deduplication.
+    s_short_0 = _deliver_event(
+        live_cfg,
+        harness_session_id="ctx-short",
+        project="demo",
+        kind="user_msg",
+        source_key="su0",
+        content="Short session start.",
+        ts=t0 + timedelta(seconds=20),
+        role="user",
+    )
+    s_short_1 = _deliver_event(
+        live_cfg,
+        harness_session_id="ctx-short",
+        project="demo",
+        kind="assistant_msg",
+        source_key="sa1",
+        content="Short session reply.",
+        ts=t0 + timedelta(seconds=21),
+        role="assistant",
+    )
+
+    # Another project's session to verify default project-only scoping.
+    other_ev = _deliver_event(
+        live_cfg,
+        harness_session_id="ctx-other",
+        project="other-proj",
+        kind="user_msg",
+        source_key="ou0",
+        content="Other project secret note.",
+        ts=t0 + timedelta(seconds=30),
+        role="user",
+    )
+
+    tools = MemoryTools(live_cfg, "factory-droid", harness_session_id="ctx-caller", project="demo")
+    try:
+        recalled = tools.recall_events("canary-west-04 deploy 91", context_window=0)
+        assert recalled["returned_events"] == 1
+        anchor_id = recalled["sessions"][0]["best_event_id"]
+        session_id = recalled["sessions"][0]["session_id"]
+        assert anchor_id == m3
+
+        # 1. Neighbors around the recalled event (default excludes tool_result/thinking/recall).
+        nbr = tools.event_context(event_id=anchor_id, before=1, after=2)
+        assert nbr["degraded"] is False
+        assert nbr["found"] is True
+        assert nbr["mode"] == "neighbors"
+        assert nbr["strategy"] == EVENT_NEIGHBORS_STRATEGY
+        assert nbr["session_id"] == session_id
+        assert nbr["truncated"] is False
+        assert nbr["has_more_before"] is True
+        assert nbr["has_more_after"] is True
+        assert [ev["event_id"] for ev in nbr["events"]] == [m2, m3, m4, m5]
+        assert [ev["offset_from_anchor"] for ev in nbr["events"]] == [-1, 0, 1, 2]
+        assert [ev["is_anchor"] for ev in nbr["events"]] == [False, True, False, False]
+
+        # Recorded as a retrieval + retrieval_event_items under event_neighbors_v1.
+        nbr_rid = str(nbr["retrieval_id"])
+        assert q(
+            live_client,
+            "SELECT strategy, candidates, returned FROM retrievals "
+            f"WHERE retrieval_id = {sql_literal(nbr_rid)}",
+        ) == [(EVENT_NEIGHBORS_STRATEGY, 4, 4)]
+        assert q(
+            live_client,
+            "SELECT rank, event_id::VARCHAR, injected FROM retrieval_event_items "
+            f"WHERE retrieval_id = {sql_literal(nbr_rid)} ORDER BY rank",
+        ) == [(1, m2, True), (2, m3, True), (3, m4, True), (4, m5, True)]
+
+        # 2. include_tools=True surfaces tool_result framed as untrusted data.
+        nbr_tools = tools.event_context(event_id=anchor_id, before=2, after=1, include_tools=True)
+        assert [ev["event_id"] for ev in nbr_tools["events"]] == [m2, m_tool, m3, m4]
+        tool_ev = nbr_tools["events"][1]
+        assert tool_ev["untrusted"] is True
+        assert tool_ev["content"].startswith(UNTRUSTED_TOOL_HEADER)
+        assert tool_ev["content"].endswith(UNTRUSTED_TOOL_FOOTER)
+
+        # 3. Anchoring on a tool event with include_tools=False still returns surrounding messages.
+        nbr_from_tool = tools.event_context(event_id=m_tool, before=1, after=1, include_tools=False)
+        assert nbr_from_tool["found"] is True
+        assert [ev["event_id"] for ev in nbr_from_tool["events"]] == [m2, m3]
+        assert [ev["offset_from_anchor"] for ev in nbr_from_tool["events"]] == [-1, 1]
+
+        # 4. Session first and last messages (session_edges_v1).
+        edges = tools.event_context(session_id=session_id, first=2, last=2)
+        assert edges["degraded"] is False
+        assert edges["found"] is True
+        assert edges["mode"] == "session_edges"
+        assert edges["strategy"] == SESSION_EDGES_STRATEGY
+        assert edges["total_events"] == 7
+        assert edges["omitted_middle_events"] == 3
+        assert edges["truncated"] is False
+        assert [ev["event_id"] for ev in edges["events"]] == [m0, m1, m5, m6]
+        assert [ev["edge"] for ev in edges["events"]] == ["first", "first", "last", "last"]
+        assert [ev["session_position"] for ev in edges["events"]] == [1, 2, 6, 7]
+
+        edges_rid = str(edges["retrieval_id"])
+        assert q(
+            live_client,
+            "SELECT strategy, candidates, returned FROM retrievals "
+            f"WHERE retrieval_id = {sql_literal(edges_rid)}",
+        ) == [(SESSION_EDGES_STRATEGY, 4, 4)]
+        assert q(
+            live_client,
+            "SELECT rank, event_id::VARCHAR, injected FROM retrieval_event_items "
+            f"WHERE retrieval_id = {sql_literal(edges_rid)} ORDER BY rank",
+        ) == [(1, m0, True), (2, m1, True), (3, m5, True), (4, m6, True)]
+
+        # 5. Overlapping first/last on a short session deduplicates and tags edge="both".
+        short_sid = q(
+            live_client,
+            f"SELECT session_id::VARCHAR FROM events WHERE event_id = {sql_literal(s_short_0)}",
+        )[0][0]
+        short_edges = tools.event_context(session_id=short_sid, first=3, last=3)
+        assert short_edges["found"] is True
+        assert short_edges["total_events"] == 2
+        assert short_edges["omitted_middle_events"] == 0
+        assert [ev["event_id"] for ev in short_edges["events"]] == [s_short_0, s_short_1]
+        assert [ev["edge"] for ev in short_edges["events"]] == ["both", "both"]
+
+        # 6. Project scoping: other project is hidden by default (miss) and visible with scopes.
+        other_miss = tools.event_context(event_id=other_ev, before=1, after=1)
+        assert other_miss["found"] is False
+        assert other_miss["events"] == []
+        assert other_miss["retrieval_id"] is not None
+        assert q(
+            live_client,
+            "SELECT strategy, returned FROM retrievals "
+            f"WHERE retrieval_id = {sql_literal(str(other_miss['retrieval_id']))}",
+        ) == [(EVENT_NEIGHBORS_STRATEGY, 0)]
+
+        other_hit = tools.event_context(event_id=other_ev, before=1, after=1, scopes=["other-proj"])
+        assert other_hit["found"] is True
+        assert [ev["event_id"] for ev in other_hit["events"]] == [other_ev]
+
+        # 7. Citations flow through why_answer and mem audit check passes.
+        cite_res = tools.cite(retrieval_id=nbr_rid, context_event_ids=[m4])
+        assert cite_res["degraded"] is False
+        why = q(
+            live_client,
+            "SELECT via, retrieval_id::VARCHAR, strategy, source_event_id::VARCHAR, "
+            "cited, declared_used FROM why_answer "
+            f"WHERE answer_event_id = {sql_literal(cite_res['answer_event_id'])}",
+        )
+        assert ("retrieval", nbr_rid, EVENT_NEIGHBORS_STRATEGY, m4, True, True) in why
+        assert ("retrieval", nbr_rid, EVENT_NEIGHBORS_STRATEGY, m2, False, False) in why
+
+        # 8. MCP transport exercises both modes.
+        server = build_server(tools)
+
+        async def call_mcp() -> tuple[dict[str, Any], dict[str, Any]]:
+            r1 = structured(
+                await server.call_tool(
+                    "event_context", {"event_id": anchor_id, "before": 0, "after": 1}
+                )
+            )
+            r2 = structured(
+                await server.call_tool(
+                    "event_context", {"session_id": session_id, "first": 1, "last": 1}
+                )
+            )
+            return r1, r2
+
+        mcp_nbr, mcp_edges = asyncio.run(call_mcp())
+        assert [ev["event_id"] for ev in mcp_nbr["events"]] == [m3, m4]
+        assert [ev["event_id"] for ev in mcp_edges["events"]] == [m0, m6]
+
+        report = audit_check(live_client)
+        assert report.exit_code() == 0
+    finally:
+        tools.close()
+
+
+def test_event_context_quarantine_blobs_bounds_and_degraded(live_cfg, down_cfg, live_client):
+    t0 = datetime(2026, 11, 29, 13, 0, tzinfo=UTC)
+    huge_blob = ("CTX_BLOB_HEAD " + ("x" * 5000) + " CTX_BLOB_TAIL ") * 4
+    assert len(huge_blob.encode()) > blobs.BLOB_THRESHOLD
+
+    # Session with blob-spilled event, quarantined event, and 13 clean events to test count clamp.
+    e_blob = _deliver_event(
+        live_cfg,
+        harness_session_id="ectx-sec",
+        project="ectx",
+        kind="user_msg",
+        source_key="eb0",
+        content=huge_blob,
+        ts=t0,
+        role="user",
+    )
+    e_quar = _deliver_event(
+        live_cfg,
+        harness_session_id="ectx-sec",
+        project="ectx",
+        kind="assistant_msg",
+        source_key="eq1",
+        content="Normal prefix \u202ehostile override",
+        ts=t0 + timedelta(seconds=1),
+        role="assistant",
+    )
+    clean_ids: list[str] = []
+    for i in range(13):
+        clean_ids.append(
+            _deliver_event(
+                live_cfg,
+                harness_session_id="ectx-sec",
+                project="ectx",
+                kind="user_msg" if i % 2 == 0 else "assistant_msg",
+                source_key=f"ec{i}",
+                content=f"Turn {i}: " + ("m" * 60),
+                ts=t0 + timedelta(seconds=2 + i),
+                role="user" if i % 2 == 0 else "assistant",
+            )
+        )
+
+    sid = q(
+        live_client,
+        f"SELECT session_id::VARCHAR FROM events WHERE event_id = {sql_literal(e_blob)}",
+    )[0][0]
+
+    tools = MemoryTools(live_cfg, "factory-droid", harness_session_id="ectx-caller", project="ectx")
+    down_tools = MemoryTools(
+        down_cfg, "factory-droid", harness_session_id="ectx-down", project="ectx"
+    )
+    try:
+        # Blob-spilled content is named by reference; quarantined content is replaced.
+        edges = tools.event_context(session_id=sid, first=3, last=1)
+        assert edges["quarantined_events"] == 1
+        by_id = {ev["event_id"]: ev for ev in edges["events"]}
+        assert by_id[e_blob]["content_spilled"] is True
+        assert by_id[e_blob]["blob_ref"] is not None
+        assert by_id[e_blob]["blob_hash"] is not None
+        assert "CTX_BLOB_TAIL" not in by_id[e_blob]["content"]
+        assert by_id[e_quar]["quarantined"] is True
+        assert by_id[e_quar]["content"].startswith("[QUARANTINED:")
+        assert "\u202e" not in by_id[e_quar]["content"]
+        assert "hostile override" not in by_id[e_quar]["content"]
+
+        # Size budget (max_chars=200) cuts output, preserves anchor first, and sets truncated=True.
+        anchor = clean_ids[6]
+        tight_nbr = tools.event_context(event_id=anchor, before=3, after=3, max_chars=200)
+        assert tight_nbr["truncated"] is True
+        assert tight_nbr["char_count"] <= 200
+        assert anchor in [ev["event_id"] for ev in tight_nbr["events"]]
+
+        tight_edges = tools.event_context(session_id=sid, first=4, last=4, max_chars=200)
+        assert tight_edges["truncated"] is True
+        assert tight_edges["char_count"] <= 200
+        assert e_blob in [ev["event_id"] for ev in tight_edges["events"]]
+
+        # Count clamp: before=15 when 14 events precede the last clamps to 10 with truncated=True.
+        clamped_nbr = tools.event_context(event_id=clean_ids[-1], before=15, after=0)
+        assert clamped_nbr["before"] == 10
+        assert clamped_nbr["returned_events"] == 11
+        assert clamped_nbr["has_more_before"] is True
+        assert clamped_nbr["truncated"] is True
+
+        # Asking first=15, last=0 on a 15-event session clamps to 10 and reports truncated=True.
+        clamped_edges = tools.event_context(session_id=sid, first=15, last=0)
+        assert clamped_edges["first"] == 10
+        assert clamped_edges["returned_events"] == 10
+        assert clamped_edges["truncated"] is True
+
+        # Degraded mode returns clean empty payload for both modes.
+        deg_nbr = down_tools.event_context(event_id=anchor)
+        assert deg_nbr["degraded"] is True
+        assert deg_nbr["mode"] == "neighbors"
+        assert deg_nbr["strategy"] == EVENT_NEIGHBORS_STRATEGY
+        assert deg_nbr["retrieval_id"] is None
+        assert deg_nbr["events"] == []
+
+        deg_edges = down_tools.event_context(session_id=sid)
+        assert deg_edges["degraded"] is True
+        assert deg_edges["mode"] == "session_edges"
+        assert deg_edges["strategy"] == SESSION_EDGES_STRATEGY
+        assert deg_edges["retrieval_id"] is None
+        assert deg_edges["events"] == []
     finally:
         down_tools.close()
         tools.close()

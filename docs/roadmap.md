@@ -979,7 +979,13 @@ it names, or out of the tracker.
   with `retrieval_event_items` and `why_answer` citation support; see
   "Recall events by text" in [phase-1-spec.md](phase-1-spec.md).
 - MEM-4. An agent can read on from a recalled event: the events around
-  it, or a session's first and last messages. Waiting with MEM-3.
+  it, or a session's first and last messages. Built on 2026-12-10
+  (`event_context`, strategies `event_neighbors_v1` and
+  `session_edges_v1`): bounded neighbor and session-edge reads through
+  `run_recall` with `retrieval_event_items`, project-scoped by default,
+  quarantine-screened, blob references named rather than inlined, and
+  truncation reported; see "Read on from a recalled event" in
+  [phase-1-spec.md](phase-1-spec.md).
 - MEM-5. Report how many captured sessions make a recall at all, by
   model and by caller. Measured on 2026-11-25: 0 of 177 captured
   sessions (0%), with 0 memories and 0 retrievals in the production
