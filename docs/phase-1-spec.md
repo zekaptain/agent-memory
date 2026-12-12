@@ -431,6 +431,21 @@ is named by reference. Pass `retrieval_id` and `context_event_ids` to `cite`
 so `why_answer` links the citation to the retrieval. See "Recall events by
 text (2026-12-01)" under "As built".
 
+**`event_context(event_id: str | None = None, session_id: str | None = None, before: int = 2, after: int = 2, first: int = 3, last: int = 3, scopes: list[str] | None = None, include_tools: bool = False, max_chars: int = 6000)`**
+Reads further into a captured session after recalling an event without issuing
+a new text query. Pass either `event_id` (records a retrieval under
+`strategy = "event_neighbors_v1"` returning up to `before` and `after` events
+around the anchor in the same session, clamped to `0..10`) or `session_id`
+(records a retrieval under `strategy = "session_edges_v1"` returning up to
+`first` and `last` eligible messages of the session, clamped to `0..10`). Both
+modes record `retrieval_event_items` (and misses on zero returned events)
+through `run_recall`, default `scopes` to `[<project>]` only, bound output by
+`max_chars` (clamped to `200..16000`) and report `truncated`, omit
+`tool_call`/`tool_result` unless `include_tools = true` (framing them as
+untrusted data), run `quarantine.screen_text`, and name blob-spilled content
+by reference (`blob_ref`, `blob_hash`, `content_spilled = true`) without
+inlining it. See "Read on from a recalled event (2026-12-10)" under "As built".
+
 **`status()`** (read-only): server reachable, `session_id`, counts for this
 session, spool depth (`spool_pending_lines`), and the number of rejected
 records kept under `spool/failed/` (`spool_rejected_lines`). Lets a harness
@@ -2621,3 +2636,29 @@ transcripts directly.
   `agent_turn_outcome` and trailing entries so the judge closes the turn
   with `closed_by = "outcome"`, but does not fabricate a `session_end`
   event; a `session_end` event still comes only from a `SessionEnd` hook.
+
+### Read on from a recalled event (2026-12-10)
+
+Implemented for MEM-4 so an agent can inspect surrounding turns or session
+boundaries after recalling an event without issuing a fresh text search:
+
+- **Strategies (`mcp_server/ranking.py`).** Adds `EventNeighbors`
+  (`strategy = "event_neighbors_v1"`) to read up to `before` and `after`
+  eligible events around a recalled `event_id` in the same session, and
+  `SessionEdges` (`strategy = "session_edges_v1"`) to read a session's
+  `first` and `last` eligible messages. Both share the same timeline
+  ordering, project-only default scoping (`[<project>]`),
+  `include_tools` opt-in with untrusted tool framing, `quarantine.screen_text`
+  filtering, and out-of-line blob reference naming (`blob_ref`, `blob_hash`,
+  `content_spilled = true`) used by `recall_events`. Count bounds clamp to
+  `0..10` and `max_chars` clamps to `200..16000`, reporting `truncated`
+  whenever content is clipped, candidate events are dropped for budget, or
+  requested counts exceed the clamp while more events exist.
+- **Recorded recall and citations (`mcp_server/tools.py`, `mcp_server/__init__.py`,
+  `bridge.py`, `capture/attribution.py`, `usefulness/accounting.py`).**
+  Exposes `event_context` on `MemoryTools`, `mem-mcp`, and `mem bridge`.
+  Every call runs through `run_recall` (ADR 0007), writing one
+  `retrieval_event_items` row per returned event (and a zero-item miss on
+  not-found or out-of-scope reads) so citations (`retrieval_id` +
+  `context_event_ids`) flow through `why_answer` and usefulness accounting
+  classifies both strategies as `event_context`.

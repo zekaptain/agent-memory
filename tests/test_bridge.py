@@ -1193,6 +1193,116 @@ def test_bridge_recall_events_op(live_cfg):
         server.close()
 
 
+def test_bridge_event_context_op(live_cfg):
+    t0 = datetime(2026, 11, 29, 11, 0, tzinfo=UTC)
+    records = [
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="bridge-ctx-s1",
+            kind="user_msg" if i % 2 == 0 else "assistant_msg",
+            ts=t0 + timedelta(seconds=i),
+            source_key=f"m{i}",
+            role="user" if i % 2 == 0 else "assistant",
+            content=f"Bridge context turn {i}",
+            session=SessionInfo(project="bridge-ctx", scope="global"),
+        )
+        for i in range(6)
+    ]
+    delivery = deliver(live_cfg, records, deadline=10)
+    assert not delivery.failed_paths
+
+    server = BridgeServer(live_cfg, "oh-my-pi")
+    try:
+        search = server.handle_line(
+            json.dumps(
+                {
+                    "id": "ctx-find",
+                    "op": "recall_events",
+                    "harness_session_id": "bridge-ctx-caller",
+                    "project": "bridge-ctx",
+                    "args": {"query": "turn 3", "context_window": 0},
+                }
+            )
+        )
+        assert search is not None
+        assert search["ok"] is True
+        target_eid = search["result"]["sessions"][0]["best_event_id"]
+        target_sid = search["result"]["sessions"][0]["session_id"]
+
+        nbr = server.handle_line(
+            json.dumps(
+                {
+                    "id": "ctx-nbr",
+                    "op": "event_context",
+                    "harness_session_id": "bridge-ctx-caller",
+                    "project": "bridge-ctx",
+                    "args": {"event_id": target_eid, "before": 1, "after": 1},
+                }
+            )
+        )
+        assert nbr is not None
+        assert nbr["ok"] is True
+        assert nbr["result"]["strategy"] == ranking.EVENT_NEIGHBORS_STRATEGY
+        assert [ev["content"] for ev in nbr["result"]["events"]] == [
+            "Bridge context turn 2",
+            "Bridge context turn 3",
+            "Bridge context turn 4",
+        ]
+
+        edges = server.handle_line(
+            json.dumps(
+                {
+                    "id": "ctx-edges",
+                    "op": "event_context",
+                    "harness_session_id": "bridge-ctx-caller",
+                    "project": "bridge-ctx",
+                    "args": {"session_id": target_sid, "first": 2, "last": 1},
+                }
+            )
+        )
+        assert edges is not None
+        assert edges["ok"] is True
+        assert edges["result"]["strategy"] == ranking.SESSION_EDGES_STRATEGY
+        assert [ev["content"] for ev in edges["result"]["events"]] == [
+            "Bridge context turn 0",
+            "Bridge context turn 1",
+            "Bridge context turn 5",
+        ]
+        assert edges["result"]["omitted_middle_events"] == 3
+
+        bad_key = server.handle_line(
+            json.dumps(
+                {
+                    "id": "ctx-bad-key",
+                    "op": "event_context",
+                    "harness_session_id": "bridge-ctx-caller",
+                    "project": "bridge-ctx",
+                    "args": {"event_id": target_eid, "unknown": 1},
+                }
+            )
+        )
+        assert bad_key is not None
+        assert bad_key["ok"] is False
+        assert bad_key["error"]["code"] == "invalid_args"
+
+        bad_both = server.handle_line(
+            json.dumps(
+                {
+                    "id": "ctx-bad-both",
+                    "op": "event_context",
+                    "harness_session_id": "bridge-ctx-caller",
+                    "project": "bridge-ctx",
+                    "args": {"event_id": target_eid, "session_id": target_sid},
+                }
+            )
+        )
+        assert bad_both is not None
+        assert bad_both["ok"] is False
+        assert bad_both["error"]["code"] == "validation_error"
+    finally:
+        server.close()
+
+
 # MEM-8: Droid SessionStart context hook
 
 

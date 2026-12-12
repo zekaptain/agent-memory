@@ -328,6 +328,7 @@ If you changed the database home or port, include `AGENT_MEMORY_HOME` and
 |---|---|
 | `recall` | Search active memories with full-text ranking, returning recorded `source_event_ids`, structured lesson `claims` (when present), and a `retrieval_id` for `cite`. |
 | `recall_events` | Search past captured user messages and replies by text, grouped by session around the best match, with a `retrieval_id` and event IDs for `cite`. |
+| `event_context` | Read bounded events before and after a recalled event in the same session, or a session's first and last messages, with a `retrieval_id` and event IDs for `cite`. |
 | `remember` | Store a memory. Identical content is confirmed, not duplicated. |
 | `cite` | Record which retrieved memories or events a reply used. |
 | `review` | Quarantine, retire, confirm, or flag a contradiction. It refuses to approve. |
@@ -359,6 +360,22 @@ reference. Pass `retrieval_id` and `context_event_ids` to `cite` when
 relying on returned events so `why_answer` records the citation with
 its retrieval. `mem bridge` exposes the same `recall_events` operation
 over NDJSON stdio.
+
+`event_context` reads further into a captured session after recalling an
+event, without a new text query. Pass `event_id` to read a bounded number
+of events before and after it in the same session (`before` and `after`,
+default `2`, clamped to `0..10`; recorded under
+`strategy = "event_neighbors_v1"`), or pass `session_id` to read the
+session's opening and closing messages (`first` and `last`, default `3`,
+clamped to `0..10`; recorded under `strategy = "session_edges_v1"`). Both
+modes record `retrieval_event_items` through `run_recall`, default
+`scopes` to `[<project>]` only, bound output by `max_chars` (default
+`6000`, clamped to `200..16000`) and report `truncated`, omit
+`tool_call`/`tool_result` unless `include_tools=true` (framed as untrusted
+data), screen raw text with `quarantine.screen_text`, and name blob-spilled
+content by reference (`blob_ref`, `blob_hash`, `content_spilled=true`)
+without inlining it. `mem bridge` exposes the same `event_context`
+operation over NDJSON stdio.
 
 `sources` expands the linked events behind an active memory through the
 recorded recall path (`strategy = "memory_sources_v1"`), returning a
