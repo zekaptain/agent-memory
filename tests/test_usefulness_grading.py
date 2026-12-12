@@ -16,12 +16,15 @@ import sys
 import termios
 import time
 from collections.abc import Mapping
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 import pytest
 from typer.testing import CliRunner
 
+from agent_memory.capture.pipeline import deliver
+from agent_memory.capture.record import Record, SessionInfo, now
 from agent_memory.cli import app
 from agent_memory.config import Config
 from agent_memory.db import MemoryServer, initialize_home
@@ -49,6 +52,8 @@ from agent_memory.usefulness import (
     create_run_schedule,
     discover_run_trials,
     finalize_grades,
+    format_blind_trial_evidence,
+    format_blind_trial_full,
     grade_history,
     inspect_grading_status,
     latest_attributions,
@@ -1167,3 +1172,204 @@ def test_attribution_evidence_coverage_validation_backcompat_and_include_passed(
     store.append_attribution(bad_row)
     with pytest.raises(UsefulnessError, match="invalid evidence_in_memory_set"):
         latest_attributions(store)
+
+
+def test_blind_grading_conceals_comparator_arms_separates_same_task_and_attributes_events(
+    tmp_path: Path,
+) -> None:
+    """Blind grading hides comparator arms, avoids same-task adjacency, and attributes events."""
+    repo, commit = _make_repo(tmp_path)
+    exp_home = tmp_path / "exp-home-multi"
+    tasks_dir = exp_home / "tasks"
+    tasks_dir.mkdir(parents=True)
+    run_id = "run-blind-multi"
+
+    t1 = _write_task(
+        tasks_dir,
+        "task-alpha",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-11-05T10:00:00Z",
+        task_family="fam-a",
+        strata=["general"],
+    )
+    t2 = _write_task(
+        tasks_dir,
+        "task-beta",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-11-06T10:00:00Z",
+        task_family="fam-b",
+        strata=["general"],
+    )
+    t3 = _write_task(
+        tasks_dir,
+        "task-gamma",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-11-07T10:00:00Z",
+        task_family="fam-c",
+        strata=["general"],
+    )
+    _write_task(
+        tasks_dir,
+        "task-held-dummy",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-11-20T12:00:00Z",
+        task_family="fam-held",
+        strata=["general"],
+    )
+    store = UsefulnessRunStore(exp_home, run_id)
+    manifest = build_task_manifest(tasks_dir, split_after="2026-11-15T00:00:00Z")
+    store.write_task_manifest(manifest)
+
+    # Seed source home with a raw event so raw_event_rag and hybrid_layered recall & cite it.
+    source_home = tmp_path / "seed-multi-events"
+    seed_cfg = Config(home=source_home, port=free_port())
+    initialize_home(seed_cfg)
+    raw_secret = "RAW_EVENT_CANARY_TOKEN_7474"
+    seed_srv = MemoryServer(seed_cfg)
+    seed_srv.start()
+    try:
+        ev_res = deliver(
+            seed_cfg,
+            [
+                Record(
+                    agent_id="factory-droid",
+                    harness_session_id="prior-raw-sess",
+                    kind="user_msg",
+                    ts=now(),
+                    source_key="prior-raw-1",
+                    role="user",
+                    content=f"Staging deployment note: {raw_secret} sets answer to 2.",
+                    session=SessionInfo(project="demo-proj", scope="global"),
+                )
+            ],
+            spool_only=False,
+        )
+        assert ev_res.written is not None
+        assert ev_res.written.events == 1
+    finally:
+        seed_srv.stop()
+
+    arms = ("no_memory", "raw_event_rag", "hybrid_layered")
+
+    def _agent(inv: HarnessInvocation) -> HarnessResult:
+        if inv.memory_endpoint is not None:
+            ep = inv.memory_endpoint
+            tools = MemoryTools(
+                Config(home=ep.home, host=ep.host, port=ep.port),
+                ep.agent_id,
+                project=ep.project,
+            )
+            try:
+                hit = tools.recall_events(raw_secret, context_window=0)
+                if hit["returned_events"] > 0:
+                    eid = str(hit["sessions"][0]["best_event_id"])
+                    tools.cite(retrieval_id=str(hit["retrieval_id"]), context_event_ids=[eid])
+            finally:
+                tools.close()
+        if inv.arm != "no_memory":
+            (inv.clone_dir / "app.py").write_text("def answer() -> int:\n    return 2\n")
+        return HarnessResult(status="completed", last_reply="Completed the task.")
+
+    for task_dir, tid in ((t1, "task-alpha"), (t2, "task-beta"), (t3, "task-gamma")):
+        for arm in arms:
+            trial_id = f"{tid}__r1__a1__{arm}"
+            run_trial(
+                exp_home,
+                run_id,
+                task_dir,
+                TrialConfig(
+                    arm=arm,
+                    model="local-model",
+                    model_base_url="http://127.0.0.1:8080/v1",
+                    source_home=source_home if arm != "no_memory" else None,
+                    trial_id=trial_id,
+                ),
+                adapter=ScriptedHarnessAdapter(_agent),
+            )
+            run_trial_checks(exp_home, run_id, trial_id, task_or_dir=task_dir)
+
+    targets = discover_run_trials(exp_home, run_id, tasks_dir=tasks_dir, require_checks=True)
+    assert len(targets) == 9
+    assert {t.arm for t in targets} == set(arms)
+
+    # 1. Across 50 seeds, no two trials of the same task appear back-to-back (3 tasks x 3 arms).
+    for seed in range(50):
+        ordered = order_trials_blind(targets, seed=seed)
+        assert len(ordered) == 9
+        for a, b in pairwise(ordered):
+            assert a.task_id != b.task_id
+
+    # Also test tight pigeonhole case: 2 tasks x 3 arms = 6 trials (max_task == ceil(6/2) == 3).
+    two_task_targets = [t for t in targets if t.task_id in ("task-alpha", "task-beta")]
+    for seed in range(30):
+        ordered_tight = order_trials_blind(two_task_targets, seed=seed)
+        assert len(ordered_tight) == 6
+        for a, b in pairwise(ordered_tight):
+            assert a.task_id != b.task_id
+
+    # 2. Blind evidence and full view conceal every comparator arm identity equally.
+    store = UsefulnessRunStore(exp_home, run_id)
+    for t in targets:
+        for text in (
+            format_blind_trial_evidence(t, trials_dir=store.trials_dir),
+            format_blind_trial_full(t, trials_dir=store.trials_dir),
+        ):
+            for forbidden in (
+                "raw_event_rag",
+                "hybrid_layered",
+                "no_memory",
+                t.trial_id,
+                "recall_events",
+                "event_context",
+                raw_secret,
+            ):
+                assert forbidden not in text
+
+    # 3. Grade all 9 trials (raw_event_rag on task-alpha fails so attribution opens it), finalize.
+    for t in targets:
+        passed = not (t.task_id == "task-alpha" and t.arm in ("no_memory", "raw_event_rag"))
+        record_grade(
+            exp_home,
+            run_id,
+            t.trial_id,
+            met_checks=passed,
+            failure_category=None if passed else "ordinary_wrong_answer",
+            tasks_dir=tasks_dir,
+        )
+    finalize_grades(exp_home, run_id, tasks_dir=tasks_dir)
+    grades_before = store.grades_path.read_bytes()
+
+    # 4. Attribution refuses no_memory, accepts comparator arms, and renders raw events.
+    with pytest.raises(UsefulnessError, match="server-backed"):
+        record_attribution(
+            exp_home,
+            run_id,
+            "task-alpha__r1__a1__no_memory",
+            harmful_memory_use=False,
+            tasks_dir=tasks_dir,
+        )
+
+    attr_ctrl = MemoryAttributionController(
+        exp_home, run_id, seed=1, tasks_dir=tasks_dir, include_passed=False
+    )
+    assert [t.trial_id for t in attr_ctrl.todo] == ["task-alpha__r1__a1__raw_event_rag"]
+    scr = attr_ctrl.screen()
+    assert "Arm: raw_event_rag" in scr.metadata
+    assert "RECALLED / CITED EVENTS" in scr.evidence
+    assert raw_secret in scr.evidence
+
+    attr_row = record_attribution(
+        exp_home,
+        run_id,
+        "task-alpha__r1__a1__raw_event_rag",
+        harmful_memory_use=False,
+        evidence_in_memory_set="in_raw_events_only",
+        evidence_retrieved="yes",
+        tasks_dir=tasks_dir,
+    )
+    assert attr_row["arm"] == "raw_event_rag"
+    assert store.grades_path.read_bytes() == grades_before

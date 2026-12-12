@@ -20,6 +20,15 @@ from typing import Any, Literal
 
 from ..config import Config
 from ..judge.store import utc_now_iso
+from .arms import (
+    DEFAULT_ARMS,
+    Arm,
+    arm_uses_memory_server,
+    is_legacy_two_arm,
+    normalize_arms,
+    registered_arms_from_doc,
+    validate_arm_name,
+)
 from .runner import (
     DEFAULT_AUTO_LEVEL,
     DEFAULT_BASE_TOOLS,
@@ -27,8 +36,6 @@ from .runner import (
     DEFAULT_MEMORY_SERVER_NAME,
     DEFAULT_WALL_TIME_LIMIT_S,
     FAILURE_CATEGORIES,
-    VALID_ARMS,
-    Arm,
     DroidHarnessAdapter,
     HarnessAdapter,
     TrialConfig,
@@ -65,21 +72,32 @@ def _require_int(value: Any, name: str, *, minimum: int | None = None) -> int:
     return value
 
 
-def _validate_arm_order(raw: Sequence[Any]) -> tuple[Arm, Arm]:
-    if len(raw) != 2:
-        raise UsefulnessError(f"arm_order must contain exactly 2 arms, got {list(raw)!r}")
-    a, b = raw[0], raw[1]
-    if a not in VALID_ARMS or b not in VALID_ARMS or a == b:
-        raise UsefulnessError(f"arm_order must be a permutation of {VALID_ARMS}, got {list(raw)!r}")
-    arm_a: Arm = "memory" if a == "memory" else "no_memory"
-    arm_b: Arm = "memory" if b == "memory" else "no_memory"
-    return (arm_a, arm_b)
+def _validate_arm_order(
+    raw: Sequence[Any],
+    *,
+    expected_arms: Sequence[Arm] | None = None,
+) -> tuple[Arm, ...]:
+    order = normalize_arms(raw)
+    if expected_arms is not None:
+        exp_set = set(expected_arms)
+        if len(order) != len(exp_set) or set(order) != exp_set:
+            raise UsefulnessError(
+                f"arm_order must be a permutation of {list(expected_arms)!r}, got {list(raw)!r}"
+            )
+    return order
 
 
-def _draw_arm_order(rng: random.Random) -> tuple[Arm, Arm]:
-    if rng.random() < 0.5:
-        return ("memory", "no_memory")
-    return ("no_memory", "memory")
+def _draw_arm_order(
+    rng: random.Random,
+    arms: Sequence[Arm] = DEFAULT_ARMS,
+) -> tuple[Arm, ...]:
+    if is_legacy_two_arm(arms):
+        if rng.random() < 0.5:
+            return ("memory", "no_memory")
+        return ("no_memory", "memory")
+    order = list(arms)
+    rng.shuffle(order)
+    return tuple(order)
 
 
 @dataclass(frozen=True)
@@ -178,7 +196,7 @@ class RetryRule:
 
 @dataclass(frozen=True)
 class ScheduledPair:
-    """One scheduled (task, repeat) pair with its fixed attempt-1 arm order."""
+    """One scheduled (task, repeat) group with its fixed attempt-1 arm order."""
 
     pair_index: int
     pair_id: str
@@ -187,7 +205,7 @@ class ScheduledPair:
     task_sha256: str
     split: str
     repeat_index: int
-    arm_order: tuple[Arm, Arm]
+    arm_order: tuple[Arm, ...]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -202,10 +220,15 @@ class ScheduledPair:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ScheduledPair:
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        expected_arms: Sequence[Arm] | None = None,
+    ) -> ScheduledPair:
         if not isinstance(data, Mapping):
             raise UsefulnessError("invalid scheduled pair: expected a JSON object")
-        arm_order = _validate_arm_order(data.get("arm_order", ()))
+        arm_order = _validate_arm_order(data.get("arm_order", ()), expected_arms=expected_arms)
         return cls(
             pair_index=_require_int(data.get("pair_index"), "pair_index", minimum=0),
             pair_id=str(data["pair_id"]),
@@ -220,7 +243,7 @@ class ScheduledPair:
 
 @dataclass(frozen=True)
 class RunSchedule:
-    """Immutable seeded schedule of pairs for one usefulness run."""
+    """Immutable seeded schedule of task groups across registered arms for one run."""
 
     schema_version: int
     created_at: str
@@ -232,6 +255,7 @@ class RunSchedule:
     task_repeats: Mapping[str, int]
     retry_rule: RetryRule
     pairs: tuple[ScheduledPair, ...]
+    arms: tuple[Arm, ...] = DEFAULT_ARMS
 
     def pair_by_id(self, pair_id: str) -> ScheduledPair:
         for pair in self.pairs:
@@ -240,7 +264,7 @@ class RunSchedule:
         raise UsefulnessError(f"unknown pair_id {pair_id!r} in schedule for run {self.run_id!r}")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        doc: dict[str, Any] = {
             "schema_version": self.schema_version,
             "created_at": self.created_at,
             "run_id": self.run_id,
@@ -252,6 +276,9 @@ class RunSchedule:
             "retry_rule": self.retry_rule.to_dict(),
             "pairs": [p.to_dict() for p in self.pairs],
         }
+        if self.arms != DEFAULT_ARMS:
+            doc["arms"] = list(self.arms)
+        return doc
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RunSchedule:
@@ -286,7 +313,18 @@ class RunSchedule:
         raw_pairs = data.get("pairs")
         if not isinstance(raw_pairs, list) or not raw_pairs:
             raise UsefulnessError("invalid schedule pairs: expected a non-empty list")
-        pairs = tuple(ScheduledPair.from_dict(item) for item in raw_pairs)
+
+        raw_arms = data.get("arms")
+        if raw_arms is not None:
+            arms = normalize_arms(raw_arms)
+        else:
+            first_order = (
+                raw_pairs[0].get("arm_order", ()) if isinstance(raw_pairs[0], Mapping) else ()
+            )
+            inferred = _validate_arm_order(first_order)
+            arms = DEFAULT_ARMS if is_legacy_two_arm(inferred) else inferred
+
+        pairs = tuple(ScheduledPair.from_dict(item, expected_arms=arms) for item in raw_pairs)
 
         return cls(
             schema_version=version,
@@ -299,6 +337,7 @@ class RunSchedule:
             task_repeats=task_repeats,
             retry_rule=RetryRule.from_dict(data.get("retry_rule", {})),
             pairs=pairs,
+            arms=arms,
         )
 
 
@@ -315,12 +354,17 @@ def trial_id_for_slot(pair_id: str, attempt: int, arm: Arm) -> str:
     earlier attempt's trial directory or record.
     """
     att = _require_int(attempt, "attempt", minimum=1)
-    if arm not in VALID_ARMS:
-        raise UsefulnessError(f"invalid arm {arm!r}: expected one of {VALID_ARMS}")
-    return f"{pair_id}__a{att}__{arm}"
+    arm_name = validate_arm_name(arm)
+    return f"{pair_id}__a{att}__{arm_name}"
 
 
-def arm_order_for_attempt(seed: int, pair: ScheduledPair, attempt: int) -> tuple[Arm, Arm]:
+def arm_order_for_attempt(
+    seed: int,
+    pair: ScheduledPair,
+    attempt: int,
+    *,
+    arms: Sequence[Arm] | None = None,
+) -> tuple[Arm, ...]:
     """Deterministic within-pair arm order for ``attempt``.
 
     Attempt 1 uses ``pair.arm_order`` drawn directly when building the schedule.
@@ -332,9 +376,12 @@ def arm_order_for_attempt(seed: int, pair: ScheduledPair, attempt: int) -> tuple
     att = _require_int(attempt, "attempt", minimum=1)
     if att == 1:
         return pair.arm_order
+    eff_arms = tuple(arms) if arms is not None else tuple(sorted(pair.arm_order))
+    if is_legacy_two_arm(eff_arms):
+        eff_arms = DEFAULT_ARMS
     material = f"{seed}:{pair.pair_id}:attempt:{att}".encode()
     derived_seed = int.from_bytes(hashlib.sha256(material).digest()[:8], "big")
-    return _draw_arm_order(random.Random(derived_seed))
+    return _draw_arm_order(random.Random(derived_seed), eff_arms)
 
 
 def build_schedule(
@@ -347,13 +394,14 @@ def build_schedule(
     repeats: int = 1,
     task_repeats: Mapping[str, int] | None = None,
     retry_rule: RetryRule | None = None,
+    arms: Sequence[str] | None = None,
     created_at: str | None = None,
 ) -> RunSchedule:
     """Build a deterministic ``RunSchedule`` from ``task_manifest`` and ``seed``.
 
-    The same ``seed``, ``task_manifest``, ``split``, and repeat counts always
-    produce the exact same order of pairs and within-pair arm orders, regardless
-    of dictionary insertion order in the manifest.
+    The same ``seed``, ``task_manifest``, ``split``, ``arms``, and repeat counts
+    always produce the exact same order of pairs and within-pair arm orders,
+    regardless of dictionary insertion order in the manifest.
     """
     _require_int(seed, "seed")
     if split not in VALID_SPLIT_FILTERS:
@@ -361,6 +409,7 @@ def build_schedule(
     default_repeats = _require_int(repeats, "repeats", minimum=1)
     if not isinstance(task_manifest_sha256, str) or not task_manifest_sha256.strip():
         raise UsefulnessError("task_manifest_sha256 must be a non-empty string")
+    eff_arms = normalize_arms(arms)
 
     tasks_map = task_manifest.get("tasks")
     if not isinstance(tasks_map, Mapping) or not tasks_map:
@@ -402,7 +451,7 @@ def build_schedule(
 
     pairs: list[ScheduledPair] = []
     for pair_index, (task_id, repeat_index, entry) in enumerate(canonical_items):
-        arm_order = _draw_arm_order(rng)
+        arm_order = _draw_arm_order(rng, eff_arms)
         pairs.append(
             ScheduledPair(
                 pair_index=pair_index,
@@ -428,6 +477,7 @@ def build_schedule(
         task_repeats=overrides,
         retry_rule=effective_rule,
         pairs=tuple(pairs),
+        arms=eff_arms,
     )
 
 
@@ -440,15 +490,31 @@ def create_run_schedule(
     repeats: int = 1,
     task_repeats: Mapping[str, int] | None = None,
     retry_rule: RetryRule | None = None,
+    arms: Sequence[str] | None = None,
 ) -> tuple[RunSchedule, str]:
     """Create and persist a write-once ``schedule.json`` for ``run_id``.
 
     Requires ``task-manifest.json`` to already exist in the run directory.
-    Returns ``(schedule, schedule_sha256)``.
+    When ``arms`` is omitted and ``registration.json`` exists, uses the
+    registered arm order. Returns ``(schedule, schedule_sha256)``.
     """
     store = UsefulnessRunStore(experiment_home, run_id)
     manifest = store.read_task_manifest()
     manifest_sha = store.task_manifest_sha256()
+
+    eff_arms: Sequence[str] | None = arms
+    if store.registration_path.exists():
+        reg_arms = registered_arms_from_doc(store.read_registration())
+        if eff_arms is None:
+            eff_arms = reg_arms
+        else:
+            norm_requested = normalize_arms(eff_arms)
+            if set(norm_requested) != set(reg_arms):
+                raise UsefulnessError(
+                    f"requested schedule arms {list(norm_requested)!r} do not match "
+                    f"registration arms {list(reg_arms)!r}"
+                )
+
     schedule = build_schedule(
         manifest,
         run_id=run_id,
@@ -458,6 +524,7 @@ def create_run_schedule(
         repeats=repeats,
         task_repeats=task_repeats,
         retry_rule=retry_rule,
+        arms=eff_arms,
     )
     schedule_sha = store.write_schedule(schedule.to_dict())
     return (schedule, schedule_sha)
@@ -510,7 +577,16 @@ class ScheduleRunConfig:
     hardware_class: str | None = None
     harness_version: str | None = None
 
-    def to_trial_config(self, *, arm: Arm, trial_id: str) -> TrialConfig:
+    def to_trial_config(
+        self,
+        *,
+        arm: Arm,
+        trial_id: str,
+        uses_memory_server: bool | None = None,
+    ) -> TrialConfig:
+        server_backed = (
+            uses_memory_server if uses_memory_server is not None else arm_uses_memory_server(arm)
+        )
         return TrialConfig(
             arm=arm,
             model=self.model,
@@ -520,7 +596,7 @@ class ScheduleRunConfig:
             base_tools=self.base_tools,
             memory_server_name=self.memory_server_name,
             model_base_url=self.model_base_url,
-            source_home=self.source_home if arm == "memory" else None,
+            source_home=self.source_home if server_backed else None,
             verify_manifest=True,
             trial_id=trial_id,
             kill_grace_s=self.kill_grace_s,
@@ -570,14 +646,14 @@ class TrialSlotState:
 
 @dataclass(frozen=True)
 class PairAttemptState:
-    """Reconciled state of one attempt of a scheduled pair."""
+    """Reconciled state of one attempt of a scheduled pair/group."""
 
     pair_id: str
     task_id: str
     repeat_index: int
     attempt: int
-    arm_order: tuple[Arm, Arm]
-    trials: tuple[TrialSlotState, TrialSlotState]
+    arm_order: tuple[Arm, ...]
+    trials: tuple[TrialSlotState, ...]
     retry_decision: RetryDecision
     retry_reason: str | None = None
 
@@ -612,7 +688,7 @@ class ScheduleProgress:
         return len(self.pending_slots) == 0
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        doc: dict[str, Any] = {
             "run_id": self.schedule.run_id,
             "seed": self.schedule.seed,
             "split": self.schedule.split,
@@ -630,6 +706,9 @@ class ScheduleProgress:
             "pending_slots": [slot.to_dict() for slot in self.pending_slots],
             "attempts": [att.to_dict() for att in self.attempts],
         }
+        if self.schedule.arms != DEFAULT_ARMS:
+            doc["arms"] = list(self.schedule.arms)
+        return doc
 
 
 @dataclass(frozen=True)
@@ -705,7 +784,7 @@ def _inspect_or_reconcile(
     finished_logged_ids: set[str] = set()
     interrupted_logged_ids: set[str] = set()
     retry_decisions_logged: dict[tuple[str, int], tuple[RetryDecision, str | None]] = {}
-    retry_queue: list[tuple[str, int, tuple[Arm, Arm]]] = []
+    retry_queue: list[tuple[str, int, tuple[Arm, ...]]] = []
     seen_attempts: set[tuple[str, int]] = set()
 
     for pair in schedule.pairs:
@@ -726,7 +805,7 @@ def _inspect_or_reconcile(
             next_att = _require_int(ev["next_attempt"], "next_attempt", minimum=2)
             retry_decisions_logged[(pid, prev_att)] = ("scheduled", str(ev.get("reason", "")))
             if (pid, next_att) not in seen_attempts:
-                arm_order = _validate_arm_order(ev["arm_order"])
+                arm_order = _validate_arm_order(ev["arm_order"], expected_arms=schedule.arms)
                 seen_attempts.add((pid, next_att))
                 retry_queue.append((pid, next_att, arm_order))
         elif kind == "pair_retry_declined":
@@ -735,7 +814,7 @@ def _inspect_or_reconcile(
             reason = str(ev.get("reason", ""))
             retry_decisions_logged[(pid, att)] = ("declined", reason)
 
-    ordered_attempts: list[tuple[ScheduledPair, int, tuple[Arm, Arm]]] = [
+    ordered_attempts: list[tuple[ScheduledPair, int, tuple[Arm, ...]]] = [
         (pair, 1, pair.arm_order) for pair in schedule.pairs
     ]
     for pid, att, arm_order in retry_queue:
@@ -874,12 +953,12 @@ def _inspect_or_reconcile(
                 slots.append(slot)
                 pending_slots.append(slot)
 
-        slot_pair = (slots[0], slots[1])
-        both_settled = slot_pair[0].status != "pending" and slot_pair[1].status != "pending"
+        slot_tuple = tuple(slots)
+        all_settled = all(slot.status != "pending" for slot in slot_tuple)
 
         decision: RetryDecision
         decision_reason: str | None
-        if not both_settled:
+        if not all_settled:
             decision = "pending"
             decision_reason = None
         else:
@@ -889,10 +968,7 @@ def _inspect_or_reconcile(
                 if decision == "scheduled":
                     retried_pairs += 1
             else:
-                arm_outcomes = [
-                    (slot_pair[0].status, slot_pair[0].failure_category),
-                    (slot_pair[1].status, slot_pair[1].failure_category),
-                ]
+                arm_outcomes = [(slot.status, slot.failure_category) for slot in slot_tuple]
                 should_retry, reason, failing_cats = schedule.retry_rule.evaluate(
                     attempt, arm_outcomes
                 )
@@ -904,7 +980,9 @@ def _inspect_or_reconcile(
                     decision_reason = reason
                     retried_pairs += 1
                     next_attempt = attempt + 1
-                    next_arms = arm_order_for_attempt(schedule.seed, pair, next_attempt)
+                    next_arms = arm_order_for_attempt(
+                        schedule.seed, pair, next_attempt, arms=schedule.arms
+                    )
                     if (pair.pair_id, next_attempt) not in seen_attempts:
                         seen_attempts.add((pair.pair_id, next_attempt))
                         ordered_attempts.append((pair, next_attempt, next_arms))
@@ -955,7 +1033,7 @@ def _inspect_or_reconcile(
                 repeat_index=pair.repeat_index,
                 attempt=attempt,
                 arm_order=arm_order,
-                trials=slot_pair,
+                trials=slot_tuple,
                 retry_decision=decision,
                 retry_reason=decision_reason,
             )
@@ -1070,7 +1148,12 @@ def run_schedule(
         # trial_started so a refusal never creates a false interrupted marker.
         verified_task, task_split = load_verified_task(task_dir, manifest)
 
-        trial_cfg = run_config.to_trial_config(arm=slot.arm, trial_id=slot.trial_id)
+        reg_doc = store.read_registration() if store.registration_path.exists() else None
+        trial_cfg = run_config.to_trial_config(
+            arm=slot.arm,
+            trial_id=slot.trial_id,
+            uses_memory_server=arm_uses_memory_server(slot.arm, reg_doc),
+        )
         resolve_trial_registration(
             experiment_home,
             run_id,

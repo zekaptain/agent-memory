@@ -471,7 +471,7 @@ Tasks close enough that one gives another away: reports of the same bug, revisio
 _Avoid_: Cluster, group, session family
 
 **Arm**:
-One of the two ways a task is run: the memory arm, with the memory tools, and the no-memory arm, without them. Nothing else differs between the two.
+One of the ways a task is run: the no-memory arm without memory tools, the memory arm with the default memory tools, or a named comparator arm over the same memory set (such as `raw_event_rag`, `curated_memory`, or `hybrid_layered`) exposing a registered tool subset. Nothing else differs between arms.
 _Avoid_: Condition, group, treatment, control (a clean control is a turn in the judge experiment), baseline
 
 **Trial**:
@@ -479,7 +479,7 @@ One go of an agent at one task in one arm: started in a fresh environment, ended
 _Avoid_: Attempt (which is one request within a model call), run (which is the whole pass over a sample), episode, rollout
 
 **Pair**:
-Two trials of one task, one in each arm, alike in everything but the arm. A task tried more than once gives more than one pair.
+The matched trials of one task across the run's arms (two in a memory vs. no-memory run, or one per registered arm in a multi-arm run), alike in everything but the arm. A task tried more than once gives more than one pair.
 _Avoid_: Match, comparison
 
 **Cutoff**:

@@ -22,7 +22,18 @@ from typing import Any
 
 from ..config import Config, ConfigError
 from ..judge.store import utc_now_iso
-from ..mcp_server import load_tool_wording_file, validate_tool_wording
+from ..mcp_server import (
+    load_tool_wording_profile,
+    validate_tool_wording_profile,
+)
+from .arms import (
+    BUILTIN_ARM_SPECS,
+    DEFAULT_ARMS,
+    arm_uses_memory_server,
+    default_wording_for_arm,
+    normalize_arms,
+    registered_arms_from_doc,
+)
 from .memory_set import memory_set_manifest_path, verify_memory_set
 from .store import (
     UsefulnessError,
@@ -241,35 +252,179 @@ def build_environment_manifest(
 def memory_tool_wording_sha256(
     instructions: str,
     descriptions: Mapping[str, str],
+    *,
+    enabled_tools: Sequence[str] | None = None,
 ) -> str:
-    """Canonical SHA-256 of MCP server instructions and tool descriptions."""
+    """Canonical SHA-256 of MCP server instructions, tool descriptions, and optional tool subset."""
+    payload: dict[str, Any] = {"instructions": instructions, "descriptions": descriptions}
+    if enabled_tools is not None:
+        payload["enabled_tools"] = list(enabled_tools)
     try:
-        norm_instructions, norm_descriptions = validate_tool_wording(
-            {"instructions": instructions, "descriptions": descriptions}
-        )
+        norm_instructions, norm_descriptions, norm_enabled = validate_tool_wording_profile(payload)
     except ConfigError as exc:
         raise UsefulnessError(str(exc)) from None
-    return sha256_json({"instructions": norm_instructions, "descriptions": norm_descriptions})
+    body: dict[str, Any] = {
+        "instructions": norm_instructions,
+        "descriptions": norm_descriptions,
+    }
+    if norm_enabled is not None:
+        body["enabled_tools"] = list(norm_enabled)
+    return sha256_json(body)
 
 
 def build_memory_tool_wording(
     instructions: str,
     descriptions: Mapping[str, str],
+    *,
+    enabled_tools: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Validate and hash MCP server instructions and per-tool descriptions."""
+    """Validate and hash MCP server instructions, per-tool descriptions, and optional tool set."""
+    payload: dict[str, Any] = {"instructions": instructions, "descriptions": descriptions}
+    if enabled_tools is not None:
+        payload["enabled_tools"] = list(enabled_tools)
     try:
-        norm_instructions, norm_descriptions = validate_tool_wording(
-            {"instructions": instructions, "descriptions": descriptions}
-        )
+        norm_instructions, norm_descriptions, norm_enabled = validate_tool_wording_profile(payload)
     except ConfigError as exc:
         raise UsefulnessError(str(exc)) from None
-    return {
+    body: dict[str, Any] = {
         "instructions": norm_instructions,
         "descriptions": norm_descriptions,
-        "sha256": sha256_json(
-            {"instructions": norm_instructions, "descriptions": norm_descriptions}
-        ),
     }
+    if norm_enabled is not None:
+        body["enabled_tools"] = list(norm_enabled)
+    return {
+        **body,
+        "sha256": sha256_json(body),
+    }
+
+
+def _normalize_memory_tools_mapping(
+    raw_mt: Mapping[str, Any],
+    *,
+    path: str = "memory_tools",
+) -> dict[str, Any]:
+    raw_mt_instructions = _require_non_empty_str(raw_mt, "instructions", path=path)
+    raw_mt_descriptions = _require_mapping(raw_mt, "descriptions", path=path)
+    raw_enabled = raw_mt.get("enabled_tools")
+    section = build_memory_tool_wording(
+        raw_mt_instructions,
+        dict(raw_mt_descriptions),
+        enabled_tools=raw_enabled if raw_enabled is not None else None,
+    )
+    if (
+        "sha256" in raw_mt
+        and raw_mt["sha256"] is not None
+        and raw_mt["sha256"] != section["sha256"]
+    ):
+        raise UsefulnessError(f"registration {path}.sha256 does not match its wording contents")
+    return section
+
+
+def build_arms_section(
+    arms: Sequence[str] | Mapping[str, Any],
+    *,
+    default_memory_tools: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize the registration ``arms`` section with canonical SHA-256."""
+    if isinstance(arms, Mapping):
+        raw_order = arms.get("order")
+        if raw_order is None:
+            raise UsefulnessError("registration field arms is missing required field: arms.order")
+        order = normalize_arms(raw_order)
+        raw_specs = arms.get("specs")
+        if raw_specs is not None and not isinstance(raw_specs, Mapping):
+            raise UsefulnessError("registration field arms.specs must be a JSON object")
+        specs_input: Mapping[str, Any] = raw_specs or {}
+        extra_specs = sorted(set(specs_input) - set(order))
+        if extra_specs:
+            raise UsefulnessError(
+                "registration arms.specs names arm(s) not listed in arms.order: "
+                + ", ".join(extra_specs)
+            )
+        provided_sha = arms.get("sha256")
+    else:
+        order = normalize_arms(arms)
+        specs_input = {}
+        provided_sha = None
+
+    normalized_specs: dict[str, dict[str, Any]] = {}
+    for arm in order:
+        raw_spec = specs_input.get(arm)
+        if raw_spec is not None and not isinstance(raw_spec, Mapping):
+            raise UsefulnessError(f"registration field arms.specs.{arm} must be a JSON object")
+        spec_map: Mapping[str, Any] = raw_spec or {}
+        builtin = BUILTIN_ARM_SPECS.get(arm)
+
+        if "uses_memory_server" in spec_map and spec_map["uses_memory_server"] is not None:
+            raw_uses = spec_map["uses_memory_server"]
+            if not isinstance(raw_uses, bool):
+                raise UsefulnessError(
+                    f"registration field arms.specs.{arm}.uses_memory_server must be a boolean"
+                )
+            uses_server = raw_uses
+        elif builtin is not None:
+            uses_server = builtin.uses_memory_server
+        else:
+            raise UsefulnessError(
+                f"registration custom arm {arm!r} must declare uses_memory_server in arms.specs"
+            )
+
+        raw_desc = spec_map.get("description")
+        if raw_desc is not None:
+            if not isinstance(raw_desc, str) or not raw_desc.strip():
+                raise UsefulnessError(
+                    f"registration field arms.specs.{arm}.description must be a non-empty string"
+                )
+            description = raw_desc
+        elif builtin is not None:
+            description = builtin.description
+        else:
+            description = f"Comparator arm {arm}."
+
+        raw_arm_mt = spec_map.get("memory_tools")
+        if uses_server:
+            if raw_arm_mt is not None:
+                if not isinstance(raw_arm_mt, Mapping):
+                    raise UsefulnessError(
+                        f"registration field arms.specs.{arm}.memory_tools must be a JSON object"
+                    )
+                arm_mt = _normalize_memory_tools_mapping(
+                    raw_arm_mt, path=f"arms.specs.{arm}.memory_tools"
+                )
+            elif arm == "memory" and default_memory_tools is not None:
+                arm_mt = _normalize_memory_tools_mapping(default_memory_tools, path="memory_tools")
+            else:
+                default_wording = default_wording_for_arm(arm)
+                if default_wording is None:
+                    raise UsefulnessError(
+                        f"registration custom arm {arm!r} with uses_memory_server=true must "
+                        f"provide arms.specs.{arm}.memory_tools"
+                    )
+                arm_mt = _normalize_memory_tools_mapping(
+                    default_wording, path=f"arms.specs.{arm}.memory_tools"
+                )
+        else:
+            if raw_arm_mt is not None:
+                raise UsefulnessError(
+                    f"registration arm {arm!r} has uses_memory_server=false and cannot declare "
+                    "memory_tools"
+                )
+            arm_mt = None
+
+        normalized_specs[arm] = {
+            "uses_memory_server": uses_server,
+            "description": description,
+            "memory_tools": arm_mt,
+        }
+
+    body = {
+        "order": list(order),
+        "specs": normalized_specs,
+    }
+    digest = sha256_json(body)
+    if provided_sha is not None and provided_sha != digest:
+        raise UsefulnessError("registration arms.sha256 does not match its contents")
+    return {**body, "sha256": digest}
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +451,9 @@ class VerifiedRegistration:
     memory_tools_descriptions: dict[str, str]
     memory_tools_sha256: str
     memory_set_dir: Path
+    memory_tools_enabled_tools: tuple[str, ...] | None = None
+    registered_arms: tuple[str, ...] = DEFAULT_ARMS
+    arm_uses_memory_server: bool = False
 
 
 def _validate_trials_per_task(raw: Any, task_ids: set[str]) -> int | dict[str, int]:
@@ -599,22 +757,32 @@ def _validate_registration_document(
     # 4. Models section
     models_section = _validate_models_section(_require_mapping(spec, "models"))
 
-    # 5. Memory tools wording & calibration settings
-    raw_mt = _require_mapping(spec, "memory_tools")
-    raw_mt_instructions = _require_non_empty_str(raw_mt, "instructions", path="memory_tools")
-    raw_mt_descriptions = _require_mapping(raw_mt, "descriptions", path="memory_tools")
-    memory_tools_section = build_memory_tool_wording(
-        raw_mt_instructions,
-        dict(raw_mt_descriptions),
-    )
-    if (
-        "sha256" in raw_mt
-        and raw_mt["sha256"] is not None
-        and raw_mt["sha256"] != memory_tools_section["sha256"]
-    ):
-        raise UsefulnessError(
-            "registration memory_tools.sha256 does not match its instructions and descriptions"
-        )
+    # 5. Memory tools wording, optional multi-arm comparator specs, & calibration settings
+    raw_mt_val = spec.get("memory_tools")
+    memory_tools_section: dict[str, Any] | None = None
+    if raw_mt_val is not None:
+        if not isinstance(raw_mt_val, Mapping):
+            raise UsefulnessError("registration field memory_tools must be a JSON object")
+        memory_tools_section = _normalize_memory_tools_mapping(raw_mt_val, path="memory_tools")
+
+    raw_arms_val = spec.get("arms")
+    arms_section: dict[str, Any] | None = None
+    if raw_arms_val is not None:
+        arms_section = build_arms_section(raw_arms_val, default_memory_tools=memory_tools_section)
+
+    if memory_tools_section is None:
+        if arms_section is not None:
+            specs_map = arms_section["specs"]
+            if "memory" in specs_map and specs_map["memory"]["memory_tools"] is not None:
+                memory_tools_section = dict(specs_map["memory"]["memory_tools"])
+            else:
+                for arm_name in arms_section["order"]:
+                    cand_mt = specs_map[arm_name]["memory_tools"]
+                    if cand_mt is not None:
+                        memory_tools_section = dict(cand_mt)
+                        break
+        if memory_tools_section is None:
+            raise UsefulnessError("registration is missing required field: memory_tools")
 
     if "calibration_settings" not in spec or spec["calibration_settings"] is None:
         raise UsefulnessError("registration is missing required field: calibration_settings")
@@ -694,7 +862,7 @@ def _validate_registration_document(
         )
     )
 
-    return {
+    doc = {
         "schema_version": REGISTRATION_SCHEMA_VERSION,
         "created_at": effective_created,
         "run_id": run_id,
@@ -710,6 +878,9 @@ def _validate_registration_document(
         "analysis": analysis_section,
         "stopping_rule": stopping_rule,
     }
+    if arms_section is not None:
+        doc["arms"] = arms_section
+    return doc
 
 
 def freeze_registration(
@@ -804,6 +975,11 @@ def verify_registration_for_trial(
     loaded = load_registration(experiment_home, run_id)
     reg = loaded.registration
 
+    reg_arms = registered_arms_from_doc(reg)
+    if arm not in reg_arms:
+        raise UsefulnessError(f"arm {arm!r} is not listed in registration arms {list(reg_arms)!r}")
+    uses_server = arm_uses_memory_server(arm, reg)
+
     # 1. Task manifest match
     actual_tm_sha = store.task_manifest_sha256()
     expected_tm_sha = reg["task_manifest"]["sha256"]
@@ -829,7 +1005,7 @@ def verify_registration_for_trial(
         )
     if ms_manifest["cutoff"] != reg_ms["cutoff"] or ms_manifest["last_day"] != reg_ms["last_day"]:
         raise UsefulnessError("memory set cutoff/last_day no longer matches registration")
-    if arm == "memory" and source_home is not None:
+    if uses_server and source_home is not None:
         resolved_src = ensure_experiment_home(source_home)
         expected_ms_dir = store.memory_set_dir.resolve()
         if resolved_src != expected_ms_dir:
@@ -907,10 +1083,24 @@ def verify_registration_for_trial(
             f"({reg['limits']['wall_time_s']})"
         )
 
-    # 4. Memory tools wording match
-    reg_mt = reg["memory_tools"]
+    # 4. Memory tools wording match (per-arm when arms section is registered)
+    reg_arms_section = reg.get("arms")
+    if (
+        uses_server
+        and isinstance(reg_arms_section, Mapping)
+        and isinstance(reg_arms_section.get("specs"), Mapping)
+        and arm in reg_arms_section["specs"]
+        and reg_arms_section["specs"][arm].get("memory_tools") is not None
+    ):
+        reg_mt = reg_arms_section["specs"][arm]["memory_tools"]
+    else:
+        reg_mt = reg["memory_tools"]
     reg_instructions = str(reg_mt["instructions"])
     reg_descriptions = dict(reg_mt["descriptions"])
+    raw_reg_enabled = reg_mt.get("enabled_tools")
+    reg_enabled_tools = (
+        tuple(str(t) for t in raw_reg_enabled) if raw_reg_enabled is not None else None
+    )
     reg_mt_sha = str(reg_mt["sha256"])
 
     if wording_override is not None and wording_file is not None:
@@ -918,10 +1108,10 @@ def verify_registration_for_trial(
 
     if wording_file is not None:
         try:
-            file_instr, file_descs = load_tool_wording_file(wording_file)
+            file_instr, file_descs, file_enabled = load_tool_wording_profile(wording_file)
         except ConfigError as exc:
             raise UsefulnessError(str(exc)) from None
-        actual_sha = memory_tool_wording_sha256(file_instr, file_descs)
+        actual_sha = memory_tool_wording_sha256(file_instr, file_descs, enabled_tools=file_enabled)
         if actual_sha != reg_mt_sha:
             raise UsefulnessError(
                 f"memory tools wording in {wording_file} no longer matches registration "
@@ -929,10 +1119,10 @@ def verify_registration_for_trial(
             )
     elif wording_override is not None:
         try:
-            ov_instr, ov_descs = validate_tool_wording(wording_override)
+            ov_instr, ov_descs, ov_enabled = validate_tool_wording_profile(wording_override)
         except ConfigError as exc:
             raise UsefulnessError(str(exc)) from None
-        actual_sha = memory_tool_wording_sha256(ov_instr, ov_descs)
+        actual_sha = memory_tool_wording_sha256(ov_instr, ov_descs, enabled_tools=ov_enabled)
         if actual_sha != reg_mt_sha:
             raise UsefulnessError(
                 f"memory tools wording no longer matches registration "
@@ -946,6 +1136,9 @@ def verify_registration_for_trial(
         memory_tools_descriptions=reg_descriptions,
         memory_tools_sha256=reg_mt_sha,
         memory_set_dir=store.memory_set_dir.resolve(),
+        memory_tools_enabled_tools=reg_enabled_tools,
+        registered_arms=reg_arms,
+        arm_uses_memory_server=uses_server,
     )
 
 
@@ -954,6 +1147,7 @@ def verify_registration_artifacts(
     run_id: str,
     *,
     wording_file: Path | None = None,
+    arm: str | None = None,
 ) -> RegistrationResult:
     """Verify ``registration.json`` against the live task manifest, memory set, and wording."""
     store = UsefulnessRunStore(experiment_home, run_id)
@@ -982,14 +1176,31 @@ def verify_registration_artifacts(
 
     if wording_file is not None:
         try:
-            file_instr, file_descs = load_tool_wording_file(wording_file)
+            file_instr, file_descs, file_enabled = load_tool_wording_profile(wording_file)
         except ConfigError as exc:
             raise UsefulnessError(str(exc)) from None
-        actual_sha = memory_tool_wording_sha256(file_instr, file_descs)
-        if actual_sha != reg["memory_tools"]["sha256"]:
+        actual_sha = memory_tool_wording_sha256(file_instr, file_descs, enabled_tools=file_enabled)
+        expected_mt = reg["memory_tools"]
+        if arm is not None:
+            reg_arms_section = reg.get("arms")
+            if isinstance(reg_arms_section, Mapping) and isinstance(
+                reg_arms_section.get("specs"), Mapping
+            ):
+                if arm not in reg_arms_section["specs"]:
+                    raise UsefulnessError(
+                        f"arm {arm!r} is not listed in registration arms "
+                        f"{reg_arms_section.get('order')!r}"
+                    )
+                arm_mt = reg_arms_section["specs"][arm].get("memory_tools")
+                if arm_mt is None:
+                    raise UsefulnessError(
+                        f"arm {arm!r} does not use a memory server and has no tool wording"
+                    )
+                expected_mt = arm_mt
+        if actual_sha != expected_mt["sha256"]:
             raise UsefulnessError(
                 f"memory tools wording in {wording_file} no longer matches registration "
-                f"(actual SHA-256 {actual_sha} != registered {reg['memory_tools']['sha256']})"
+                f"(actual SHA-256 {actual_sha} != registered {expected_mt['sha256']})"
             )
 
     return loaded

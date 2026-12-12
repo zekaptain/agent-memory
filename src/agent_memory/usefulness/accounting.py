@@ -106,6 +106,7 @@ class RecallCallRecord:
     strategy: str | None
     latency_ms: float | None
     detail: str | None = None
+    returned_event_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -116,6 +117,7 @@ class RecallCallRecord:
             "retrieval_id": self.retrieval_id,
             "returned_count": self.returned_count,
             "returned_memory_ids": list(self.returned_memory_ids),
+            "returned_event_ids": list(self.returned_event_ids),
             "strategy": self.strategy,
             "latency_ms": self.latency_ms,
             "detail": self.detail,
@@ -171,6 +173,10 @@ class CitationAccounting:
     multi_citation_reply_count: int
     multi_citation_reply_ids: tuple[str, ...]
     citations: tuple[CitationRecord, ...]
+    returned_event_ids: tuple[str, ...] = ()
+    cited_event_ids: tuple[str, ...] = ()
+    returned_events_cited_count: int = 0
+    returned_events_cited_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -185,6 +191,10 @@ class CitationAccounting:
             "cited_memory_ids": list(self.cited_memory_ids),
             "returned_memories_cited_count": self.returned_memories_cited_count,
             "returned_memories_cited_ids": list(self.returned_memories_cited_ids),
+            "returned_event_ids": list(self.returned_event_ids),
+            "cited_event_ids": list(self.cited_event_ids),
+            "returned_events_cited_count": self.returned_events_cited_count,
+            "returned_events_cited_ids": list(self.returned_events_cited_ids),
             "placeholder_count": self.placeholder_count,
             "bound_placeholder_count": self.bound_placeholder_count,
             "unbound_placeholder_count": self.unbound_placeholder_count,
@@ -569,6 +579,15 @@ def _lookup_events_by_id(
     return found
 
 
+def _has_table(source: LedgerSource, table_name: str) -> bool:
+    rows = _rows(
+        source,
+        "SELECT 1 AS ok FROM information_schema.tables "
+        f"WHERE table_schema = 'main' AND table_name = {sql_literal(table_name)} LIMIT 1",
+    )
+    return bool(rows)
+
+
 def _is_actual_reply(event: Mapping[str, Any] | None) -> bool:
     return (
         event is not None
@@ -612,7 +631,9 @@ def _account_from_source(
             trial_retrievals[rid] = row
 
     trial_retrieval_items: dict[str, list[str]] = defaultdict(list)
+    trial_retrieval_event_items: dict[str, list[str]] = defaultdict(list)
     ordered_rids = sorted(trial_retrievals)
+    has_event_items = bool(ordered_rids) and _has_table(source, "retrieval_event_items")
     for start in range(0, len(ordered_rids), _CHUNK_SIZE):
         literals = ", ".join(sql_literal(rid) for rid in ordered_rids[start : start + _CHUNK_SIZE])
         for row in _rows(
@@ -622,6 +643,14 @@ def _account_from_source(
             "ORDER BY retrieval_id, rank",
         ):
             trial_retrieval_items[str(row["retrieval_id"])].append(str(row["memory_id"]))
+        if has_event_items:
+            for row in _rows(
+                source,
+                "SELECT retrieval_id::VARCHAR AS retrieval_id, event_id::VARCHAR AS event_id "
+                f"FROM retrieval_event_items WHERE retrieval_id IN ({literals}) "
+                "ORDER BY retrieval_id, rank",
+            ):
+                trial_retrieval_event_items[str(row["retrieval_id"])].append(str(row["event_id"]))
 
     # 3. Transcript tool calls (prefer passed records, then transcript_path, then imported events).
     parsed_records: Sequence[Record] | None = transcript_records
@@ -705,6 +734,7 @@ def _account_from_source(
                     retrieval_id=rid,
                     returned_count=ret_count,
                     returned_memory_ids=tuple(trial_retrieval_items.get(rid, ())),
+                    returned_event_ids=tuple(trial_retrieval_event_items.get(rid, ())),
                     strategy=str(row["strategy"]) if row["strategy"] is not None else None,
                     latency_ms=latency,
                 )
@@ -764,6 +794,7 @@ def _account_from_source(
                 retrieval_id=rid,
                 returned_count=ret_count,
                 returned_memory_ids=tuple(trial_retrieval_items.get(rid, ())),
+                returned_event_ids=tuple(trial_retrieval_event_items.get(rid, ())),
                 strategy=strategy_str,
                 latency_ms=latency,
             )
@@ -918,6 +949,19 @@ def _account_from_source(
         )
     )
     returned_memories_cited_ids = tuple(sorted(set(returned_memory_ids) & set(cited_memory_ids)))
+    returned_event_ids = tuple(
+        sorted({eid for eids in trial_retrieval_event_items.values() for eid in eids})
+    )
+    cited_event_ids = tuple(
+        sorted(
+            {
+                str(link["context_event_id"])
+                for link in trial_links
+                if link["link_type"] == "context_event" and link["context_event_id"] is not None
+            }
+        )
+    )
+    returned_events_cited_ids = tuple(sorted(set(returned_event_ids) & set(cited_event_ids)))
     single_citation_reply_ids = tuple(
         sorted(aid for aid, origs in citations_per_reply.items() if len(origs) == 1)
     )
@@ -937,6 +981,10 @@ def _account_from_source(
         cited_memory_ids=cited_memory_ids,
         returned_memories_cited_count=len(returned_memories_cited_ids),
         returned_memories_cited_ids=returned_memories_cited_ids,
+        returned_event_ids=returned_event_ids,
+        cited_event_ids=cited_event_ids,
+        returned_events_cited_count=len(returned_events_cited_ids),
+        returned_events_cited_ids=returned_events_cited_ids,
         placeholder_count=bound_placeholder_count + len(unbound_placeholder_ids),
         bound_placeholder_count=bound_placeholder_count,
         unbound_placeholder_count=len(unbound_placeholder_ids),

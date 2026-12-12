@@ -17,6 +17,8 @@ from pathlib import Path
 import pytest
 
 from agent_memory.usefulness import (
+    ArmBinaryObservation,
+    ArmNumericObservation,
     BinaryObservation,
     BinaryPair,
     NumericPair,
@@ -30,6 +32,8 @@ from agent_memory.usefulness import (
     family_bootstrap,
     paired_numeric_summary,
     paired_success_summary,
+    pairwise_numeric_contrasts,
+    pairwise_success_contrasts,
     quantile,
     wilson_interval,
 )
@@ -609,3 +613,154 @@ def test_family_bootstrap_generic_and_validation() -> None:
         distribution_summary([("f1", 1.0)], seed=1, tail_quantiles=(1.5,))
     with pytest.raises(ValueError, match="duplicate family"):
         family_bootstrap([("a", [1.0]), ("a", [2.0])], lambda v: v[0], seed=1, n_resamples=10)
+
+
+def test_pairwise_arm_contrasts_worked_examples_and_missing_values() -> None:
+    """Pairwise success & numeric contrasts match hand-worked examples across 3 arms."""
+    arms = ("no_memory", "raw_event_rag", "hybrid_layered")
+    bin_obs = [
+        ArmBinaryObservation(
+            "F1",
+            {"no_memory": False, "raw_event_rag": True, "hybrid_layered": True},
+            task_id="t1",
+        ),
+        ArmBinaryObservation(
+            "F2",
+            {"no_memory": False, "raw_event_rag": False, "hybrid_layered": True},
+            task_id="t2",
+        ),
+        ArmBinaryObservation(
+            "F3",
+            {"no_memory": True, "raw_event_rag": True, "hybrid_layered": True},
+            task_id="t3",
+        ),
+        ArmBinaryObservation(
+            "F4",
+            {"no_memory": False, "raw_event_rag": None, "hybrid_layered": False},
+            task_id="t4",
+        ),
+    ]
+    bin_contrasts = pairwise_success_contrasts(bin_obs, arms=arms, seed=42, n_resamples=1_000)
+    assert [(c.treatment_arm, c.reference_arm) for c in bin_contrasts] == [
+        ("raw_event_rag", "no_memory"),
+        ("hybrid_layered", "no_memory"),
+        ("raw_event_rag", "hybrid_layered"),
+    ]
+    by_pair = {(c.treatment_arm, c.reference_arm): c.summary for c in bin_contrasts}
+
+    # raw_event_rag vs no_memory: F1 (T,F), F2 (F,F), F3 (T,T); F4 missing raw_event_rag.
+    raw_vs_none = by_pair[("raw_event_rag", "no_memory")]
+    assert raw_vs_none.n_total_pairs == 4
+    assert raw_vs_none.n_pairs == 3
+    assert raw_vs_none.n_missing_pairs == 1
+    assert raw_vs_none.n_missing_memory == 1
+    assert raw_vs_none.n_missing_no_memory == 0
+    assert raw_vs_none.memory_rate == pytest.approx(2.0 / 3.0)
+    assert raw_vs_none.no_memory_rate == pytest.approx(1.0 / 3.0)
+    assert raw_vs_none.difference.estimate == pytest.approx(1.0 / 3.0)
+    assert raw_vs_none.exact_mcnemar.memory_only == 1
+    assert raw_vs_none.exact_mcnemar.no_memory_only == 0
+    assert raw_vs_none.exact_mcnemar.p_value == pytest.approx(1.0)
+    assert raw_vs_none.exact_mcnemar.p_value_memory_better == pytest.approx(0.5)
+    assert raw_vs_none.exact_family_sign.families_memory_better == 1
+    assert raw_vs_none.exact_family_sign.families_no_memory_better == 0
+    assert raw_vs_none.exact_family_sign.p_value == pytest.approx(1.0)
+
+    # hybrid_layered vs no_memory: F1 (T,F), F2 (T,F), F3 (T,T), F4 (F,F).
+    hyb_vs_none = by_pair[("hybrid_layered", "no_memory")]
+    assert hyb_vs_none.n_pairs == 4
+    assert hyb_vs_none.n_missing_pairs == 0
+    assert hyb_vs_none.memory_rate == pytest.approx(0.75)
+    assert hyb_vs_none.no_memory_rate == pytest.approx(0.25)
+    assert hyb_vs_none.difference.estimate == pytest.approx(0.50)
+    assert hyb_vs_none.exact_mcnemar.memory_only == 2
+    assert hyb_vs_none.exact_mcnemar.no_memory_only == 0
+    assert hyb_vs_none.exact_mcnemar.p_value == pytest.approx(0.5)
+    assert hyb_vs_none.exact_mcnemar.p_value_memory_better == pytest.approx(0.25)
+    assert hyb_vs_none.exact_family_sign.families_memory_better == 2
+    assert hyb_vs_none.exact_family_sign.p_value == pytest.approx(0.5)
+
+    # raw_event_rag vs hybrid_layered: F1 (T,T), F2 (F,T), F3 (T,T); F4 missing.
+    raw_vs_hyb = by_pair[("raw_event_rag", "hybrid_layered")]
+    assert raw_vs_hyb.n_pairs == 3
+    assert raw_vs_hyb.n_missing_pairs == 1
+    assert raw_vs_hyb.difference.estimate == pytest.approx(-1.0 / 3.0)
+    assert raw_vs_hyb.exact_mcnemar.memory_only == 0
+    assert raw_vs_hyb.exact_mcnemar.no_memory_only == 1
+    assert raw_vs_hyb.exact_mcnemar.p_value_memory_better == pytest.approx(1.0)
+
+    # Numeric contrasts with missing values and zero denominator excluded from per-pair ratios.
+    num_obs = [
+        ArmNumericObservation(
+            "F1",
+            {"no_memory": 100.0, "raw_event_rag": 150.0, "hybrid_layered": 120.0},
+            task_id="t1",
+        ),
+        ArmNumericObservation(
+            "F2",
+            {"no_memory": 200.0, "raw_event_rag": 250.0, "hybrid_layered": 180.0},
+            task_id="t2",
+        ),
+        ArmNumericObservation(
+            "F3",
+            {"no_memory": 0.0, "raw_event_rag": None, "hybrid_layered": 60.0},
+            task_id="t3",
+        ),
+    ]
+    num_contrasts = pairwise_numeric_contrasts(num_obs, arms=arms, seed=7, n_resamples=1_000)
+    num_by_pair = {(c.treatment_arm, c.reference_arm): c.summary for c in num_contrasts}
+
+    raw_num = num_by_pair[("raw_event_rag", "no_memory")]
+    assert raw_num.n_pairs == 2
+    assert raw_num.n_missing_pairs == 1
+    assert raw_num.difference_mean.estimate == pytest.approx(50.0)
+    assert raw_num.difference_median.estimate == pytest.approx(50.0)
+    assert raw_num.ratio_of_means.estimate == pytest.approx(400.0 / 300.0)
+    assert raw_num.ratio_median.estimate == pytest.approx(1.375)
+    assert raw_num.n_ratio_pairs == 2
+    assert raw_num.n_excluded_ratio_pairs == 0
+
+    hyb_num = num_by_pair[("hybrid_layered", "no_memory")]
+    assert hyb_num.n_pairs == 3
+    assert hyb_num.n_missing_pairs == 0
+    assert hyb_num.difference_mean.estimate == pytest.approx(20.0)
+    assert hyb_num.difference_median.estimate == pytest.approx(20.0)
+    assert hyb_num.ratio_of_means.estimate == pytest.approx(1.2)
+    assert hyb_num.n_ratio_pairs == 2
+    assert hyb_num.n_excluded_ratio_pairs == 1
+    assert hyb_num.ratio_median.estimate == pytest.approx(1.05)
+
+    # Explicit contrast subset and determinism.
+    subset = pairwise_success_contrasts(
+        bin_obs,
+        arms=arms,
+        seed=42,
+        n_resamples=500,
+        contrasts=[("hybrid_layered", "raw_event_rag")],
+    )
+    assert len(subset) == 1
+    assert subset[0].treatment_arm == "hybrid_layered"
+    assert subset[0].reference_arm == "raw_event_rag"
+    assert subset[0].summary.difference.estimate == pytest.approx(1.0 / 3.0)
+
+    # Validation guards.
+    with pytest.raises(ValueError, match="at least 2"):
+        pairwise_success_contrasts(bin_obs, arms=("no_memory",), seed=1, n_resamples=10)
+    with pytest.raises(ValueError, match="duplicate arm"):
+        pairwise_success_contrasts(bin_obs, arms=("no_memory", "no_memory"), seed=1, n_resamples=10)
+    with pytest.raises(ValueError, match="distinct"):
+        pairwise_success_contrasts(
+            bin_obs,
+            arms=arms,
+            seed=1,
+            n_resamples=10,
+            contrasts=[("raw_event_rag", "raw_event_rag")],
+        )
+    with pytest.raises(ValueError, match="not in"):
+        pairwise_numeric_contrasts(
+            num_obs,
+            arms=arms,
+            seed=1,
+            n_resamples=10,
+            contrasts=[("unknown_arm", "no_memory")],
+        )
