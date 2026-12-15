@@ -420,6 +420,110 @@ MEMORY_LIMIT = "10%"
 # Fallback catch-up for Droid transcripts whose SessionEnd hook failed on terminal exit.
 TRANSCRIPT_POLL_SECONDS = 60.0
 TRANSCRIPT_SETTLE_SECONDS = 5.0
+# Scheduled rebuild of the server-owned derived message FTS cache.
+MESSAGE_FTS_POLL_SECONDS = 300.0
+MESSAGE_FTS_MIN_NEW_DOCS = 25
+
+
+@dataclass(frozen=True)
+class MessageFtsRefreshResult:
+    """Outcome of one server-side `message_fts_docs` refresh pass."""
+
+    rebuilt: bool = False
+    added_docs: int = 0
+    doc_count: int = 0
+    last_indexed_ts: datetime | None = None
+
+
+_ELIGIBLE_MESSAGE_FTS_WHERE = (
+    "e.kind IN ('user_msg', 'assistant_msg') "
+    "AND e.content IS NOT NULL "
+    "AND trim(e.content) != '' "
+    "AND NOT coalesce("
+    "try_cast(json_extract_string(e.payload::JSON, '$.placeholder') AS BOOLEAN), false) "
+    "AND coalesce(json_extract_string(e.payload::JSON, '$.part'), '') != 'thinking' "
+    "AND NOT EXISTS (SELECT 1 FROM message_fts_docs d WHERE d.event_id = e.event_id)"
+)
+
+
+def refresh_message_fts(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    force: bool = False,
+    min_new_docs: int = 1,
+) -> MessageFtsRefreshResult:
+    """Copy newly arrived eligible messages into `message_fts_docs` and rebuild its FTS index.
+
+    Runs only on the server's direct connection; `message_fts_docs` and `message_fts_meta`
+    are derived cache tables excluded from client writes and Parquet snapshots.
+    """
+    exists = con.execute(
+        "SELECT count(*) FROM duckdb_tables() "
+        "WHERE database_name = current_database() AND schema_name = 'main' "
+        "AND table_name = 'message_fts_meta'"
+    ).fetchone()
+    if not exists or not exists[0]:
+        return MessageFtsRefreshResult()
+
+    meta_row = con.execute(
+        "SELECT last_indexed_ts, built_at, doc_count FROM message_fts_meta WHERE singleton = 1"
+    ).fetchone()
+    last_ts = meta_row[0] if meta_row else None
+    built_at = meta_row[1] if meta_row else None
+    doc_count = int(meta_row[2]) if meta_row and meta_row[2] is not None else 0
+
+    new_row = con.execute(
+        f"SELECT count(*) FROM events e WHERE {_ELIGIBLE_MESSAGE_FTS_WHERE}"
+    ).fetchone()
+    new_count = int(new_row[0]) if new_row and new_row[0] is not None else 0
+    threshold = max(1, min_new_docs)
+    if not force and built_at is not None and new_count < threshold:
+        return MessageFtsRefreshResult(
+            rebuilt=False,
+            added_docs=0,
+            doc_count=doc_count,
+            last_indexed_ts=last_ts,
+        )
+
+    con.execute("BEGIN TRANSACTION")
+    try:
+        if new_count > 0:
+            con.execute(
+                "INSERT INTO message_fts_docs "
+                "(event_id, session_id, scope, project, kind, ts, content) "
+                "SELECT e.event_id, e.session_id, "
+                "coalesce(nullif(trim(ss.scope), ''), 'global'), "
+                "nullif(trim(ss.project), ''), e.kind, e.ts, e.content "
+                "FROM events e "
+                "JOIN session_summary ss ON ss.session_id = e.session_id "
+                f"WHERE {_ELIGIBLE_MESSAGE_FTS_WHERE}"
+            )
+        con.execute(
+            "PRAGMA create_fts_index("
+            "'message_fts_docs', 'event_id', 'content', "
+            r"ignore = '(\\.|[^a-z0-9])+', overwrite = 1)"
+        )
+        con.execute("DELETE FROM message_fts_meta WHERE singleton = 1")
+        con.execute(
+            "INSERT INTO message_fts_meta (singleton, last_indexed_ts, built_at, doc_count) "
+            "SELECT 1, max(ts), now(), count(*) FROM message_fts_docs"
+        )
+        updated = con.execute(
+            "SELECT last_indexed_ts, doc_count FROM message_fts_meta WHERE singleton = 1"
+        ).fetchone()
+        con.execute("COMMIT")
+    except Exception:
+        _rollback_quietly(con)
+        raise
+
+    new_last_ts = updated[0] if updated else None
+    new_doc_count = int(updated[1]) if updated and updated[1] is not None else 0
+    return MessageFtsRefreshResult(
+        rebuilt=True,
+        added_docs=new_count,
+        doc_count=new_doc_count,
+        last_indexed_ts=new_last_ts,
+    )
 
 
 def _remove_stale_temporary_files(con: duckdb.DuckDBPyConnection) -> int:
@@ -458,6 +562,8 @@ class MemoryServer:
         memory_limit: str = MEMORY_LIMIT,
         transcript_poll_seconds: float = TRANSCRIPT_POLL_SECONDS,
         transcript_settle_seconds: float = TRANSCRIPT_SETTLE_SECONDS,
+        message_fts_poll_seconds: float = MESSAGE_FTS_POLL_SECONDS,
+        message_fts_min_new_docs: int = MESSAGE_FTS_MIN_NEW_DOCS,
     ) -> None:
         self.cfg = cfg
         self.export_interval_hours = export_interval_hours
@@ -465,6 +571,8 @@ class MemoryServer:
         self.memory_limit = memory_limit
         self.transcript_poll_seconds = transcript_poll_seconds
         self.transcript_settle_seconds = transcript_settle_seconds
+        self.message_fts_poll_seconds = message_fts_poll_seconds
+        self.message_fts_min_new_docs = message_fts_min_new_docs
         self.removed_temporary_bytes = 0
         self.con: duckdb.DuckDBPyConnection | None = None
 
@@ -527,17 +635,28 @@ class MemoryServer:
             stop=stop,
         )
 
+    def refresh_message_fts(
+        self,
+        *,
+        force: bool = False,
+        min_new_docs: int = 1,
+    ) -> MessageFtsRefreshResult:
+        if self.con is None:
+            raise AgentMemoryError("Server is not running.")
+        return refresh_message_fts(self.con, force=force, min_new_docs=min_new_docs)
+
     def serve_forever(
         self,
         stop: threading.Event,
         on_export: Callable[[Path], None] | None = None,
         on_error: Callable[[str, Exception], None] | None = None,
         on_catch_up: Callable[[CatchUpResult], None] | None = None,
+        on_message_fts: Callable[[MessageFtsRefreshResult], None] | None = None,
         poll_seconds: float = 1.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
         """Block until `stop` is set, applying due corrections, catching up stale Droid
-        transcripts, and exporting on schedule.
+        transcripts, refreshing the derived message FTS cache, and exporting on schedule.
 
         An export is due when the newest snapshot is as old as the interval: at the first
         turn on a home that has none or an old one, so a server that is restarted every
@@ -545,17 +664,23 @@ class MemoryServer:
         machine sleeps, and counted by it a laptop's server exported days apart.
 
         A failed step (a full disk, a busy ledger) is reported through on_error with the
-        step's name and tried again: maintenance at its next turn, transcript catch-up at
-        its next poll interval, and an export after EXPORT_RETRY_SECONDS or the interval,
-        whichever is shorter. It must not take the server down.
+        step's name and tried again: maintenance at its next turn, transcript catch-up and
+        message FTS refresh at their next poll intervals, and an export after
+        EXPORT_RETRY_SECONDS or the interval, whichever is shorter. It must not take the
+        server down.
         """
         interval = self.export_interval_hours * 3600
         watch_transcripts = self.transcript_poll_seconds > 0
+        watch_message_fts = self.message_fts_poll_seconds > 0
         start_now = (
-            clock() if (interval > 0 or (watch_transcripts and self.con is not None)) else 0.0
+            clock()
+            if (interval > 0 or (self.con is not None and (watch_transcripts or watch_message_fts)))
+            else 0.0
         )
         export_at = self._first_export_at(interval, start_now) if interval > 0 else None
         catch_up_at = start_now if (watch_transcripts and self.con is not None) else None
+        fts_at = start_now if (watch_message_fts and self.con is not None) else None
+        fts_initialized = False
         seen_stats: dict[tuple[str, str], tuple[int, int]] = {}
         from .lifecycle import maintain_corrections
 
@@ -566,8 +691,11 @@ class MemoryServer:
                 except Exception as exc:
                     if on_error:
                         on_error("correction maintenance", exc)
-            need_clock = export_at is not None or (self.con is not None and catch_up_at is not None)
+            need_clock = export_at is not None or (
+                self.con is not None and (catch_up_at is not None or fts_at is not None)
+            )
             now_val = clock() if need_clock else 0.0
+            imported_now = 0
             if self.con is not None and catch_up_at is not None and now_val >= catch_up_at:
                 try:
                     caught = self.catch_up_transcripts(seen_stats=seen_stats, stop=stop)
@@ -575,9 +703,29 @@ class MemoryServer:
                     if on_error:
                         on_error("transcript catch-up", exc)
                 else:
+                    imported_now = caught.imported
                     if on_catch_up:
                         on_catch_up(caught)
                 catch_up_at = now_val + self.transcript_poll_seconds
+            if (
+                self.con is not None
+                and fts_at is not None
+                and (now_val >= fts_at or imported_now > 0)
+            ):
+                min_docs = (
+                    self.message_fts_min_new_docs if not fts_initialized or now_val < fts_at else 1
+                )
+                try:
+                    refreshed = self.refresh_message_fts(min_new_docs=min_docs)
+                except Exception as exc:
+                    if on_error:
+                        on_error("message FTS refresh", exc)
+                else:
+                    if on_message_fts and refreshed.rebuilt:
+                        on_message_fts(refreshed)
+                fts_initialized = True
+                if now_val >= fts_at:
+                    fts_at = now_val + self.message_fts_poll_seconds
             if export_at is not None and now_val >= export_at:
                 try:
                     path = self.export()

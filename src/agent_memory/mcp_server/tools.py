@@ -5,8 +5,9 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -221,6 +222,389 @@ class MemoryTools:
             "char_count": len(text),
             "max_chars": clamped_chars,
         }
+
+    def memory_search(
+        self,
+        query: str,
+        scopes: Sequence[str] | None = None,
+        types: Sequence[str] | None = None,
+        limit: int = ranking.OMNI_DEFAULT_LIMIT,
+        include_events: bool = True,
+        include_graph: bool = True,
+        include_tools: bool = False,
+        since: str | None = None,
+        max_chars: int = ranking.OMNI_DEFAULT_MAX_CHARS,
+    ) -> dict[str, Any]:
+        raw_query = (query or "").strip()
+        redacted_query = self.redactor().text(raw_query)[0] if raw_query else ""
+        normalized = ranking.normalize_query(redacted_query)
+        sig_terms = tuple(ranking._significant_terms(redacted_query))
+        entity_norms = tuple(ranking.extract_entity_candidates(redacted_query))
+        mem_scopes = self._scopes(scopes)
+        ev_scopes = self._event_scopes(scopes)
+        redacted_types = self.redactor().value(list(types) if types is not None else None)[0]
+        since_dt = _ts(since)
+        since_iso = since_dt.astimezone(UTC).isoformat() if since_dt is not None else None
+        clamped_limit = ranking.clamp_omni_limit(limit)
+        clamped_chars = ranking.clamp_omni_max_chars(max_chars)
+
+        strategy = ranking.OmniSearch(
+            query=redacted_query,
+            normalized=normalized,
+            sig_terms=sig_terms,
+            entity_norms=entity_norms,
+            scopes=mem_scopes,
+            event_scopes=ev_scopes,
+            types=redacted_types,
+            limit=clamped_limit,
+            include_events=include_events,
+            include_graph=include_graph,
+            include_tools=include_tools,
+            since=since_iso,
+            max_chars=clamped_chars,
+        )
+        got = self._recall(strategy, raw_query or None)
+        if got.reason is not None:
+            return {
+                "degraded": True,
+                "reason": got.reason,
+                "retrieval_id": None,
+                "request_event_id": None,
+                "strategy": ranking.OMNI_RECALL_STRATEGY,
+                "scopes": mem_scopes,
+                "event_scopes": ev_scopes,
+                "memories": [],
+                "graph": [],
+                "events": [],
+                "returned_memories": 0,
+                "returned_graph": 0,
+                "returned_events": 0,
+                "truncated": False,
+                "char_count": 0,
+                "max_chars": clamped_chars,
+            }
+
+        memories: list[dict[str, Any]] = []
+        graph: list[dict[str, Any]] = []
+        events: list[dict[str, Any]] = []
+        char_count = 0
+        any_clipped = False
+        for item in got.items:
+            leg = item.get("leg")
+            clean = {k: v for k, v in item.items() if k != "leg"}
+            if leg == "graph":
+                graph.append(clean)
+                char_count += len(str(clean.get("triple") or clean.get("content") or ""))
+            elif leg == "event":
+                events.append(clean)
+                char_count += len(str(clean.get("content") or ""))
+                if clean.get("truncated"):
+                    any_clipped = True
+            else:
+                memories.append(clean)
+                char_count += len(str(clean.get("content") or ""))
+
+        return {
+            "degraded": False,
+            "retrieval_id": got.retrieval_id,
+            "request_event_id": got.request_event_id,
+            "strategy": got.strategy,
+            "scopes": mem_scopes,
+            "event_scopes": ev_scopes,
+            "candidates": got.candidates,
+            "memories": memories,
+            "graph": graph,
+            "events": events,
+            "returned_memories": len(memories),
+            "returned_graph": len(graph),
+            "returned_events": len(events),
+            "not_shown_count": got.not_shown,
+            "truncated": got.not_shown > 0 or any_clipped,
+            "char_count": char_count,
+            "max_chars": clamped_chars,
+            "hint": (
+                "Cite memories with [[mem:<id>]] or past events with [[ev:<id>]] "
+                "(full UUID or trailing 8 chars), or pass retrieval_id to cite."
+            ),
+        }
+
+    def prompt_context(
+        self,
+        query: str,
+        scopes: Sequence[str] | None = None,
+        types: Sequence[str] | None = None,
+        exclude_memory_ids: Sequence[str] | None = None,
+        min_score: float = ranking.PROMPT_AUTO_DEFAULT_MIN_SCORE,
+        max_items: int = ranking.PROMPT_AUTO_DEFAULT_MAX_ITEMS,
+        max_chars: int = ranking.PROMPT_AUTO_DEFAULT_MAX_CHARS,
+    ) -> dict[str, Any]:
+        raw_query = (query or "").strip()
+        if float(min_score) < 0:
+            raise ToolError("min_score must be non-negative")
+        excluded = tuple(_uuid(mid, "exclude_memory_ids") for mid in (exclude_memory_ids or []))
+        clamped_items = ranking.clamp_prompt_auto_max_items(max_items)
+        clamped_chars = ranking.clamp_prompt_auto_max_chars(max_chars)
+        resolved_scopes = self._scopes(scopes)
+        redacted_query = self.redactor().text(raw_query)[0] if raw_query else ""
+        redacted_types = self.redactor().value(list(types) if types is not None else None)[0]
+        normalized = ranking.normalize_query(redacted_query)
+        sig_terms = tuple(ranking._significant_terms(redacted_query))
+        entity_norms = tuple(ranking.extract_entity_candidates(redacted_query))
+
+        strategy = ranking.PromptAutoRecall(
+            query=redacted_query,
+            normalized=normalized,
+            sig_terms=sig_terms,
+            entity_norms=entity_norms,
+            scopes=resolved_scopes,
+            types=redacted_types,
+            exclude_memory_ids=excluded,
+            min_score=float(min_score),
+            max_items=clamped_items,
+            max_chars=clamped_chars,
+        )
+        got = self._recall(strategy, raw_query or None)
+        if got.reason is not None:
+            return {
+                "degraded": True,
+                "reason": got.reason,
+                "retrieval_id": None,
+                "request_event_id": None,
+                "strategy": ranking.PROMPT_AUTO_STRATEGY,
+                "text": "",
+                "items": [],
+                "shown_count": 0,
+                "not_shown_count": 0,
+                "char_count": 0,
+                "max_chars": clamped_chars,
+            }
+
+        clean_items = [{k: v for k, v in item.items() if k != "leg"} for item in got.items]
+        text, _ = ranking.format_prompt_context(
+            clean_items, max_items=clamped_items, max_chars=clamped_chars
+        )
+        return {
+            "degraded": False,
+            "retrieval_id": got.retrieval_id,
+            "request_event_id": got.request_event_id,
+            "strategy": got.strategy,
+            "text": text,
+            "items": clean_items,
+            "shown_count": len(clean_items),
+            "not_shown_count": got.not_shown,
+            "char_count": len(text),
+            "max_chars": clamped_chars,
+        }
+
+    def memory_inspect(
+        self,
+        *,
+        memory_id: str | None = None,
+        event_id: str | None = None,
+        session_id: str | None = None,
+        entity: str | None = None,
+        status: bool = False,
+        scopes: Sequence[str] | None = None,
+        include_tools: bool = False,
+        before: int = ranking.EVENT_NEIGHBORS_DEFAULT_BEFORE,
+        after: int = ranking.EVENT_NEIGHBORS_DEFAULT_AFTER,
+        first: int = ranking.SESSION_EDGES_DEFAULT_FIRST,
+        last: int = ranking.SESSION_EDGES_DEFAULT_LAST,
+        hops: int = 1,
+        limit: int = DEFAULT_GRAPH_LIMIT,
+        types: Sequence[str] | None = None,
+        max_events: int = ranking.SOURCES_DEFAULT_MAX_EVENTS,
+        max_chars: int = ranking.EVENT_CONTEXT_DEFAULT_MAX_CHARS,
+    ) -> dict[str, Any]:
+        targets = [
+            name
+            for name, val in (
+                ("memory_id", memory_id),
+                ("event_id", event_id),
+                ("session_id", session_id),
+                ("entity", entity),
+            )
+            if val is not None and val.strip() != ""
+        ]
+        if len(targets) > 1 or (status and targets):
+            raise ToolError(
+                "pass at most one of memory_id, event_id, session_id, entity, or status=True"
+            )
+        if memory_id is not None and memory_id.strip() != "":
+            res = self.sources(
+                memory_id=memory_id,
+                scopes=scopes,
+                include_tools=include_tools,
+                max_events=max_events,
+                max_chars=max_chars,
+            )
+            return {**res, "mode": "memory_sources"}
+        if event_id is not None and event_id.strip() != "":
+            return self.event_context(
+                event_id=event_id,
+                before=before,
+                after=after,
+                scopes=scopes,
+                include_tools=include_tools,
+                max_chars=max_chars,
+            )
+        if session_id is not None and session_id.strip() != "":
+            return self.event_context(
+                session_id=session_id,
+                first=first,
+                last=last,
+                scopes=scopes,
+                include_tools=include_tools,
+                max_chars=max_chars,
+            )
+        if entity is not None and entity.strip() != "":
+            res = self.graph(
+                entity=entity,
+                hops=hops,
+                scopes=scopes,
+                limit=limit,
+                types=types,
+            )
+            return {**res, "mode": "graph"}
+        return {**self.status(), "mode": "status"}
+
+    def _memory_write_one(
+        self,
+        *,
+        content: str | None = None,
+        memory_type: str = "fact",
+        relation: Mapping[str, Any] | None = None,
+        scope: str | None = None,
+        key: str | None = None,
+        confidence: float = 0.7,
+        importance: float = 0.5,
+        trust_level: str = "agent",
+        supersedes: str | None = None,
+        source_event_ids: Sequence[str] | None = None,
+        valid_from: str | None = None,
+        expires_at: str | None = None,
+        valid_to: str | None = None,
+    ) -> dict[str, Any]:
+        if relation is not None:
+            if not isinstance(relation, Mapping):
+                raise ToolError("relation must be an object with subject, predicate, and object")
+            subject = relation.get("subject")
+            predicate = relation.get("predicate")
+            obj = relation.get("object")
+            if not all(isinstance(v, str) and v.strip() for v in (subject, predicate, obj)):
+                raise ToolError("relation requires non-empty string subject, predicate, and object")
+            subject_type = relation.get("subject_type")
+            object_type = relation.get("object_type")
+            if subject_type is not None and not isinstance(subject_type, str):
+                raise ToolError("relation.subject_type must be a string")
+            if object_type is not None and not isinstance(object_type, str):
+                raise ToolError("relation.object_type must be a string")
+            return self.relate(
+                subject=str(subject),
+                predicate=str(predicate),
+                object=str(obj),
+                subject_type=subject_type,
+                object_type=object_type,
+                content=content,
+                scope=scope,
+                confidence=confidence,
+                importance=importance,
+                trust_level=trust_level,
+                source_event_ids=source_event_ids,
+                valid_from=valid_from,
+                expires_at=expires_at,
+                valid_to=valid_to,
+            )
+        if content is None or not content.strip():
+            raise ToolError("content or relation is required")
+        return self.remember(
+            content=content,
+            memory_type=memory_type or "fact",
+            scope=scope,
+            key=key,
+            confidence=confidence,
+            importance=importance,
+            trust_level=trust_level,
+            supersedes=supersedes,
+            source_event_ids=source_event_ids,
+            valid_from=valid_from,
+            expires_at=expires_at,
+            valid_to=valid_to,
+        )
+
+    def memory_write(
+        self,
+        *,
+        content: str | None = None,
+        memory_type: str = "fact",
+        relation: Mapping[str, Any] | None = None,
+        scope: str | None = None,
+        key: str | None = None,
+        confidence: float = 0.7,
+        importance: float = 0.5,
+        trust_level: str = "agent",
+        supersedes: str | None = None,
+        source_event_ids: Sequence[str] | None = None,
+        valid_from: str | None = None,
+        expires_at: str | None = None,
+        valid_to: str | None = None,
+        items: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if items is not None:
+            if content is not None or relation is not None:
+                raise ToolError("pass either items or top-level content/relation, not both")
+            if not isinstance(items, Sequence) or isinstance(items, (str, bytes)) or not items:
+                raise ToolError("items must be a non-empty list of memory objects")
+            if len(items) > 20:
+                raise ToolError("items supports at most 20 entries per batch")
+            results: list[dict[str, Any]] = []
+            for idx, entry in enumerate(items):
+                if not isinstance(entry, Mapping):
+                    raise ToolError(f"items[{idx}] must be an object")
+                item_type = entry.get("type", memory_type or "fact")
+                if not isinstance(item_type, str):
+                    raise ToolError(f"items[{idx}].type must be a string")
+                results.append(
+                    self._memory_write_one(
+                        content=entry.get("content"),
+                        memory_type=item_type,
+                        relation=entry.get("relation"),
+                        scope=entry.get("scope", scope),
+                        key=entry.get("key"),
+                        confidence=float(entry.get("confidence", confidence)),
+                        importance=float(entry.get("importance", importance)),
+                        trust_level=str(entry.get("trust_level", trust_level)),
+                        supersedes=entry.get("supersedes"),
+                        source_event_ids=entry.get("source_event_ids", source_event_ids),
+                        valid_from=entry.get("valid_from", valid_from),
+                        expires_at=entry.get("expires_at", expires_at),
+                        valid_to=entry.get("valid_to", valid_to),
+                    )
+                )
+            return {
+                "batch": True,
+                "results": results,
+                "written": sum(
+                    1 for r in results if not r.get("queued") and not r.get("deduplicated")
+                ),
+                "deduplicated": sum(1 for r in results if r.get("deduplicated")),
+                "queued": sum(1 for r in results if r.get("queued")),
+            }
+        return self._memory_write_one(
+            content=content,
+            memory_type=memory_type,
+            relation=relation,
+            scope=scope,
+            key=key,
+            confidence=confidence,
+            importance=importance,
+            trust_level=trust_level,
+            supersedes=supersedes,
+            source_event_ids=source_event_ids,
+            valid_from=valid_from,
+            expires_at=expires_at,
+            valid_to=valid_to,
+        )
 
     def recall(
         self,
@@ -832,6 +1216,9 @@ class MemoryTools:
         memory_ids: Sequence[str] | None = None,
         context_event_ids: Sequence[str] | None = None,
         answer_event_id: str | None = None,
+        *,
+        answer_source_key: str | None = None,
+        from_hook: bool = False,
     ) -> dict[str, Any]:
         links: list[dict[str, Any]] = []
         if retrieval_id:
@@ -846,14 +1233,45 @@ class MemoryTools:
             )
         if not links:
             raise ToolError("cite needs a retrieval_id, memory_ids, or context_event_ids")
+        if answer_event_id and answer_source_key:
+            raise ToolError("pass at most one of answer_event_id or answer_source_key")
+        source_key = (answer_source_key or "").strip() or None
         try:
             client = self._client_or_raise()
             rows: dict[str, list[dict[str, Any]]] = {}
-            explicit = _uuid(answer_event_id, "answer_event_id") if answer_event_id else None
+            explicit: str | None = None
+            if answer_event_id:
+                explicit = _uuid(answer_event_id, "answer_event_id")
+            elif source_key is not None:
+                explicit = ids.event_id(
+                    self.agent_id, self.harness_session_id, "assistant_msg", source_key
+                )
+            elif from_hook:
+                _, latest_rows = client.query(
+                    "SELECT event_id FROM events "
+                    f"WHERE session_id = {sql_literal(self.session_id)} "
+                    "AND kind = 'assistant_msg' "
+                    "AND NOT coalesce("
+                    "try_cast(json_extract_string(payload::JSON, '$.placeholder') AS BOOLEAN), "
+                    "false) "
+                    "AND coalesce(json_extract_string(payload::JSON, '$.part'), '') != 'thinking' "
+                    "ORDER BY ts DESC, recorded_at DESC LIMIT 1"
+                )
+                if latest_rows:
+                    explicit = str(latest_rows[0][0])
+
             missing_explicit = explicit is not None and not self._existing_events(
                 client, [explicit]
             )
-            if explicit is None or missing_explicit:
+            if missing_explicit and from_hook and source_key is not None and explicit is not None:
+                # Hook cites fire at turn_end concurrently with mem records; wait briefly so
+                # context_links binds directly to the real assistant_msg without a placeholder.
+                deadline = time.monotonic() + 0.5
+                while missing_explicit and time.monotonic() < deadline:
+                    time.sleep(0.04)
+                    missing_explicit = not self._existing_events(client, [explicit])
+            used_placeholder = explicit is None or missing_explicit
+            if used_placeholder:
                 placeholder = self._event(
                     client,
                     "assistant_msg",
@@ -879,11 +1297,12 @@ class MemoryTools:
                 for link in links
             ]
             client.insert(rows)
-            retrying(
-                lambda: reconcile_answers(
-                    client, [self.session_id], placeholder_event_ids=[str(answer_event_id)]
+            if used_placeholder:
+                retrying(
+                    lambda: reconcile_answers(
+                        client, [self.session_id], placeholder_event_ids=[str(answer_event_id)]
+                    )
                 )
-            )
         except (AgentMemoryError, ConfigError, duckdb.Error) as exc:
             self._reset()
             return {"degraded": True, "reason": f"{type(exc).__name__}: {exc}", "links": 0}
@@ -891,6 +1310,7 @@ class MemoryTools:
             "degraded": False,
             "answer_event_id": explicit or answer_event_id,
             "links": len(links),
+            "bound_directly": not used_placeholder,
             **({"placeholder_event_id": answer_event_id} if missing_explicit else {}),
         }
 

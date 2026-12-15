@@ -13,6 +13,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from ..db import sql_literal
+from ..graph.model import Relation, normalize_entity
 from ..quarantine import format_reason, screen_text
 
 FTS_STRATEGY = "fts_bm25_v2"
@@ -26,7 +27,112 @@ MEMORY_SOURCES_STRATEGY = "memory_sources_v1"
 EVENT_TEXT_STRATEGY = "event_text_v1"
 EVENT_NEIGHBORS_STRATEGY = "event_neighbors_v1"
 SESSION_EDGES_STRATEGY = "session_edges_v1"
+OMNI_RECALL_STRATEGY = "omni_recall_v1"
+PROMPT_AUTO_STRATEGY = "prompt_auto_v1"
 CANDIDATE_CAP = 50
+
+OMNI_DEFAULT_LIMIT = 8
+OMNI_MIN_LIMIT = 1
+OMNI_MAX_LIMIT = 25
+OMNI_DEFAULT_MAX_CHARS = 4000
+OMNI_MIN_CHARS = 200
+OMNI_MAX_CHARS = 16000
+OMNI_GRAPH_CAP = 25
+OMNI_EVENT_CAP = 25
+
+PROMPT_AUTO_DEFAULT_MIN_SCORE = 0.1
+PROMPT_AUTO_DEFAULT_MAX_ITEMS = 4
+PROMPT_AUTO_MIN_ITEMS = 1
+PROMPT_AUTO_MAX_ITEMS = 12
+PROMPT_AUTO_DEFAULT_MAX_CHARS = 1200
+PROMPT_AUTO_MIN_CHARS = 200
+PROMPT_AUTO_MAX_CHARS = 4000
+PROMPT_AUTO_HEADER = "# Relevant memories"
+
+_SEARCH_STOPWORDS = frozenset(
+    {
+        "a",
+        "about",
+        "after",
+        "all",
+        "am",
+        "an",
+        "and",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "before",
+        "but",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "for",
+        "from",
+        "get",
+        "had",
+        "has",
+        "have",
+        "here",
+        "how",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "just",
+        "me",
+        "my",
+        "no",
+        "not",
+        "of",
+        "on",
+        "or",
+        "our",
+        "out",
+        "please",
+        "should",
+        "so",
+        "some",
+        "tell",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "to",
+        "up",
+        "us",
+        "use",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "will",
+        "with",
+        "would",
+        "you",
+        "your",
+    }
+)
 SESSION_START_DEFAULT_MAX_ITEMS = 12
 SESSION_START_MIN_ITEMS = 1
 SESSION_START_MAX_ITEMS = CANDIDATE_CAP
@@ -1248,6 +1354,735 @@ class SessionEdges:
 
         kept.sort(key=lambda ev: int(ev["session_position"]))
         return kept
+
+
+def clamp_omni_limit(value: int) -> int:
+    return max(OMNI_MIN_LIMIT, min(value, OMNI_MAX_LIMIT))
+
+
+def clamp_omni_max_chars(value: int) -> int:
+    return max(OMNI_MIN_CHARS, min(value, OMNI_MAX_CHARS))
+
+
+def clamp_prompt_auto_max_items(value: int) -> int:
+    return max(PROMPT_AUTO_MIN_ITEMS, min(value, PROMPT_AUTO_MAX_ITEMS))
+
+
+def clamp_prompt_auto_max_chars(value: int) -> int:
+    return max(PROMPT_AUTO_MIN_CHARS, min(value, PROMPT_AUTO_MAX_CHARS))
+
+
+def _mem_scope_where(scopes: Sequence[str], alias: str = "m") -> str:
+    return "TRUE" if "*" in scopes else f"{alias}.scope IN ({_in_list(scopes)})"
+
+
+def _significant_terms(query: str) -> list[str]:
+    terms = extract_event_terms(query)
+    filtered = [t for t in terms if len(t) >= 2 and t not in _SEARCH_STOPWORDS]
+    return filtered or terms
+
+
+def extract_entity_candidates(query: str) -> list[str]:
+    """Candidate normalized entity names (unigrams, bigrams, full phrase) from a query."""
+    raw_terms = extract_event_terms(query)
+    if not raw_terms:
+        return []
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def add(raw: str) -> None:
+        norm = normalize_entity(raw)
+        if not norm or len(norm) < 2 or norm in _SEARCH_STOPWORDS:
+            return
+        if norm not in seen:
+            seen.add(norm)
+            candidates.append(norm)
+        if "-" in norm:
+            spaced = norm.replace("-", " ")
+            if spaced not in seen:
+                seen.add(spaced)
+                candidates.append(spaced)
+
+    full = normalize_entity(query)
+    if full and len(full) >= 2 and full not in _SEARCH_STOPWORDS:
+        add(full)
+
+    sig = [t for t in raw_terms if t not in _SEARCH_STOPWORDS]
+    for tok in sig:
+        add(tok)
+    for i in range(len(sig) - 1):
+        add(f"{sig[i]} {sig[i + 1]}")
+        add(f"{sig[i]}-{sig[i + 1]}")
+    for i in range(len(raw_terms) - 1):
+        if raw_terms[i] not in _SEARCH_STOPWORDS or raw_terms[i + 1] not in _SEARCH_STOPWORDS:
+            add(f"{raw_terms[i]} {raw_terms[i + 1]}")
+    return candidates[:24]
+
+
+_GRAPH_METADATA_SQL = (
+    "CASE WHEN json_extract(m.metadata::JSON, '$.graph') IS NOT NULL THEN "
+    "json_merge_patch(m.metadata::JSON, json_object('graph', "
+    "json_merge_patch(json_extract(m.metadata::JSON, '$.graph'), "
+    "json_object('aliases', coalesce((SELECT list(DISTINCT a.alias ORDER BY a.alias) "
+    "FROM memory_aliases a WHERE a.memory_id = m.memory_id), [])))))::VARCHAR "
+    "ELSE m.metadata::JSON::VARCHAR END"
+)
+
+_MEM_SOURCE_IDS_SQL = (
+    "(SELECT string_agg(DISTINCT src.event_id::VARCHAR, ',' ORDER BY src.event_id::VARCHAR) "
+    "FROM memory_sources src WHERE src.memory_id = m.memory_id)"
+)
+
+
+def _memory_and_graph_ctes(
+    *,
+    normalized: str,
+    sig_terms: Sequence[str],
+    entity_norms: Sequence[str],
+    scopes: Sequence[str],
+    types: Sequence[str] | None,
+    include_graph: bool,
+    exclude_memory_ids: Sequence[str] = (),
+    mem_limit: int = CANDIDATE_CAP,
+) -> tuple[str, list[str]]:
+    scope_where = _mem_scope_where(scopes, "m")
+    type_filter = f" AND m.type IN ({_in_list(types)})" if types else ""
+    exclude_filter = (
+        f" AND m.memory_id NOT IN ({_in_list(exclude_memory_ids)})" if exclude_memory_ids else ""
+    )
+
+    if normalized:
+        if sig_terms:
+            ilike_clauses = [
+                (
+                    "coalesce(m.search_text, m.content) ILIKE "
+                    f"{sql_literal(_ilike_pattern(t))} ESCAPE '!'"
+                )
+                for t in sig_terms[:4]
+            ]
+            ilike_cond = (
+                " AND ".join(ilike_clauses)
+                if len(ilike_clauses) <= 2
+                else " OR ".join(ilike_clauses)
+            )
+        else:
+            ilike_cond = "FALSE"
+        mem_cte = (
+            "mem_fts AS ("
+            f"SELECT memory_id, fts_main_memories.match_bm25(memory_id, {sql_literal(normalized)}) "
+            "AS bm25 FROM memories), "
+            "mem_leg AS ("
+            "SELECT 'memory' AS leg, m.memory_id::VARCHAR AS item_id, "
+            "NULL::VARCHAR AS session_id, m.type AS item_type, m.key, m.content, "
+            "m.scope, NULL::VARCHAR AS project, m.confidence, m.importance, m.trust_level, "
+            "m.created_at::VARCHAR AS created_at, m.expires_at::VARCHAR AS expires_at, "
+            f"ms.status, {_GRAPH_METADATA_SQL} AS metadata, {_MEM_SOURCE_IDS_SQL} AS source_ids, "
+            "NULL::VARCHAR AS blob_ref, NULL::BIGINT AS content_bytes, "
+            f"f.bm25 AS bm25, CASE WHEN ({ilike_cond}) THEN 1.0 ELSE 0.0 END AS fallback_hit "
+            "FROM active_memories m "
+            "JOIN memory_status ms USING (memory_id) "
+            "LEFT JOIN mem_fts f USING (memory_id) "
+            f"WHERE {scope_where}{type_filter}{exclude_filter} "
+            f"AND (f.bm25 IS NOT NULL OR ({ilike_cond})) "
+            "ORDER BY (f.bm25 IS NOT NULL) DESC, coalesce(f.bm25, 0.0) DESC, "
+            "m.importance DESC, m.created_at DESC "
+            f"LIMIT {mem_limit})"
+        )
+    else:
+        mem_cte = (
+            "mem_leg AS ("
+            "SELECT 'memory' AS leg, m.memory_id::VARCHAR AS item_id, "
+            "NULL::VARCHAR AS session_id, m.type AS item_type, m.key, m.content, "
+            "m.scope, NULL::VARCHAR AS project, m.confidence, m.importance, m.trust_level, "
+            "m.created_at::VARCHAR AS created_at, m.expires_at::VARCHAR AS expires_at, "
+            f"ms.status, {_GRAPH_METADATA_SQL} AS metadata, {_MEM_SOURCE_IDS_SQL} AS source_ids, "
+            "NULL::VARCHAR AS blob_ref, NULL::BIGINT AS content_bytes, "
+            "NULL::DOUBLE AS bm25, 0.0 AS fallback_hit "
+            "FROM active_memories m "
+            "JOIN memory_status ms USING (memory_id) "
+            f"WHERE {scope_where}{type_filter}{exclude_filter} "
+            "ORDER BY m.importance DESC, m.created_at DESC "
+            f"LIMIT {mem_limit})"
+        )
+
+    ctes = [mem_cte]
+    unions = ["SELECT * FROM mem_leg"]
+
+    if include_graph and entity_norms:
+        norm_list = _in_list(entity_norms)
+        graph_cte = (
+            "graph_leg AS ("
+            "SELECT 'graph' AS leg, m.memory_id::VARCHAR AS item_id, "
+            "NULL::VARCHAR AS session_id, m.type AS item_type, m.key, m.content, "
+            "m.scope, NULL::VARCHAR AS project, m.confidence, m.importance, m.trust_level, "
+            "m.created_at::VARCHAR AS created_at, m.expires_at::VARCHAR AS expires_at, "
+            f"ms.status, {_GRAPH_METADATA_SQL} AS metadata, {_MEM_SOURCE_IDS_SQL} AS source_ids, "
+            "NULL::VARCHAR AS blob_ref, NULL::BIGINT AS content_bytes, "
+            "NULL::DOUBLE AS bm25, 1.0 AS fallback_hit "
+            "FROM active_memories m "
+            "JOIN memory_status ms USING (memory_id) "
+            f"WHERE {scope_where}{type_filter}{exclude_filter} "
+            "AND json_extract(m.metadata::JSON, '$.graph') IS NOT NULL "
+            f"AND (json_extract_string(m.metadata::JSON, '$.graph.subject_norm') IN ({norm_list}) "
+            f"OR json_extract_string(m.metadata::JSON, '$.graph.object_norm') IN ({norm_list}) "
+            "OR EXISTS (SELECT 1 FROM memory_aliases a WHERE a.memory_id = m.memory_id "
+            f"AND lower(a.alias) IN ({norm_list}))) "
+            "ORDER BY m.importance DESC, m.created_at DESC "
+            f"LIMIT {OMNI_GRAPH_CAP})"
+        )
+        ctes.append(graph_cte)
+        unions.append("SELECT * FROM graph_leg")
+
+    return ", ".join(ctes), unions
+
+
+def omni_recall_sql(
+    *,
+    query: str,
+    normalized: str,
+    sig_terms: Sequence[str],
+    entity_norms: Sequence[str],
+    scopes: Sequence[str],
+    event_scopes: Sequence[str],
+    types: Sequence[str] | None = None,
+    include_events: bool = True,
+    include_graph: bool = True,
+    include_tools: bool = False,
+    since: str | None = None,
+) -> str:
+    """Single-query omni-recall SQL combining memories FTS+ILIKE, 1-hop graph triples,
+    and events (indexed `message_fts_docs` BM25 UNION unindexed recency tail)."""
+    cte_sql, unions = _memory_and_graph_ctes(
+        normalized=normalized,
+        sig_terms=sig_terms,
+        entity_norms=entity_norms,
+        scopes=scopes,
+        types=types,
+        include_graph=include_graph,
+    )
+    ctes = [cte_sql]
+
+    if include_events and (normalized or sig_terms):
+        allowed_kinds = SOURCES_ALLOWED_WITH_TOOLS if include_tools else SOURCES_DEFAULT_KINDS
+        ev_scope_where = _event_scope_where(event_scopes)
+        since_filter = f" AND e.ts >= CAST({sql_literal(since)} AS TIMESTAMPTZ)" if since else ""
+        if sig_terms:
+            tail_clauses = [
+                f"e.content ILIKE {sql_literal(_ilike_pattern(t))} ESCAPE '!'" for t in sig_terms
+            ]
+            tail_cond = (
+                " AND ".join(tail_clauses) if len(tail_clauses) <= 2 else " OR ".join(tail_clauses)
+            )
+            tail_hits = " + ".join(
+                f"CASE WHEN e.content ILIKE {sql_literal(_ilike_pattern(t))} ESCAPE '!' "
+                "THEN 1.0 ELSE 0.0 END"
+                for t in sig_terms
+            )
+            tail_score_expr = f"({tail_hits}) / {float(len(sig_terms))}"
+        else:
+            tail_cond = "FALSE"
+            tail_score_expr = "0.0"
+
+        tool_branch = " OR e.kind IN ('tool_call', 'tool_result')" if include_tools else ""
+        fts_event_cte = (
+            "ev_sessions AS ("
+            "SELECT ss.session_id, ss.project, ss.scope, ss.agent_id, ss.title, ss.started_at "
+            f"FROM session_summary ss WHERE {ev_scope_where}), "
+            "ev_fts_scores AS ("
+            "SELECT d.event_id, "
+            f"fts_main_message_fts_docs.match_bm25(d.event_id, {sql_literal(normalized)}) AS bm25 "
+            "FROM message_fts_docs d), "
+            "ev_fts_leg AS ("
+            "SELECT 'event' AS leg, e.event_id::VARCHAR AS item_id, "
+            "e.session_id::VARCHAR AS session_id, e.kind AS item_type, e.role AS key, "
+            "e.content, ss.scope, ss.project, NULL::DOUBLE AS confidence, "
+            "NULL::DOUBLE AS importance, ss.agent_id AS trust_level, "
+            "e.ts::VARCHAR AS created_at, ss.title AS expires_at, "
+            "NULL::VARCHAR AS status, NULL::VARCHAR AS metadata, "
+            "e.content_hash AS source_ids, e.blob_ref, e.content_bytes, "
+            "f.bm25 AS bm25, 0.0 AS fallback_hit "
+            "FROM ev_fts_scores f "
+            "JOIN events e ON e.event_id = f.event_id "
+            "JOIN ev_sessions ss ON ss.session_id = e.session_id "
+            f"WHERE f.bm25 IS NOT NULL AND e.kind IN ({_in_list(allowed_kinds)}){since_filter} "
+            f"ORDER BY f.bm25 DESC, e.ts DESC LIMIT {OMNI_EVENT_CAP}), "
+            "ev_tail_leg AS ("
+            "SELECT 'event' AS leg, e.event_id::VARCHAR AS item_id, "
+            "e.session_id::VARCHAR AS session_id, e.kind AS item_type, e.role AS key, "
+            "e.content, ss.scope, ss.project, NULL::DOUBLE AS confidence, "
+            "NULL::DOUBLE AS importance, ss.agent_id AS trust_level, "
+            "e.ts::VARCHAR AS created_at, ss.title AS expires_at, "
+            "NULL::VARCHAR AS status, NULL::VARCHAR AS metadata, "
+            "e.content_hash AS source_ids, e.blob_ref, e.content_bytes, "
+            f"NULL::DOUBLE AS bm25, {tail_score_expr} AS fallback_hit "
+            "FROM events e "
+            "JOIN ev_sessions ss ON ss.session_id = e.session_id "
+            f"WHERE e.kind IN ({_in_list(allowed_kinds)}) "
+            f"AND e.content IS NOT NULL AND trim(e.content) != ''{since_filter} "
+            "AND ((e.kind IN ('user_msg', 'assistant_msg') "
+            "AND e.ts >= coalesce("
+            "(SELECT last_indexed_ts FROM message_fts_meta WHERE singleton = 1), "
+            "TIMESTAMPTZ '1970-01-01 00:00:00+00') "
+            "AND NOT EXISTS ("
+            f"SELECT 1 FROM message_fts_docs d WHERE d.event_id = e.event_id)){tool_branch}) "
+            f"AND ({tail_cond}) "
+            "AND NOT coalesce("
+            "try_cast(json_extract_string(e.payload::JSON, '$.placeholder') AS BOOLEAN), false) "
+            "AND coalesce(json_extract_string(e.payload::JSON, '$.part'), '') != 'thinking' "
+            f"ORDER BY {tail_score_expr} DESC, e.ts DESC, e.seq DESC, e.event_id DESC "
+            f"LIMIT {OMNI_EVENT_CAP})"
+        )
+        ctes.append(fts_event_cte)
+        if normalized:
+            unions.append("SELECT * FROM ev_fts_leg")
+        unions.append("SELECT * FROM ev_tail_leg")
+
+    return f"WITH {', '.join(ctes)} {' UNION ALL '.join(unions)}"
+
+
+def prompt_auto_sql(
+    *,
+    normalized: str,
+    sig_terms: Sequence[str],
+    entity_norms: Sequence[str],
+    scopes: Sequence[str],
+    types: Sequence[str] | None = None,
+    exclude_memory_ids: Sequence[str] = (),
+) -> str:
+    """Lightweight active-memories + 1-hop graph recall SQL for per-turn prompt auto-recall."""
+    if not normalized and not entity_norms:
+        return (
+            "SELECT 'memory' AS leg, NULL::VARCHAR AS item_id, NULL::VARCHAR AS session_id, "
+            "NULL::VARCHAR AS item_type, NULL::VARCHAR AS key, NULL::VARCHAR AS content, "
+            "NULL::VARCHAR AS scope, NULL::VARCHAR AS project, NULL::DOUBLE AS confidence, "
+            "NULL::DOUBLE AS importance, NULL::VARCHAR AS trust_level, "
+            "NULL::VARCHAR AS created_at, NULL::VARCHAR AS expires_at, NULL::VARCHAR AS status, "
+            "NULL::VARCHAR AS metadata, NULL::VARCHAR AS source_ids, NULL::VARCHAR AS blob_ref, "
+            "NULL::BIGINT AS content_bytes, NULL::DOUBLE AS bm25, 0.0 AS fallback_hit "
+            "WHERE FALSE"
+        )
+    cte_sql, unions = _memory_and_graph_ctes(
+        normalized=normalized,
+        sig_terms=sig_terms,
+        entity_norms=entity_norms,
+        scopes=scopes,
+        types=types,
+        include_graph=True,
+        exclude_memory_ids=exclude_memory_ids,
+        mem_limit=25,
+    )
+    return f"WITH {cte_sql} {' UNION ALL '.join(unions)}"
+
+
+def _omni_memory_item(row: tuple, *, has_query: bool) -> dict[str, Any]:
+    (
+        leg,
+        item_id,
+        _session_id,
+        item_type,
+        key,
+        content,
+        scope,
+        _project,
+        confidence,
+        importance,
+        trust_level,
+        created_at,
+        expires_at,
+        status,
+        raw_metadata,
+        raw_source_ids,
+        _blob_ref,
+        _content_bytes,
+        bm25,
+        fallback_hit,
+    ) = row
+    imp = float(importance if importance is not None else 0.5)
+    conf = float(confidence if confidence is not None else 0.5)
+    scope_str = str(scope)
+    if leg == "graph":
+        components = score(1.0, imp, conf, scope_str)
+        total = components.pop("score")
+        components["graph_entity"] = 1.0
+    elif not has_query:
+        total, components = _by_importance(None, imp, conf, scope_str)
+    elif bm25 is not None:
+        total, components = _weighted(float(bm25), imp, conf, scope_str)
+    else:
+        components = score(0.35, imp, conf, scope_str)
+        total = components.pop("score")
+        components["prefix_fallback"] = float(fallback_hit or 1.0)
+
+    item: dict[str, Any] = {
+        "leg": str(leg),
+        "memory_id": str(item_id),
+        "type": str(item_type),
+        "key": key,
+        "content": str(content),
+        "scope": scope_str,
+        "confidence": conf,
+        "importance": imp,
+        "trust_level": str(trust_level),
+        "created_at": created_at,
+        "expires_at": expires_at,
+        "source_event_ids": _split_csv(raw_source_ids),
+        "score": round(total, 6),
+        "score_components": components,
+        "status": str(status),
+    }
+    claims = _extract_claims(raw_metadata)
+    if claims is not None:
+        item["claims"] = claims
+    if raw_metadata:
+        try:
+            parsed_meta = json.loads(raw_metadata)
+        except (ValueError, TypeError):
+            parsed_meta = None
+        relation = Relation.from_metadata(parsed_meta)
+        if relation is not None:
+            item.update(
+                {
+                    "subject": relation.subject,
+                    "predicate": relation.predicate,
+                    "object": relation.object,
+                    "subject_type": relation.subject_type,
+                    "object_type": relation.object_type,
+                    "aliases": list(relation.aliases),
+                    "triple": relation.triple,
+                }
+            )
+    return item
+
+
+def _merge_memory_and_graph_rows(
+    rows: Sequence[tuple],
+    *,
+    has_query: bool,
+    include_graph: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deduplicate memory_id across memory and graph legs while preserving graph triple fields."""
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        leg = str(row[0])
+        if leg not in ("memory", "graph"):
+            continue
+        item = _omni_memory_item(row, has_query=has_query)
+        mid = item["memory_id"]
+        existing = by_id.get(mid)
+        if existing is None:
+            by_id[mid] = item
+        else:
+            # Prefer higher score and mark as graph if either leg was graph.
+            better = item if float(item["score"]) > float(existing["score"]) else existing
+            other = existing if better is item else item
+            merged = {**other, **better}
+            if existing["leg"] == "graph" or item["leg"] == "graph":
+                merged["leg"] = "graph"
+            merged["score_components"] = {
+                **(other.get("score_components") or {}),
+                **(better.get("score_components") or {}),
+            }
+            by_id[mid] = merged
+
+    memories: list[dict[str, Any]] = []
+    graph_items: list[dict[str, Any]] = []
+    for item in by_id.values():
+        if include_graph and (item["leg"] == "graph" or "triple" in item):
+            item["leg"] = "graph"
+            graph_items.append(item)
+        else:
+            item["leg"] = "memory"
+            memories.append(item)
+
+    for bucket in (memories, graph_items):
+        bucket.sort(key=lambda i: str(i.get("created_at") or ""), reverse=True)
+        bucket.sort(key=lambda i: -float(i["score"]))
+    return memories, graph_items
+
+
+def format_prompt_line(item: Mapping[str, Any]) -> str:
+    # Memory IDs are UUIDv7 (timestamp-prefixed), so the trailing 8 hex chars carry random entropy.
+    short_id = str(item["memory_id"])[-8:]
+    if item.get("triple"):
+        body = " ".join(str(item["triple"]).split())
+        return f"- [mem:{short_id}] ({item['scope']}/graph) {body}"
+    single_line = " ".join(str(item["content"]).split())
+    return f"- [mem:{short_id}] ({item['scope']}/{item['type']}) {single_line}"
+
+
+def format_prompt_context(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    max_items: int = PROMPT_AUTO_DEFAULT_MAX_ITEMS,
+    max_chars: int = PROMPT_AUTO_DEFAULT_MAX_CHARS,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Render a compact per-turn relevant-memories block and tag overflow items."""
+    clamped_items = clamp_prompt_auto_max_items(max_items)
+    clamped_chars = clamp_prompt_auto_max_chars(max_chars)
+    lines: list[str] = []
+    used_chars = len(PROMPT_AUTO_HEADER)
+    shown_count = 0
+    tagged: list[dict[str, Any]] = []
+    for item in items:
+        line = format_prompt_line(item)
+        added_chars = 1 + len(line)
+        fits = shown_count < clamped_items and (used_chars + added_chars) <= clamped_chars
+        if fits:
+            lines.append(line)
+            used_chars += added_chars
+            shown_count += 1
+        tagged.append({**item, "injected": fits})
+    if not lines:
+        return "", tagged
+    return "\n".join([PROMPT_AUTO_HEADER, *lines]), tagged
+
+
+@dataclass(frozen=True)
+class OmniSearch:
+    """Unified recall across active memories, 1-hop graph triples, and past message events."""
+
+    query: str
+    normalized: str
+    sig_terms: tuple[str, ...]
+    entity_norms: tuple[str, ...]
+    scopes: Sequence[str]
+    event_scopes: Sequence[str]
+    types: Sequence[str] | None = None
+    limit: int = OMNI_DEFAULT_LIMIT
+    include_events: bool = True
+    include_graph: bool = True
+    include_tools: bool = False
+    since: str | None = None
+    max_chars: int = OMNI_DEFAULT_MAX_CHARS
+
+    @property
+    def name(self) -> str:
+        return OMNI_RECALL_STRATEGY
+
+    @property
+    def query_text(self) -> str:
+        return self.query
+
+    @property
+    def sql(self) -> str:
+        return omni_recall_sql(
+            query=self.query,
+            normalized=self.normalized,
+            sig_terms=self.sig_terms,
+            entity_norms=self.entity_norms,
+            scopes=self.scopes,
+            event_scopes=self.event_scopes,
+            types=self.types,
+            include_events=self.include_events,
+            include_graph=self.include_graph,
+            include_tools=self.include_tools,
+            since=self.since,
+        )
+
+    @property
+    def params(self) -> dict[str, Any]:
+        return {
+            "normalized": self.normalized,
+            "terms": list(self.sig_terms),
+            "entity_norms": list(self.entity_norms),
+            "types": list(self.types) if self.types else None,
+            "event_scopes": list(self.event_scopes),
+            "limit": clamp_omni_limit(self.limit),
+            "include_events": self.include_events,
+            "include_graph": self.include_graph,
+            "include_tools": self.include_tools,
+            "since": self.since,
+            "max_chars": clamp_omni_max_chars(self.max_chars),
+        }
+
+    @property
+    def request(self) -> dict[str, Any]:
+        return {
+            "scopes": list(self.scopes),
+            **self.params,
+        }
+
+    def items(self, rows: Sequence[tuple]) -> list[dict[str, Any]]:
+        clamped_limit = clamp_omni_limit(self.limit)
+        clamped_chars = clamp_omni_max_chars(self.max_chars)
+        has_query = bool(self.normalized or self.sig_terms)
+
+        memories, graph_items = _merge_memory_and_graph_rows(
+            rows,
+            has_query=has_query,
+            include_graph=self.include_graph,
+        )
+        memories = memories[:clamped_limit]
+        graph_items = graph_items[:clamped_limit]
+
+        # Prepare and deduplicate event rows (FTS + recency tail).
+        seen_events: set[str] = set()
+        raw_events: list[tuple[dict[str, Any], str, bool, bool]] = []
+        for row in rows:
+            if str(row[0]) != "event":
+                continue
+            (
+                _leg,
+                event_id,
+                session_id,
+                kind,
+                role,
+                raw_content,
+                _ev_scope,
+                ev_project,
+                _conf,
+                _imp,
+                ev_agent_id,
+                ts,
+                ev_title,
+                _status,
+                _meta,
+                content_hash,
+                blob_ref,
+                content_bytes,
+                bm25,
+                fallback_hit,
+            ) = row
+            eid = str(event_id)
+            if eid in seen_events:
+                continue
+            seen_events.add(eid)
+            record, inner_body, is_tool, quarantined = _prepare_source_event(
+                event_id=eid,
+                session_id=str(session_id),
+                kind=str(kind),
+                role=str(role) if role is not None else None,
+                raw_content=str(raw_content) if raw_content is not None else None,
+                content_hash=str(content_hash) if content_hash is not None else None,
+                content_bytes=int(content_bytes) if content_bytes is not None else None,
+                blob_ref=str(blob_ref) if blob_ref is not None else None,
+                ts=str(ts) if ts is not None else None,
+                project=str(ev_project) if ev_project is not None else None,
+                agent_id=str(ev_agent_id) if ev_agent_id is not None else None,
+                relations=[],
+            )
+            record.pop("relations", None)
+            if bm25 is not None:
+                ev_score = float(bm25)
+                ev_components = {"bm25": ev_score, "indexed": 1.0}
+            else:
+                ev_score = float(fallback_hit or 0.5)
+                ev_components = {"tail_term_ratio": ev_score, "indexed": 0.0}
+            record.update(
+                {
+                    "leg": "event",
+                    "session_title": str(ev_title) if ev_title is not None else None,
+                    "score": round(ev_score, 6),
+                    "score_components": ev_components,
+                }
+            )
+            raw_events.append((record, inner_body, is_tool, quarantined))
+
+        raw_events.sort(key=lambda e: str(e[0].get("ts") or ""), reverse=True)
+        raw_events.sort(key=lambda e: -float(e[0]["score"]))
+        raw_events = raw_events[:clamped_limit]
+
+        # Enforce total char budget across memories -> graph -> events.
+        used_chars = 0
+        out: list[dict[str, Any]] = []
+
+        for item in [*memories, *graph_items]:
+            body = str(item.get("triple") or item["content"])
+            cost = len(body)
+            fits = (used_chars + cost) <= clamped_chars or not out
+            if fits:
+                used_chars += cost
+            out.append({**item, "injected": fits})
+
+        for record, inner_body, is_tool, quarantined in raw_events:
+            remaining = clamped_chars - used_chars
+            if remaining <= 0:
+                out.append({**record, "injected": False})
+                continue
+            fitted = _clip_event_record(
+                record,
+                inner_body,
+                is_tool=is_tool,
+                quarantined=quarantined,
+                remaining=remaining,
+                has_prior=bool(out),
+            )
+            if fitted is None:
+                out.append({**record, "injected": False})
+                continue
+            used_chars += len(str(fitted["content"]))
+            out.append({**fitted, "injected": True})
+
+        return out
+
+
+@dataclass(frozen=True)
+class PromptAutoRecall:
+    """Lightweight per-turn active memories + 1-hop graph auto-recall gated by min_score."""
+
+    query: str
+    normalized: str
+    sig_terms: tuple[str, ...]
+    entity_norms: tuple[str, ...]
+    scopes: Sequence[str]
+    types: Sequence[str] | None = None
+    exclude_memory_ids: tuple[str, ...] = ()
+    min_score: float = PROMPT_AUTO_DEFAULT_MIN_SCORE
+    max_items: int = PROMPT_AUTO_DEFAULT_MAX_ITEMS
+    max_chars: int = PROMPT_AUTO_DEFAULT_MAX_CHARS
+
+    @property
+    def name(self) -> str:
+        return PROMPT_AUTO_STRATEGY
+
+    @property
+    def query_text(self) -> str:
+        return self.query
+
+    @property
+    def sql(self) -> str:
+        return prompt_auto_sql(
+            normalized=self.normalized,
+            sig_terms=self.sig_terms,
+            entity_norms=self.entity_norms,
+            scopes=self.scopes,
+            types=self.types,
+            exclude_memory_ids=self.exclude_memory_ids,
+        )
+
+    @property
+    def params(self) -> dict[str, Any]:
+        return {
+            "normalized": self.normalized,
+            "entity_norms": list(self.entity_norms),
+            "types": list(self.types) if self.types else None,
+            "exclude_count": len(self.exclude_memory_ids),
+            "min_score": max(0.0, float(self.min_score)),
+            "max_items": clamp_prompt_auto_max_items(self.max_items),
+            "max_chars": clamp_prompt_auto_max_chars(self.max_chars),
+        }
+
+    @property
+    def request(self) -> dict[str, Any]:
+        return {
+            "scopes": list(self.scopes),
+            **self.params,
+        }
+
+    def items(self, rows: Sequence[tuple]) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        threshold = max(0.0, float(self.min_score))
+        memories, graph_items = _merge_memory_and_graph_rows(
+            rows, has_query=True, include_graph=True
+        )
+        combined = [i for i in (*memories, *graph_items) if float(i["score"]) >= threshold]
+        combined.sort(key=lambda i: str(i.get("created_at") or ""), reverse=True)
+        combined.sort(key=lambda i: -float(i["score"]))
+        _, tagged = format_prompt_context(
+            combined, max_items=self.max_items, max_chars=self.max_chars
+        )
+        return tagged
 
 
 def for_query(

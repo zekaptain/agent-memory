@@ -37,8 +37,18 @@ def test_old_capture_and_miss_rows_survive_new_views(tmp_path, monkeypatch):
             "retrieval_items",
             "context_links",
         )
+        # Compare all pre-migration columns so additive columns (such as memories.search_text
+        # in migration 0012) do not mask unintended rewrites of existing evidence columns.
+        cols = {
+            table: ", ".join(
+                row[1] for row in con.execute(f"PRAGMA table_info('{table}')").fetchall()
+            )
+            for table in tables
+        }
         before = {
-            table: con.execute(f"SELECT t::VARCHAR FROM {table} t ORDER BY t::VARCHAR").fetchall()
+            table: con.execute(
+                f"SELECT ({cols[table]})::VARCHAR AS r FROM {table} ORDER BY r"
+            ).fetchall()
             for table in tables
         }
         assert con.execute(
@@ -46,7 +56,9 @@ def test_old_capture_and_miss_rows_survive_new_views(tmp_path, monkeypatch):
         ).fetchone() == (0,)
         db.migrate(con)
         after = {
-            table: con.execute(f"SELECT t::VARCHAR FROM {table} t ORDER BY t::VARCHAR").fetchall()
+            table: con.execute(
+                f"SELECT ({cols[table]})::VARCHAR AS r FROM {table} ORDER BY r"
+            ).fetchall()
             for table in tables
         }
         assert before == after

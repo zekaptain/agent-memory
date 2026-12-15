@@ -65,6 +65,55 @@ def validate_interval(spec: Mapping[str, Any]) -> None:
         )
 
 
+def build_search_text(
+    content: str | None,
+    key: str | None = None,
+    metadata: Any = None,
+) -> str | None:
+    """Assemble searchable tokens for a memory row from content, key, lesson claims, and graph."""
+    parts: list[str] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, str):
+            cleaned = " ".join(value.split())
+            if cleaned:
+                parts.append(cleaned)
+
+    add(content)
+    if isinstance(key, str) and key.strip():
+        add(key.replace("|", " "))
+
+    parsed: Any = metadata
+    if isinstance(metadata, str):
+        try:
+            parsed = json.loads(metadata)
+        except (ValueError, TypeError):
+            parsed = None
+
+    if isinstance(parsed, Mapping):
+        lesson = parsed.get("lesson")
+        if isinstance(lesson, Mapping):
+            claims = lesson.get("claims")
+            if isinstance(claims, list):
+                for claim in claims:
+                    if isinstance(claim, str):
+                        add(claim)
+                    elif isinstance(claim, Mapping):
+                        for field in ("text", "claim", "statement", "rule"):
+                            add(claim.get(field))
+        graph = parsed.get("graph")
+        if isinstance(graph, Mapping):
+            for field in ("subject", "predicate", "object"):
+                add(graph.get(field))
+            aliases = graph.get("aliases")
+            if isinstance(aliases, list):
+                for alias in aliases:
+                    add(alias)
+
+    deduped = list(dict.fromkeys(parts))
+    return " ".join(deduped) if deduped else None
+
+
 def is_validation_error(exc: Exception) -> bool:
     # A TransactionException is MVCC write contention (for example on the incremental
     # full-text index), never a schema, constraint, or lifecycle validation failure.
@@ -226,6 +275,10 @@ class LifecyclePlan:
     ) -> tuple[str, bool]:
         validate_interval(row)
         row = dict(row)
+        if not row.get("search_text") and "search_text" in self.client.column_types("memories"):
+            row["search_text"] = build_search_text(
+                row.get("content"), row.get("key"), row.get("metadata")
+            )
         requested_id = row["memory_id"]
         predecessor = row.get("supersedes")
         if predecessor:
