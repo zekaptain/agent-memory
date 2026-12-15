@@ -33,6 +33,7 @@ from .config import Config, ConfigError, RootOptions, command_config
 from .db import (
     EXPORT_KEEP,
     MEMORY_LIMIT,
+    MESSAGE_FTS_POLL_SECONDS,
     TRANSCRIPT_POLL_SECONDS,
     AgentMemoryError,
     MemoryClient,
@@ -160,6 +161,13 @@ def serve(
             "0 disables.",
         ),
     ] = TRANSCRIPT_POLL_SECONDS,
+    message_fts_poll_seconds: Annotated[
+        float,
+        typer.Option(
+            min=0,
+            help="Refresh the derived message FTS cache every this many seconds; 0 disables.",
+        ),
+    ] = MESSAGE_FTS_POLL_SECONDS,
 ) -> None:
     """Serve the database to local clients over Quack until interrupted."""
     cfg = command_config(ctx)
@@ -169,6 +177,7 @@ def serve(
         export_keep=export_keep,
         memory_limit=memory_limit,
         transcript_poll_seconds=transcript_poll_seconds,
+        message_fts_poll_seconds=message_fts_poll_seconds,
     )
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):

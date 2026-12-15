@@ -11,17 +11,18 @@ import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any, TextIO
+from typing import Any, TextIO, TypedDict
 
 from .adapters.base import project_of
 from .adapters.droid import _NEW_SESSION as DROID_NEW_SESSION
 from .adapters.droid import AGENT_ID as DROID_AGENT_ID
+from .capture.extract import ExtractionQueue, ExtractJob
 from .capture.pipeline import deadline_from_env
 from .capture.session import Observed
 from .config import Config, ConfigError
 from .lifecycle import HUMAN_AGENT, LifecycleError
 from .mcp_server import ranking
-from .mcp_server.tools import DEFAULT_LIMIT, MemoryTools, ToolError
+from .mcp_server.tools import DEFAULT_GRAPH_LIMIT, DEFAULT_LIMIT, MemoryTools, ToolError
 
 DEFAULT_BRIDGE_AGENT = "oh-my-pi"
 DEFAULT_CACHE_SIZE = 32
@@ -29,18 +30,33 @@ BRIDGE = Observed("mem-bridge", "record", "mem_bridge_v1", ())
 CONTEXT = Observed("mem context", "record", "mem_cli_v1")
 CONTEXT_HOOK = Observed("mem context", "hook", "mem_hook_context_v1")
 _HOOK_RETRIEVAL_FOOTER_LEN = len("\nretrieval_id: ") + 36
-SUPPORTED_OPS = frozenset(
+BRIDGE_ONLY_OPS = frozenset(
     {
-        "recall",
-        "recall_events",
-        "event_context",
-        "remember",
-        "cite",
-        "review",
-        "sources",
-        "status",
         "session_context",
+        "memory_search",
+        "prompt_context",
+        "memory_inspect",
+        "memory_write",
+        "extract_turn",
+        "checkpoint_compact",
     }
+)
+SUPPORTED_OPS = (
+    frozenset(
+        {
+            "recall",
+            "recall_events",
+            "event_context",
+            "remember",
+            "cite",
+            "review",
+            "relate",
+            "graph",
+            "sources",
+            "status",
+        }
+    )
+    | BRIDGE_ONLY_OPS
 )
 
 _RECALL_KEYS = frozenset({"query", "scopes", "limit", "types"})
@@ -68,27 +84,88 @@ _EVENT_CONTEXT_KEYS = frozenset(
         "max_chars",
     }
 )
-_REMEMBER_KEYS = frozenset(
+_MEMORY_WRITE_COMMON_KEYS = frozenset(
     {
-        "content",
-        "type",
         "scope",
-        "key",
         "confidence",
         "importance",
         "trust_level",
-        "supersedes",
         "source_event_ids",
         "valid_from",
         "expires_at",
         "valid_to",
     }
 )
-_CITE_KEYS = frozenset({"retrieval_id", "memory_ids", "context_event_ids", "answer_event_id"})
+_REMEMBER_KEYS = _MEMORY_WRITE_COMMON_KEYS | frozenset({"content", "type", "key", "supersedes"})
+_CITE_KEYS = frozenset(
+    {
+        "retrieval_id",
+        "memory_ids",
+        "context_event_ids",
+        "answer_event_id",
+        "answer_source_key",
+        "from_hook",
+    }
+)
 _REVIEW_KEYS = frozenset({"action", "memory_id", "reason", "related_memory_id"})
+_RELATE_KEYS = _MEMORY_WRITE_COMMON_KEYS | frozenset(
+    {"subject", "predicate", "object", "subject_type", "object_type", "content"}
+)
+_GRAPH_KEYS = frozenset({"entity", "hops", "scopes", "limit", "types"})
 _SOURCES_KEYS = frozenset({"memory_id", "scopes", "include_tools", "max_events", "max_chars"})
 _STATUS_KEYS: frozenset[str] = frozenset()
 _SESSION_CONTEXT_KEYS = frozenset({"scopes", "max_items", "max_chars", "types"})
+_MEMORY_SEARCH_KEYS = frozenset(
+    {
+        "query",
+        "scopes",
+        "types",
+        "limit",
+        "include_events",
+        "include_graph",
+        "include_tools",
+        "since",
+        "max_chars",
+    }
+)
+_PROMPT_CONTEXT_KEYS = frozenset(
+    {
+        "query",
+        "scopes",
+        "types",
+        "exclude_memory_ids",
+        "min_score",
+        "max_items",
+        "max_chars",
+    }
+)
+_MEMORY_INSPECT_KEYS = frozenset(
+    {
+        "memory_id",
+        "event_id",
+        "session_id",
+        "entity",
+        "status",
+        "scopes",
+        "include_tools",
+        "before",
+        "after",
+        "first",
+        "last",
+        "hops",
+        "limit",
+        "types",
+        "max_events",
+        "max_chars",
+    }
+)
+_RELATION_KEYS = frozenset({"subject", "predicate", "object", "subject_type", "object_type"})
+_MEMORY_WRITE_ITEM_KEYS = _MEMORY_WRITE_COMMON_KEYS | frozenset(
+    {"content", "type", "key", "supersedes", "relation"}
+)
+_MEMORY_WRITE_KEYS = _MEMORY_WRITE_ITEM_KEYS | frozenset({"items"})
+_EXTRACT_TURN_KEYS = frozenset({"user_text", "assistant_text", "source_key", "scope", "force"})
+_CHECKPOINT_COMPACT_KEYS = frozenset({"summary", "source_key", "scope", "force"})
 
 
 class _BridgeArgError(ValueError):
@@ -128,7 +205,7 @@ def _is_valid_id(value: Any) -> bool:
 
 
 def _check_allowed_keys(args: Mapping[str, Any], allowed: frozenset[str], op: str) -> None:
-    extra = sorted(set(args) - allowed)
+    extra = sorted(args.keys() - allowed)
     if extra:
         raise _BridgeArgError(f"unexpected arguments for {op}: {', '.join(extra)}")
 
@@ -196,6 +273,30 @@ def _opt_float(args: Mapping[str, Any], key: str, default: float) -> float:
     return numeric
 
 
+class _MemoryWriteCommonKwargs(TypedDict):
+    scope: str | None
+    confidence: float
+    importance: float
+    trust_level: str
+    source_event_ids: list[str] | None
+    valid_from: str | None
+    expires_at: str | None
+    valid_to: str | None
+
+
+def _memory_write_common_kwargs(args: Mapping[str, Any]) -> _MemoryWriteCommonKwargs:
+    return {
+        "scope": _opt_str(args, "scope"),
+        "confidence": _opt_float(args, "confidence", 0.7),
+        "importance": _opt_float(args, "importance", 0.5),
+        "trust_level": _opt_str_default(args, "trust_level", "agent"),
+        "source_event_ids": _opt_str_list(args, "source_event_ids"),
+        "valid_from": _opt_str(args, "valid_from"),
+        "expires_at": _opt_str(args, "expires_at"),
+        "valid_to": _opt_str(args, "valid_to"),
+    }
+
+
 def _dispatch(tools: MemoryTools, op: str, args: Mapping[str, Any]) -> dict[str, Any]:
     if op == "recall":
         _check_allowed_keys(args, _RECALL_KEYS, op)
@@ -236,16 +337,9 @@ def _dispatch(tools: MemoryTools, op: str, args: Mapping[str, Any]) -> dict[str,
         return tools.remember(
             content=_req_str(args, "content"),
             memory_type=_req_str(args, "type"),
-            scope=_opt_str(args, "scope"),
             key=_opt_str(args, "key"),
-            confidence=_opt_float(args, "confidence", 0.7),
-            importance=_opt_float(args, "importance", 0.5),
-            trust_level=_opt_str_default(args, "trust_level", "agent"),
             supersedes=_opt_str(args, "supersedes"),
-            source_event_ids=_opt_str_list(args, "source_event_ids"),
-            valid_from=_opt_str(args, "valid_from"),
-            expires_at=_opt_str(args, "expires_at"),
-            valid_to=_opt_str(args, "valid_to"),
+            **_memory_write_common_kwargs(args),
         )
     if op == "cite":
         _check_allowed_keys(args, _CITE_KEYS, op)
@@ -254,6 +348,8 @@ def _dispatch(tools: MemoryTools, op: str, args: Mapping[str, Any]) -> dict[str,
             memory_ids=_opt_str_list(args, "memory_ids"),
             context_event_ids=_opt_str_list(args, "context_event_ids"),
             answer_event_id=_opt_str(args, "answer_event_id"),
+            answer_source_key=_opt_str(args, "answer_source_key"),
+            from_hook=_opt_bool(args, "from_hook", False),
         )
     if op == "review":
         _check_allowed_keys(args, _REVIEW_KEYS, op)
@@ -262,6 +358,26 @@ def _dispatch(tools: MemoryTools, op: str, args: Mapping[str, Any]) -> dict[str,
             memory_id=_req_str(args, "memory_id"),
             reason=_req_str(args, "reason"),
             related_memory_id=_opt_str(args, "related_memory_id"),
+        )
+    if op == "relate":
+        _check_allowed_keys(args, _RELATE_KEYS, op)
+        return tools.relate(
+            subject=_req_str(args, "subject"),
+            predicate=_req_str(args, "predicate"),
+            object=_req_str(args, "object"),
+            subject_type=_opt_str(args, "subject_type"),
+            object_type=_opt_str(args, "object_type"),
+            content=_opt_str(args, "content"),
+            **_memory_write_common_kwargs(args),
+        )
+    if op == "graph":
+        _check_allowed_keys(args, _GRAPH_KEYS, op)
+        return tools.graph(
+            entity=_req_str(args, "entity"),
+            hops=_opt_int(args, "hops", 1),
+            scopes=_opt_str_list(args, "scopes"),
+            limit=_opt_int(args, "limit", DEFAULT_GRAPH_LIMIT),
+            types=_opt_str_list(args, "types"),
         )
     if op == "sources":
         _check_allowed_keys(args, _SOURCES_KEYS, op)
@@ -283,7 +399,122 @@ def _dispatch(tools: MemoryTools, op: str, args: Mapping[str, Any]) -> dict[str,
             max_chars=_opt_int(args, "max_chars", ranking.SESSION_START_DEFAULT_MAX_CHARS),
             types=_opt_str_list(args, "types"),
         )
+    if op == "memory_search":
+        _check_allowed_keys(args, _MEMORY_SEARCH_KEYS, op)
+        return tools.memory_search(
+            query=_opt_str_default(args, "query", ""),
+            scopes=_opt_str_list(args, "scopes"),
+            types=_opt_str_list(args, "types"),
+            limit=_opt_int(args, "limit", ranking.OMNI_DEFAULT_LIMIT),
+            include_events=_opt_bool(args, "include_events", True),
+            include_graph=_opt_bool(args, "include_graph", True),
+            include_tools=_opt_bool(args, "include_tools", False),
+            since=_opt_str(args, "since"),
+            max_chars=_opt_int(args, "max_chars", ranking.OMNI_DEFAULT_MAX_CHARS),
+        )
+    if op == "prompt_context":
+        _check_allowed_keys(args, _PROMPT_CONTEXT_KEYS, op)
+        return tools.prompt_context(
+            query=_req_str(args, "query"),
+            scopes=_opt_str_list(args, "scopes"),
+            types=_opt_str_list(args, "types"),
+            exclude_memory_ids=_opt_str_list(args, "exclude_memory_ids"),
+            min_score=_opt_float(args, "min_score", ranking.PROMPT_AUTO_DEFAULT_MIN_SCORE),
+            max_items=_opt_int(args, "max_items", ranking.PROMPT_AUTO_DEFAULT_MAX_ITEMS),
+            max_chars=_opt_int(args, "max_chars", ranking.PROMPT_AUTO_DEFAULT_MAX_CHARS),
+        )
+    if op == "memory_inspect":
+        _check_allowed_keys(args, _MEMORY_INSPECT_KEYS, op)
+        return tools.memory_inspect(
+            memory_id=_opt_str(args, "memory_id"),
+            event_id=_opt_str(args, "event_id"),
+            session_id=_opt_str(args, "session_id"),
+            entity=_opt_str(args, "entity"),
+            status=_opt_bool(args, "status", False),
+            scopes=_opt_str_list(args, "scopes"),
+            include_tools=_opt_bool(args, "include_tools", False),
+            before=_opt_int(args, "before", ranking.EVENT_NEIGHBORS_DEFAULT_BEFORE),
+            after=_opt_int(args, "after", ranking.EVENT_NEIGHBORS_DEFAULT_AFTER),
+            first=_opt_int(args, "first", ranking.SESSION_EDGES_DEFAULT_FIRST),
+            last=_opt_int(args, "last", ranking.SESSION_EDGES_DEFAULT_LAST),
+            hops=_opt_int(args, "hops", 1),
+            limit=_opt_int(args, "limit", DEFAULT_GRAPH_LIMIT),
+            types=_opt_str_list(args, "types"),
+            max_events=_opt_int(args, "max_events", ranking.SOURCES_DEFAULT_MAX_EVENTS),
+            max_chars=_opt_int(args, "max_chars", ranking.EVENT_CONTEXT_DEFAULT_MAX_CHARS),
+        )
+    if op == "memory_write":
+        _check_allowed_keys(args, _MEMORY_WRITE_KEYS, op)
+        raw_items = args.get("items")
+        validated_items: list[dict[str, Any]] | None = None
+        if raw_items is not None:
+            if not isinstance(raw_items, list):
+                raise _BridgeArgError("items must be an array of objects")
+            validated_items = [
+                _validate_memory_write_item(item, idx) for idx, item in enumerate(raw_items)
+            ]
+        relation = _opt_relation(args, "relation", "relation")
+        return tools.memory_write(
+            content=_opt_str(args, "content"),
+            memory_type=_opt_str_default(args, "type", "fact"),
+            relation=relation,
+            key=_opt_str(args, "key"),
+            supersedes=_opt_str(args, "supersedes"),
+            items=validated_items,
+            **_memory_write_common_kwargs(args),
+        )
     raise _UnknownOpError(f"unsupported op: {op}")
+
+
+def _opt_relation(args: Mapping[str, Any], key: str, label: str) -> dict[str, Any] | None:
+    value = args.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise _BridgeArgError(f"{label} must be an object or null")
+    _check_allowed_keys(value, _RELATION_KEYS, label)
+    out: dict[str, Any] = {
+        "subject": _req_str(value, "subject"),
+        "predicate": _req_str(value, "predicate"),
+        "object": _req_str(value, "object"),
+    }
+    subject_type = _opt_str(value, "subject_type")
+    object_type = _opt_str(value, "object_type")
+    if subject_type is not None:
+        out["subject_type"] = subject_type
+    if object_type is not None:
+        out["object_type"] = object_type
+    return out
+
+
+def _validate_memory_write_item(item: Any, idx: int) -> dict[str, Any]:
+    label = f"items[{idx}]"
+    if not isinstance(item, Mapping):
+        raise _BridgeArgError(f"{label} must be an object")
+    _check_allowed_keys(item, _MEMORY_WRITE_ITEM_KEYS, label)
+    cleaned: dict[str, Any] = {}
+    if "content" in item:
+        cleaned["content"] = _opt_str(item, "content")
+    if "type" in item and item["type"] is not None:
+        cleaned["type"] = _opt_str_default(item, "type", "fact")
+    if "key" in item:
+        cleaned["key"] = _opt_str(item, "key")
+    if "supersedes" in item:
+        cleaned["supersedes"] = _opt_str(item, "supersedes")
+    if "relation" in item:
+        cleaned["relation"] = _opt_relation(item, "relation", f"{label}.relation")
+    for k in ("scope", "valid_from", "expires_at", "valid_to"):
+        if k in item:
+            cleaned[k] = _opt_str(item, k)
+    if "trust_level" in item and item["trust_level"] is not None:
+        cleaned["trust_level"] = _opt_str_default(item, "trust_level", "agent")
+    if "confidence" in item and item["confidence"] is not None:
+        cleaned["confidence"] = _opt_float(item, "confidence", 0.7)
+    if "importance" in item and item["importance"] is not None:
+        cleaned["importance"] = _opt_float(item, "importance", 0.5)
+    if "source_event_ids" in item:
+        cleaned["source_event_ids"] = _opt_str_list(item, "source_event_ids")
+    return cleaned
 
 
 def _error_response(req_id: Any, code: str, message: str) -> dict[str, Any]:
@@ -300,14 +531,17 @@ class BridgeServer:
         *,
         cache_size: int = DEFAULT_CACHE_SIZE,
         stderr: TextIO | None = None,
+        extractor: ExtractionQueue | None = None,
     ) -> None:
         self.cfg = cfg
         self.agent_id = resolve_bridge_agent(agent_id)
         self.cache_size = max(1, cache_size)
         self._stderr = stderr
         self._cache: OrderedDict[tuple[str, str | None, str | None], MemoryTools] = OrderedDict()
+        self._extractor = extractor or ExtractionQueue(cfg, self.agent_id, stderr=stderr)
 
     def close(self) -> None:
+        self._extractor.close()
         while self._cache:
             _, tools = self._cache.popitem(last=False)
             with contextlib.suppress(Exception):
@@ -382,8 +616,42 @@ class BridgeServer:
             return _error_response(req_id, "unknown_op", f"unsupported op: {op}")
 
         try:
-            tools = self._tools_for(hsid, project_val, cwd_val)
-            result = _dispatch(tools, op, args)
+            if op == "extract_turn":
+                _check_allowed_keys(args, _EXTRACT_TURN_KEYS, op)
+                user_text = _req_str(args, "user_text")
+                queued = self._extractor.enqueue(
+                    ExtractJob(
+                        kind="extract_turn",
+                        harness_session_id=hsid,
+                        project=project_val,
+                        cwd=cwd_val,
+                        text=user_text,
+                        assistant_text=_opt_str(args, "assistant_text"),
+                        source_key=_opt_str(args, "source_key"),
+                        scope=_opt_str(args, "scope"),
+                        force=_opt_bool(args, "force", False),
+                    )
+                )
+                result: dict[str, Any] = {"accepted": True, "queued": queued, "op": op}
+            elif op == "checkpoint_compact":
+                _check_allowed_keys(args, _CHECKPOINT_COMPACT_KEYS, op)
+                summary = _req_str(args, "summary")
+                queued = self._extractor.enqueue(
+                    ExtractJob(
+                        kind="checkpoint_compact",
+                        harness_session_id=hsid,
+                        project=project_val,
+                        cwd=cwd_val,
+                        text=summary,
+                        source_key=_opt_str(args, "source_key"),
+                        scope=_opt_str(args, "scope"),
+                        force=_opt_bool(args, "force", False),
+                    )
+                )
+                result = {"accepted": True, "queued": queued, "op": op}
+            else:
+                tools = self._tools_for(hsid, project_val, cwd_val)
+                result = _dispatch(tools, op, args)
         except _BridgeArgError as exc:
             return _error_response(req_id, "invalid_args", str(exc))
         except _UnknownOpError as exc:
