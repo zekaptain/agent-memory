@@ -14,8 +14,7 @@ from agent_memory import model_call
 from agent_memory.bridge import BridgeServer, run_context
 from agent_memory.capture.extract import ExtractJob, extract_and_store
 from agent_memory.cli import main as cli_main
-from agent_memory.config import Config
-from agent_memory.db import MemoryServer, initialize_home
+from agent_memory.db import MemoryServer
 from agent_memory.mcp_server import ranking
 from agent_memory.mcp_server.tools import MemoryTools, ToolError
 from agent_memory.scopes import (
@@ -25,14 +24,11 @@ from agent_memory.scopes import (
     normalize_stack_scope,
     scope_where_sql,
 )
-from agent_memory.smoke import free_port
 
 
 @pytest.fixture
-def fresh_cfg(tmp_path: Path):
-    cfg = Config(home=tmp_path / "home", port=free_port())
-    initialize_home(cfg)
-    server = MemoryServer(cfg)
+def fresh_cfg(cfg):
+    server = MemoryServer(cfg, export_interval_hours=0)
     server.start()
     try:
         yield cfg
@@ -66,6 +62,77 @@ def test_scope_where_sql():
         scope_where_sql(["global", "corvus", STACK_SCOPE_WILDCARD], alias="r")
         == "(r.scope IN ('global', 'corvus') OR r.scope LIKE 'stack:%')"
     )
+    # Concrete stack:* entries are subsumed when stack:* wildcard is also present.
+    assert (
+        scope_where_sql(["global", "stack:python", STACK_SCOPE_WILDCARD])
+        == "(m.scope IN ('global') OR m.scope LIKE 'stack:%')"
+    )
+    assert scope_where_sql(["stack:python", STACK_SCOPE_WILDCARD]) == "m.scope LIKE 'stack:%'"
+
+
+def test_detect_workspace_stacks_truncated_package_json_and_large_dir(tmp_path: Path):
+    # >16 KiB package.json still detects JS/TS/React/Bun deps via bounded fallback.
+    big_pkg = tmp_path / "big-js"
+    big_pkg.mkdir()
+    padding = ", ".join(f'"pad-{i}": "1.0.0"' for i in range(900))
+    (big_pkg / "package.json").write_text(
+        '{"name": "big", "packageManager": "bun@1.2.0", '
+        '"dependencies": {"react": "^19.0.0", "typescript": "^5.0.0", ' + padding + "}}",
+        encoding="utf-8",
+    )
+    assert detect_workspace_stacks(big_pkg) == [
+        "stack:bun",
+        "stack:frontend",
+        "stack:javascript",
+        "stack:react",
+        "stack:typescript",
+    ]
+
+    # Directory with >64 entries (scandir truncation) still finds manifests and .git.
+    crowded = tmp_path / "crowded"
+    crowded.mkdir()
+    for i in range(80):
+        (crowded / f"file_{i:03d}.txt").write_text("x", encoding="utf-8")
+    (crowded / "Cargo.toml").write_text('[package]\nname = "c"\n', encoding="utf-8")
+    assert detect_workspace_stacks(crowded) == ["stack:rust"]
+
+
+def test_persistent_tools_picks_up_new_manifest_and_normalizes_read_scopes(
+    fresh_cfg, tmp_path: Path
+):
+    ws = tmp_path / "evolving-ws"
+    ws.mkdir()
+    tools = MemoryTools(
+        fresh_cfg, "oh-my-pi", harness_session_id="evolve-1", project="evo", cwd=str(ws)
+    )
+    try:
+        tools.remember(
+            "Always run uv run pytest in Python workspaces",
+            "fact",
+            scope="stack:python",
+            trust_level="user",
+            importance=0.9,
+        )
+        # Initially empty workspace -> no detected stacks.
+        ctx1 = tools.session_context()
+        assert ctx1["detected_stacks"] == []
+        assert [i["scope"] for i in ctx1["items"]] == []
+
+        # Create pyproject.toml mid-session -> persistent MemoryTools observes it immediately.
+        (ws / "pyproject.toml").write_text('[project]\nname = "evo"\n', encoding="utf-8")
+        ctx2 = tools.session_context()
+        assert ctx2["detected_stacks"] == ["stack:python"]
+        assert [i["scope"] for i in ctx2["items"]] == ["stack:python"]
+
+        # Explicit case-insensitive read scope normalizes to stack:python.
+        found = tools.memory_search("pytest", scopes=["stack:Python"])
+        assert [m["scope"] for m in found["memories"]] == ["stack:python"]
+
+        # Passing both scopes and workspace_stacks raises ToolError instead of ignoring one.
+        with pytest.raises(ToolError, match="cannot specify both scopes and workspace_stacks"):
+            tools.session_context(scopes=["global"], workspace_stacks=["python"])
+    finally:
+        tools.close()
 
 
 def test_detect_workspace_stacks_python_manifests_and_deps(tmp_path: Path):
@@ -528,9 +595,9 @@ class _StubLocalServer:
         )
 
 
-def test_extract_normalizes_stack_scope_and_handles_invalid_stack_scope(fresh_cfg, tmp_path: Path):
+def test_extract_normalizes_stack_scope_and_handles_invalid_stack_scope(live_cfg, tmp_path: Path):
     tools = MemoryTools(
-        fresh_cfg,
+        live_cfg,
         "oh-my-pi",
         harness_session_id="extract-stack-1",
         project="proj-a",

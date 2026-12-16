@@ -6,11 +6,12 @@ import json
 import os
 import re
 import tomllib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .db import sql_literal
+from .db import sql_in_list, sql_literal
 
 STACK_SCOPE_PREFIX = "stack:"
 STACK_SCOPE_WILDCARD = "stack:*"
@@ -21,6 +22,8 @@ _QUOTED_REQ_RE = re.compile(
     r"""['"]([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?(?:\s*(?:==|>=|<=|!=|~=|>|<|;).*)?['"]"""
 )
 _PEP503_SEP_RE = re.compile(r"[-_.]+")
+_JS_QUOTED_KEY_RE = re.compile(r'"([@A-Za-z0-9_./-]+)"\s*:')
+_JS_PACKAGE_MANAGER_RE = re.compile(r'"packageManager"\s*:\s*"([^"]+)"')
 
 _MAX_MANIFEST_BYTES = 16 * 1024
 _MAX_SCAN_ENTRIES = 64
@@ -46,6 +49,7 @@ _ALL_MANIFEST_NAMES: tuple[str, ...] = (
     "go.mod",
     *_DOCKER_MANIFESTS,
 )
+_ALL_MANIFEST_SET: frozenset[str] = frozenset(_ALL_MANIFEST_NAMES)
 
 _PYTHON_DEP_STACKS: dict[str, tuple[str, ...]] = {
     "marimo": ("stack:marimo", "stack:data-science"),
@@ -93,6 +97,16 @@ _EXT_FALLBACK_STACKS: dict[str, str] = {
     ".go": "stack:go",
 }
 
+_JUPYTER_STACKS: tuple[str, ...] = ("stack:jupyter", "stack:data-science", "stack:python")
+
+
+@dataclass(frozen=True)
+class _DirScan:
+    manifests: frozenset[str]
+    suffixes: frozenset[str]
+    has_git: bool
+    truncated: bool
+
 
 def is_stack_scope(scope: str) -> bool:
     """Return True when `scope` is a concrete `stack:<name>` scope (excluding `stack:*`)."""
@@ -117,20 +131,41 @@ def normalize_stack_scope(raw: str) -> str:
     return f"{STACK_SCOPE_PREFIX}{name}"
 
 
-def _in_list(values: Sequence[str]) -> str:
-    return ", ".join(sql_literal(v) for v in values)
+def normalize_scope(raw: str, *, allow_wildcard: bool = False) -> str:
+    """Normalize a scope string: canonicalize `stack:<name>`, leave non-stack scopes stripped."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    if lowered.startswith(STACK_SCOPE_PREFIX):
+        if allow_wildcard and lowered == STACK_SCOPE_WILDCARD:
+            return STACK_SCOPE_WILDCARD
+        return normalize_stack_scope(cleaned)
+    return cleaned
+
+
+def stack_scope_like_sql(alias: str = "m") -> str:
+    """Return the SQL LIKE predicate matching all concrete `stack:<name>` scopes."""
+    return f"{alias}.scope LIKE {sql_literal(STACK_SCOPE_PREFIX + '%')}"
 
 
 def scope_where_sql(scopes: Sequence[str], alias: str = "m") -> str:
     """Build a SQL WHERE predicate matching exact scopes, `stack:*`, or `*`."""
     if "*" in scopes:
         return "TRUE"
-    exact = [s for s in scopes if s and s != STACK_SCOPE_WILDCARD]
+    has_stack_wildcard = STACK_SCOPE_WILDCARD in scopes
+    exact = list(
+        dict.fromkeys(
+            s
+            for s in scopes
+            if s and s != STACK_SCOPE_WILDCARD and not (has_stack_wildcard and is_stack_scope(s))
+        )
+    )
     clauses: list[str] = []
     if exact:
-        clauses.append(f"{alias}.scope IN ({_in_list(exact)})")
-    if STACK_SCOPE_WILDCARD in scopes:
-        clauses.append(f"{alias}.scope LIKE 'stack:%'")
+        clauses.append(f"{alias}.scope IN ({sql_in_list(exact)})")
+    if has_stack_wildcard:
+        clauses.append(stack_scope_like_sql(alias))
     if not clauses:
         return "FALSE"
     return "(" + " OR ".join(clauses) + ")" if len(clauses) > 1 else clauses[0]
@@ -159,33 +194,61 @@ def _safe_exists(path: Path) -> bool:
         return False
 
 
-def _present_manifests(directory: Path) -> set[str]:
-    return {name for name in _ALL_MANIFEST_NAMES if _safe_is_file(directory / name)}
-
-
-def _scan_file_suffixes(directory: Path) -> set[str]:
-    """Bounded shallow scan returning lowercase file suffixes in `directory`."""
+def _scan_dir(directory: Path) -> _DirScan | None:
+    """Bounded single-pass directory scan for manifests, file suffixes, and `.git`."""
+    manifests: set[str] = set()
     suffixes: set[str] = set()
+    has_git = False
+    truncated = False
     try:
         with os.scandir(directory) as it:
             for idx, entry in enumerate(it):
                 if idx >= _MAX_SCAN_ENTRIES:
+                    truncated = True
                     break
+                name = entry.name
+                if name == ".git":
+                    has_git = True
+                if name in _ALL_MANIFEST_SET:
+                    try:
+                        if entry.is_file():
+                            manifests.add(name)
+                    except OSError:
+                        pass
                 try:
                     if entry.is_dir(follow_symlinks=False):
                         continue
                 except OSError:
                     continue
-                _, ext = os.path.splitext(entry.name)
+                _, ext = os.path.splitext(name)
                 if ext:
                     suffixes.add(ext.lower())
     except OSError:
-        return set()
-    return suffixes
+        return None
+    return _DirScan(
+        manifests=frozenset(manifests),
+        suffixes=frozenset(suffixes),
+        has_git=has_git,
+        truncated=truncated,
+    )
 
 
 def _norm_py_pkg(name: str) -> str:
     return _PEP503_SEP_RE.sub("-", name.strip()).lower()
+
+
+def _iter_non_comment_lines(text: str) -> Iterator[str]:
+    for line in text.splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if cleaned:
+            yield cleaned
+
+
+def _mapping_pkg_names(section: Any) -> Iterator[str]:
+    if isinstance(section, Mapping):
+        for key in section:
+            if isinstance(key, str):
+                yield _norm_py_pkg(key)
 
 
 def _extract_req_names(items: Iterable[Any]) -> list[str]:
@@ -205,11 +268,8 @@ def _python_deps_from_pyproject(text: str) -> set[str]:
         data = tomllib.loads(text)
     except (tomllib.TOMLDecodeError, ValueError):
         # Truncated or malformed TOML: fall back to quoted requirement tokens on non-comment lines.
-        for line in text.splitlines():
-            stripped = line.split("#", 1)[0].strip()
-            if not stripped:
-                continue
-            for token in _QUOTED_REQ_RE.findall(stripped):
+        for line in _iter_non_comment_lines(text):
+            for token in _QUOTED_REQ_RE.findall(line):
                 deps.add(_norm_py_pkg(token))
         return deps
 
@@ -238,16 +298,12 @@ def _python_deps_from_pyproject(text: str) -> set[str]:
         poetry = tool.get("poetry")
         if isinstance(poetry, Mapping):
             for section in ("dependencies", "dev-dependencies"):
-                sec_map = poetry.get(section)
-                if isinstance(sec_map, Mapping):
-                    deps.update(_norm_py_pkg(k) for k in sec_map if isinstance(k, str))
+                deps.update(_mapping_pkg_names(poetry.get(section)))
             groups = poetry.get("group")
             if isinstance(groups, Mapping):
                 for grp in groups.values():
                     if isinstance(grp, Mapping):
-                        gdeps = grp.get("dependencies")
-                        if isinstance(gdeps, Mapping):
-                            deps.update(_norm_py_pkg(k) for k in gdeps if isinstance(k, str))
+                        deps.update(_mapping_pkg_names(grp.get("dependencies")))
         uv_cfg = tool.get("uv")
         if isinstance(uv_cfg, Mapping):
             uv_dev = uv_cfg.get("dev-dependencies")
@@ -259,45 +315,48 @@ def _python_deps_from_pyproject(text: str) -> set[str]:
 
 def _python_deps_from_requirements(text: str) -> set[str]:
     deps: set[str] = set()
-    for line in text.splitlines():
-        cleaned = line.split("#", 1)[0].strip()
-        if not cleaned or cleaned.startswith("-"):
+    for line in _iter_non_comment_lines(text):
+        if line.startswith("-"):
             continue
-        match = _REQ_NAME_RE.match(cleaned)
+        match = _REQ_NAME_RE.match(line)
         if match:
             deps.add(_norm_py_pkg(match.group(1)))
     return deps
 
 
 def _python_deps_from_pipfile(text: str) -> set[str]:
-    deps: set[str] = set()
     try:
         data = tomllib.loads(text)
     except (tomllib.TOMLDecodeError, ValueError):
         return _python_deps_from_requirements(text)
+    deps: set[str] = set()
     if isinstance(data, Mapping):
         for section in ("packages", "dev-packages"):
-            sec = data.get(section)
-            if isinstance(sec, Mapping):
-                deps.update(_norm_py_pkg(k) for k in sec if isinstance(k, str))
+            deps.update(_mapping_pkg_names(data.get(section)))
     return deps
 
 
 def _python_deps_from_setup(text: str) -> set[str]:
     deps: set[str] = set()
-    for line in text.splitlines():
-        cleaned = line.split("#", 1)[0].strip()
-        if not cleaned:
-            continue
-        for token in _QUOTED_REQ_RE.findall(cleaned):
+    for line in _iter_non_comment_lines(text):
+        for token in _QUOTED_REQ_RE.findall(line):
             deps.add(_norm_py_pkg(token))
-        match = _REQ_NAME_RE.match(cleaned)
-        if match and "=" not in cleaned.split(match.group(1), 1)[0]:
+        match = _REQ_NAME_RE.match(line)
+        if match and "=" not in line.split(match.group(1), 1)[0]:
             # Handles indented bare requirement lines inside setup.cfg install_requires.
-            rest = cleaned[match.end() :].lstrip()
+            rest = line[match.end() :].lstrip()
             if not rest or rest[0] in "[<>=!~;":
                 deps.add(_norm_py_pkg(match.group(1)))
     return deps
+
+
+_PYTHON_MANIFEST_PARSERS: tuple[tuple[str, Callable[[str], set[str]]], ...] = (
+    ("pyproject.toml", _python_deps_from_pyproject),
+    ("requirements.txt", _python_deps_from_requirements),
+    ("Pipfile", _python_deps_from_pipfile),
+    ("setup.cfg", _python_deps_from_setup),
+    ("setup.py", _python_deps_from_setup),
+)
 
 
 def _add_python_dep_stacks(deps: Iterable[str], stacks: set[str]) -> None:
@@ -307,6 +366,15 @@ def _add_python_dep_stacks(deps: Iterable[str], stacks: set[str]) -> None:
             stacks.update(mapped)
 
 
+def _add_js_dep_stacks(dep_names: Iterable[str], stacks: set[str]) -> None:
+    for dep in dep_names:
+        mapped = _JS_DEP_STACKS.get(dep)
+        if mapped:
+            stacks.update(mapped)
+        elif dep.startswith("@tailwindcss/"):
+            stacks.add("stack:frontend")
+
+
 def _add_package_json_stacks(path: Path, stacks: set[str]) -> None:
     text = _read_bounded(path)
     if not text:
@@ -314,6 +382,14 @@ def _add_package_json_stacks(path: Path, stacks: set[str]) -> None:
     try:
         data = json.loads(text)
     except (ValueError, TypeError):
+        # Truncated (>16 KiB) or malformed JSON: fall back to quoted keys & packageManager.
+        pm_match = _JS_PACKAGE_MANAGER_RE.search(text)
+        if pm_match and pm_match.group(1).strip().lower().startswith("bun"):
+            stacks.add("stack:bun")
+        _add_js_dep_stacks(
+            (token.strip().lower() for token in _JS_QUOTED_KEY_RE.findall(text)),
+            stacks,
+        )
         return
     if not isinstance(data, Mapping):
         return
@@ -330,30 +406,16 @@ def _add_package_json_stacks(path: Path, stacks: set[str]) -> None:
                 if isinstance(key, str):
                     dep_names.add(key.strip().lower())
 
-    for dep in dep_names:
-        mapped = _JS_DEP_STACKS.get(dep)
-        if mapped:
-            stacks.update(mapped)
-        elif dep.startswith("@tailwindcss/"):
-            stacks.add("stack:frontend")
+    _add_js_dep_stacks(dep_names, stacks)
 
 
 def _detect_from_manifests(directory: Path, manifests: set[str], stacks: set[str]) -> None:
     if any(m in manifests for m in _PYTHON_MANIFESTS):
         stacks.add("stack:python")
         py_deps: set[str] = set()
-        if "pyproject.toml" in manifests:
-            py_deps.update(_python_deps_from_pyproject(_read_bounded(directory / "pyproject.toml")))
-        if "requirements.txt" in manifests:
-            py_deps.update(
-                _python_deps_from_requirements(_read_bounded(directory / "requirements.txt"))
-            )
-        if "Pipfile" in manifests:
-            py_deps.update(_python_deps_from_pipfile(_read_bounded(directory / "Pipfile")))
-        if "setup.cfg" in manifests:
-            py_deps.update(_python_deps_from_setup(_read_bounded(directory / "setup.cfg")))
-        if "setup.py" in manifests:
-            py_deps.update(_python_deps_from_setup(_read_bounded(directory / "setup.py")))
+        for filename, parser in _PYTHON_MANIFEST_PARSERS:
+            if filename in manifests:
+                py_deps.update(parser(_read_bounded(directory / filename)))
         _add_python_dep_stacks(py_deps, stacks)
 
     if "tsconfig.json" in manifests:
@@ -382,40 +444,46 @@ def detect_workspace_stacks(cwd: str | Path | None) -> list[str]:
     if not raw:
         return []
     start = Path(raw)
-    try:
-        if not start.is_dir():
-            return []
-    except OSError:
+    start_scan = _scan_dir(start)
+    if start_scan is None:
         return []
 
     stacks: set[str] = set()
-    cwd_suffixes = _scan_file_suffixes(start)
-    if ".ipynb" in cwd_suffixes:
-        stacks.update(("stack:jupyter", "stack:data-science", "stack:python"))
+    if ".ipynb" in start_scan.suffixes:
+        stacks.update(_JUPYTER_STACKS)
 
     matched_dir: Path | None = None
     matched_manifests: set[str] = set()
+    matched_suffixes: frozenset[str] = frozenset()
     current = start
     for depth in range(_MAX_WALK_UP + 1):
-        manifests = _present_manifests(current)
+        scan = start_scan if depth == 0 else _scan_dir(current)
+        if scan is None:
+            break
+        manifests = set(scan.manifests)
+        if scan.truncated:
+            for name in _ALL_MANIFEST_NAMES:
+                if name not in manifests and _safe_is_file(current / name):
+                    manifests.add(name)
         if manifests:
             matched_dir = current
             matched_manifests = manifests
-            break
-        if _safe_exists(current / ".git"):
+            matched_suffixes = scan.suffixes
             break
         parent = current.parent
         if parent == current or depth >= _MAX_WALK_UP:
+            break
+        if scan.has_git or (scan.truncated and _safe_exists(current / ".git")):
             break
         current = parent
 
     if matched_dir is not None:
         _detect_from_manifests(matched_dir, matched_manifests, stacks)
-        if matched_dir != start and ".ipynb" in _scan_file_suffixes(matched_dir):
-            stacks.update(("stack:jupyter", "stack:data-science", "stack:python"))
+        if matched_dir != start and ".ipynb" in matched_suffixes:
+            stacks.update(_JUPYTER_STACKS)
     else:
         for ext, stack in _EXT_FALLBACK_STACKS.items():
-            if ext in cwd_suffixes:
+            if ext in start_scan.suffixes:
                 stacks.add(stack)
 
     return sorted(stacks)

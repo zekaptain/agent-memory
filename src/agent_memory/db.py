@@ -12,7 +12,7 @@ import secrets
 import shutil
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
@@ -82,6 +82,11 @@ class AgentMemoryError(Exception):
 def sql_literal(value: str) -> str:
     """Quote a trusted value (path, URI, token) as a SQL string literal."""
     return "'" + value.replace("'", "''") + "'"
+
+
+def sql_in_list(values: Iterable[str]) -> str:
+    """Quote a sequence of string values as a comma-separated SQL IN list."""
+    return ", ".join(sql_literal(v) for v in values)
 
 
 def new_token() -> str:

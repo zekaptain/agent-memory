@@ -25,7 +25,7 @@ from .. import endpoints, model_call
 from ..admission import exact_values
 from ..config import Config
 from ..mcp_server.tools import MemoryTools
-from ..scopes import STACK_SCOPE_PREFIX, normalize_stack_scope
+from ..scopes import normalize_scope
 from . import ids
 from .session import Observed
 
@@ -248,23 +248,15 @@ def resolve_local_server(
 
 
 def _normalize_extracted_scope(raw_scope: Any, fallback: str | None) -> str | None:
-    candidate = raw_scope.strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
-    if candidate is not None:
-        if candidate.lower().startswith(STACK_SCOPE_PREFIX):
-            try:
-                return normalize_stack_scope(candidate)
-            except ValueError:
-                candidate = None
-        else:
-            return candidate
-    if fallback is not None:
-        fb = fallback.strip()
-        if fb.lower().startswith(STACK_SCOPE_PREFIX):
-            try:
-                return normalize_stack_scope(fb)
-            except ValueError:
-                return None
-        return fb or None
+    for candidate in (raw_scope, fallback):
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        try:
+            normalized = normalize_scope(candidate)
+        except ValueError:
+            continue
+        if normalized:
+            return normalized
     return None
 
 
