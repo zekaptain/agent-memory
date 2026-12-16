@@ -157,7 +157,7 @@ A curated statement that agents can recall, with a scope, a type, and a trust le
 _Avoid_: Note, knowledge, entry
 
 **Scope**:
-Where a memory applies: everywhere, or in one project.
+Where a memory applies: in one project (`<project>`), across workspaces matching a language, framework, or domain (`stack:<name>`, such as `stack:python` or `stack:typescript`), or everywhere (`global`, for stack-agnostic preferences).
 _Avoid_: Namespace, project (as a synonym)
 
 **Trust level**:

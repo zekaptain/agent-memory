@@ -114,7 +114,9 @@ _RELATE_KEYS = _MEMORY_WRITE_COMMON_KEYS | frozenset(
 _GRAPH_KEYS = frozenset({"entity", "hops", "scopes", "limit", "types"})
 _SOURCES_KEYS = frozenset({"memory_id", "scopes", "include_tools", "max_events", "max_chars"})
 _STATUS_KEYS: frozenset[str] = frozenset()
-_SESSION_CONTEXT_KEYS = frozenset({"scopes", "max_items", "max_chars", "types"})
+_SESSION_CONTEXT_KEYS = frozenset(
+    {"scopes", "max_items", "max_chars", "types", "workspace_stacks", "include_diagnostics"}
+)
 _MEMORY_SEARCH_KEYS = frozenset(
     {
         "query",
@@ -398,6 +400,8 @@ def _dispatch(tools: MemoryTools, op: str, args: Mapping[str, Any]) -> dict[str,
             max_items=_opt_int(args, "max_items", ranking.SESSION_START_DEFAULT_MAX_ITEMS),
             max_chars=_opt_int(args, "max_chars", ranking.SESSION_START_DEFAULT_MAX_CHARS),
             types=_opt_str_list(args, "types"),
+            workspace_stacks=_opt_str_list(args, "workspace_stacks"),
+            include_diagnostics=_opt_bool(args, "include_diagnostics", False),
         )
     if op == "memory_search":
         _check_allowed_keys(args, _MEMORY_SEARCH_KEYS, op)
@@ -704,6 +708,7 @@ def run_context(
     project: str | None = None,
     cwd: str | None = None,
     scopes: Sequence[str] | None = None,
+    workspace_stacks: Sequence[str] | None = None,
     max_items: int = ranking.SESSION_START_DEFAULT_MAX_ITEMS,
     max_chars: int = ranking.SESSION_START_DEFAULT_MAX_CHARS,
     agent_id: str = HUMAN_AGENT,
@@ -727,6 +732,7 @@ def run_context(
             scopes=scopes,
             max_items=max_items,
             max_chars=max_chars,
+            workspace_stacks=workspace_stacks,
         )
     finally:
         tools.close()
@@ -745,6 +751,7 @@ def run_context_hook(
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
     scopes: Sequence[str] | None = None,
+    workspace_stacks: Sequence[str] | None = None,
     max_items: int = ranking.SESSION_START_DEFAULT_MAX_ITEMS,
     max_chars: int = ranking.SESSION_START_DEFAULT_MAX_CHARS,
     agent_id: str = DROID_AGENT_ID,
@@ -806,6 +813,7 @@ def run_context_hook(
                 scopes=scopes,
                 max_items=max_items,
                 max_chars=query_max_chars,
+                workspace_stacks=workspace_stacks,
             )
             result_box.append(res)
         except Exception:

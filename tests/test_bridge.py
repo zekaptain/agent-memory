@@ -806,6 +806,8 @@ def test_mem_bridge_degrades_and_spools_when_server_down(down_cfg):
         "retrieval_id": None,
         "request_event_id": None,
         "strategy": "session_start_v1",
+        "scopes": by_id["sc1"]["result"]["scopes"],
+        "detected_stacks": by_id["sc1"]["result"]["detected_stacks"],
         "text": "",
         "items": [],
         "shown_count": 0,
@@ -813,6 +815,8 @@ def test_mem_bridge_degrades_and_spools_when_server_down(down_cfg):
         "char_count": 0,
         "max_chars": 500,
     }
+    assert "global" in by_id["sc1"]["result"]["scopes"]
+    assert isinstance(by_id["sc1"]["result"]["detected_stacks"], list)
 
     assert by_id["c1"]["ok"] is True
     assert by_id["c1"]["result"]["degraded"] is True

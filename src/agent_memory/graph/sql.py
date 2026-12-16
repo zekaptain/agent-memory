@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from ..db import sql_literal
+from ..scopes import scope_where_sql
 
 GRAPH_STRATEGY = "graph_hop_v1"
 LISTING_STRATEGY = "graph_relations_v1"
@@ -57,7 +58,7 @@ def _relations_cte(scopes: Sequence[str], types: Sequence[str] | None) -> str:
     return (
         f"rel AS (SELECT {_PROJECTION} "
         "FROM active_memories m JOIN memory_status ms USING (memory_id) "
-        f"WHERE m.scope IN ({_in_list(scopes)}) "
+        f"WHERE {scope_where_sql(scopes, 'm')} "
         f"AND json_extract(m.metadata::JSON, '$.graph') IS NOT NULL{type_filter})"
     )
 
