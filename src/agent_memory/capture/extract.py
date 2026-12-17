@@ -25,6 +25,7 @@ from .. import endpoints, model_call
 from ..admission import exact_values
 from ..config import Config
 from ..mcp_server.tools import MemoryTools
+from ..scopes import normalize_scope
 from . import ids
 from .session import Observed
 
@@ -117,7 +118,11 @@ _TURN_SYSTEM_PROMPT = (
     "ephemeral debugging output, or guesses. Copy exact commands, flags, file paths, ports, "
     "and identifiers verbatim from the text; never invent values not present in the text. "
     "Mark `standing` as `explicit_user` ONLY when the user explicitly states a rule, preference, "
-    "or instruction to remember; otherwise mark `inferred`."
+    "or instruction to remember; otherwise mark `inferred`. "
+    "Set `scope` to `null` (current project) for repo-specific facts or conventions, "
+    "`stack:<name>` (for example `stack:python`, `stack:marimo`, `stack:pytorch`, "
+    "`stack:typescript`, `stack:react`) for cross-project language/framework/domain rules, "
+    "and `global` ONLY for stack-agnostic user preferences."
 )
 
 _COMPACT_SYSTEM_PROMPT = (
@@ -125,7 +130,10 @@ _COMPACT_SYSTEM_PROMPT = (
     "compaction summary. Return JSON matching the schema with an `items` array (empty if none). "
     "Keep each item concise (1-2 sentences) and grounded verbatim in exact commands, paths, "
     "identifiers, and numbers present in the summary. Never invent details not in the summary. "
-    "Mark every item `standing`: `inferred`."
+    "Mark every item `standing`: `inferred`. "
+    "Set `scope` to `null` (current project) for repo-specific items, `stack:<name>` for "
+    "cross-project language/framework/domain rules, and `global` only for stack-agnostic "
+    "user preferences."
 )
 
 
@@ -237,6 +245,19 @@ def resolve_local_server(
 
     # OpenRouter or any unknown remote provider is unconditionally forbidden for auto-capture.
     return None, "forbidden_remote"
+
+
+def _normalize_extracted_scope(raw_scope: Any, fallback: str | None) -> str | None:
+    for candidate in (raw_scope, fallback):
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        try:
+            normalized = normalize_scope(candidate)
+        except ValueError:
+            continue
+        if normalized:
+            return normalized
+    return None
 
 
 def _clamp_unit(value: Any, default: float) -> float:
@@ -412,12 +433,7 @@ def extract_and_store(
 
         raw_key = entry.get("key")
         key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
-        raw_scope = entry.get("scope")
-        item_scope = (
-            raw_scope.strip()
-            if isinstance(raw_scope, str) and raw_scope.strip()
-            else (job.scope or None)
-        )
+        item_scope = _normalize_extracted_scope(entry.get("scope"), job.scope)
         importance = _clamp_unit(entry.get("importance"), default_importance)
         confidence = _clamp_unit(entry.get("confidence"), default_confidence)
 

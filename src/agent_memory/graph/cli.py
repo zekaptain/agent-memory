@@ -35,7 +35,9 @@ COMMAND = Observed("mem graph", "record", "mem_cli_v1")
 
 SCOPES = Annotated[
     list[str] | None,
-    typer.Option("--scope", help="Scope to read; repeatable. Default: global and --project."),
+    typer.Option(
+        "--scope", help="Scope to read; repeatable. Default: global, --project, and stack:*."
+    ),
 ]
 AGENT = Annotated[str, typer.Option(help="Agent recorded as the actor of these reads and writes.")]
 PROJECT = Annotated[

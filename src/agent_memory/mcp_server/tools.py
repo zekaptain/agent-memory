@@ -23,7 +23,7 @@ from ..capture.redact import Redactor
 from ..capture.session import LedgerSession, Observed, UnknownAgent, event_row
 from ..capture.spool import Spool
 from ..config import Config, ConfigError
-from ..db import AgentMemoryError, MemoryClient, retrying, sql_literal
+from ..db import AgentMemoryError, MemoryClient, retrying, sql_in_list, sql_literal
 from ..graph import (
     MAX_HOPS,
     EntityMerge,
@@ -43,6 +43,13 @@ from ..lifecycle import (
     validate_interval,
 )
 from ..quarantine import format_reason
+from ..scopes import (
+    STACK_SCOPE_WILDCARD,
+    detect_workspace_stacks,
+    is_stack_scope,
+    normalize_scope,
+    normalize_stack_scope,
+)
 from . import ranking
 from .recall import Recalled, Strategy, run_recall
 
@@ -162,9 +169,99 @@ class MemoryTools:
             redactions=content_count + payload_count,
         )
 
+    @staticmethod
+    def _scopes_allow_stacks(scopes: Sequence[str]) -> bool:
+        return (
+            "*" in scopes
+            or STACK_SCOPE_WILDCARD in scopes
+            or any(is_stack_scope(s) for s in scopes)
+        )
+
+    def _matched_stacks_for(self, resolved_scopes: Sequence[str]) -> frozenset[str]:
+        if not self._scopes_allow_stacks(resolved_scopes):
+            return frozenset()
+        return frozenset(detect_workspace_stacks(self.cwd))
+
+    def _resolve_workspace_stacks(
+        self,
+        workspace_stacks: Sequence[str] | None,
+        *,
+        detected_stacks: Sequence[str] | None = None,
+    ) -> list[str]:
+        if workspace_stacks is None:
+            return (
+                list(detected_stacks)
+                if detected_stacks is not None
+                else detect_workspace_stacks(self.cwd)
+            )
+        resolved: list[str] = []
+        seen: set[str] = set()
+        for raw in workspace_stacks:
+            try:
+                normalized = normalize_stack_scope(raw)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from None
+            if normalized not in seen:
+                seen.add(normalized)
+                resolved.append(normalized)
+        return resolved
+
+    def _normalize_explicit_read_scopes(self, scopes: Sequence[str] | None) -> list[str]:
+        if not scopes:
+            return []
+        normalized: list[str] = []
+        for raw in scopes:
+            try:
+                value = normalize_scope(raw, allow_wildcard=True)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from None
+            if value:
+                normalized.append(value)
+        return list(dict.fromkeys(normalized))
+
+    def _normalize_write_scope(self, scope: str | None) -> str:
+        if scope is not None:
+            try:
+                normalized = normalize_scope(scope)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from None
+            if normalized:
+                return self.redactor().text(normalized)[0]
+        return self.redactor().text(self.project or "global")[0]
+
+    def _session_scopes(
+        self,
+        scopes: Sequence[str] | None,
+        workspace_stacks: Sequence[str] | None = None,
+        *,
+        detected_stacks: Sequence[str] | None = None,
+    ) -> list[str]:
+        cleaned = self._normalize_explicit_read_scopes(scopes)
+        if cleaned and workspace_stacks is not None:
+            raise ToolError("cannot specify both scopes and workspace_stacks")
+        if cleaned:
+            values = cleaned
+        else:
+            resolved_stacks = self._resolve_workspace_stacks(
+                workspace_stacks, detected_stacks=detected_stacks
+            )
+            values = list(
+                dict.fromkeys(
+                    [*([self.project] if self.project else []), *resolved_stacks, "global"]
+                )
+            )
+        return [self.redactor().text(value)[0] for value in values]
+
     def _scopes(self, scopes: Sequence[str] | None) -> list[str]:
-        cleaned = [s for s in scopes if s] if scopes else []
-        values = cleaned or (["global", self.project] if self.project else ["global"])
+        cleaned = self._normalize_explicit_read_scopes(scopes)
+        if cleaned:
+            values = cleaned
+        else:
+            values = list(
+                dict.fromkeys(
+                    ["global", *([self.project] if self.project else []), STACK_SCOPE_WILDCARD]
+                )
+            )
         return [self.redactor().text(value)[0] for value in values]
 
     def _event_scopes(self, scopes: Sequence[str] | None) -> list[str]:
@@ -172,6 +269,25 @@ class MemoryTools:
         cleaned = [s for s in scopes if s] if scopes else []
         values = cleaned or ([self.project] if self.project else ["global"])
         return [self.redactor().text(value)[0] for value in values]
+
+    def _skipped_stack_diagnostics(
+        self,
+        resolved_scopes: Sequence[str],
+        types: Sequence[str] | None,
+    ) -> tuple[int, list[str]]:
+        """Aggregate count and distinct names of active stack:* scopes outside resolved_scopes."""
+        sql = ranking.skipped_stack_diagnostics_sql(resolved_scopes, types)
+        if sql is None:
+            return 0, []
+        try:
+            client = self._client_or_raise()
+            _, rows = client.query(sql)
+        except (AgentMemoryError, ConfigError, duckdb.Error):
+            self._reset()
+            return 0, []
+        skipped_stacks = [str(r[0]) for r in rows]
+        skipped_count = sum(int(r[1]) for r in rows)
+        return skipped_count, skipped_stacks
 
     # Tools
 
@@ -181,10 +297,15 @@ class MemoryTools:
         max_items: int = ranking.SESSION_START_DEFAULT_MAX_ITEMS,
         max_chars: int = ranking.SESSION_START_DEFAULT_MAX_CHARS,
         types: Sequence[str] | None = None,
+        workspace_stacks: Sequence[str] | None = None,
+        include_diagnostics: bool = False,
     ) -> dict[str, Any]:
         clamped_items = ranking.clamp_session_max_items(max_items)
         clamped_chars = ranking.clamp_session_max_chars(max_chars)
-        resolved_scopes = self._scopes(scopes)
+        detected_stacks = detect_workspace_stacks(self.cwd)
+        resolved_scopes = self._session_scopes(
+            scopes, workspace_stacks=workspace_stacks, detected_stacks=detected_stacks
+        )
         redacted_types = self.redactor().value(list(types) if types is not None else None)[0]
         strategy = ranking.SessionStart(
             scopes=resolved_scopes,
@@ -200,6 +321,8 @@ class MemoryTools:
                 "retrieval_id": None,
                 "request_event_id": None,
                 "strategy": ranking.SESSION_START_STRATEGY,
+                "scopes": resolved_scopes,
+                "detected_stacks": detected_stacks,
                 "text": "",
                 "items": [],
                 "shown_count": 0,
@@ -210,11 +333,13 @@ class MemoryTools:
         text, _ = ranking.format_session_context(
             got.items, max_items=clamped_items, max_chars=clamped_chars
         )
-        return {
+        out: dict[str, Any] = {
             "degraded": False,
             "retrieval_id": got.retrieval_id,
             "request_event_id": got.request_event_id,
             "strategy": got.strategy,
+            "scopes": resolved_scopes,
+            "detected_stacks": detected_stacks,
             "text": text,
             "items": got.items,
             "shown_count": len(got.items),
@@ -222,6 +347,13 @@ class MemoryTools:
             "char_count": len(text),
             "max_chars": clamped_chars,
         }
+        if include_diagnostics:
+            skipped_count, skipped_stacks = self._skipped_stack_diagnostics(
+                resolved_scopes, redacted_types
+            )
+            out["skipped_stack_count"] = skipped_count
+            out["skipped_stacks"] = skipped_stacks
+        return out
 
     def memory_search(
         self,
@@ -240,8 +372,10 @@ class MemoryTools:
         normalized = ranking.normalize_query(redacted_query)
         sig_terms = tuple(ranking._significant_terms(redacted_query))
         entity_norms = tuple(ranking.extract_entity_candidates(redacted_query))
-        mem_scopes = self._scopes(scopes)
+        has_query = bool(normalized or sig_terms)
+        mem_scopes = self._scopes(scopes) if has_query else self._session_scopes(scopes)
         ev_scopes = self._event_scopes(scopes)
+        matched_stacks = self._matched_stacks_for(mem_scopes) if has_query else frozenset()
         redacted_types = self.redactor().value(list(types) if types is not None else None)[0]
         since_dt = _ts(since)
         since_iso = since_dt.astimezone(UTC).isoformat() if since_dt is not None else None
@@ -262,6 +396,7 @@ class MemoryTools:
             include_tools=include_tools,
             since=since_iso,
             max_chars=clamped_chars,
+            matched_stacks=matched_stacks,
         )
         got = self._recall(strategy, raw_query or None)
         if got.reason is not None:
@@ -362,6 +497,7 @@ class MemoryTools:
             min_score=float(min_score),
             max_items=clamped_items,
             max_chars=clamped_chars,
+            matched_stacks=self._matched_stacks_for(resolved_scopes),
         )
         got = self._recall(strategy, raw_query or None)
         if got.reason is not None:
@@ -618,7 +754,16 @@ class MemoryTools:
         asked = query
         query = self.redactor().text(query or "")[0]
         types = self.redactor().value(list(types) if types is not None else None)[0]
-        got = self._recall(ranking.for_query(query, scopes, types, limit), asked)
+        got = self._recall(
+            ranking.for_query(
+                query,
+                scopes,
+                types,
+                limit,
+                matched_stacks=self._matched_stacks_for(scopes),
+            ),
+            asked,
+        )
         if got.reason is not None:
             return {"degraded": True, "reason": got.reason, "retrieval_id": None, "items": []}
         return {
@@ -1089,7 +1234,7 @@ class MemoryTools:
         if supersedes is not None:
             supersedes = _uuid(supersedes, "supersedes")
         sources = [_uuid(e, "source_event_ids") for e in (source_event_ids or [])]
-        scope = self.redactor().text(scope or self.project or "global")[0]
+        scope = self._normalize_write_scope(scope)
         key = self.redactor().value(key)[0]
         redacted, _ = self.redactor().text(content)
         spec = {
@@ -1437,7 +1582,7 @@ class MemoryTools:
         if not 0 <= confidence <= 1 or not 0 <= importance <= 1:
             raise ToolError("confidence and importance must be between 0 and 1")
         sources = [_uuid(e, "source_event_ids") for e in (source_event_ids or [])]
-        scope = redact.text(scope or self.project or "global")[0]
+        scope = self._normalize_write_scope(scope)
         redacted, _ = redact.text((content or "").strip() or relation.sentence)
         spec = {
             "content": redacted,
@@ -1590,7 +1735,7 @@ class MemoryTools:
     def _existing_events(self, client: MemoryClient, event_ids: Sequence[str]) -> list[str]:
         if not event_ids:
             return []
-        wanted = ", ".join(sql_literal(e) for e in sorted(set(event_ids)))
+        wanted = sql_in_list(sorted(set(event_ids)))
         _, rows = client.query(f"SELECT event_id::VARCHAR FROM events WHERE event_id IN ({wanted})")
         return [str(r[0]) for r in rows]
 

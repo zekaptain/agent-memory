@@ -607,7 +607,20 @@ def context(
     ] = None,
     scope: Annotated[
         list[str] | None,
-        typer.Option("--scope", help="Scope to read; repeatable. Default: global and project."),
+        typer.Option(
+            "--scope",
+            help="Scope to read; repeatable. Default: project, detected stack scopes, and global.",
+        ),
+    ] = None,
+    stack: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--stack",
+            help=(
+                "Stack scope to include (e.g. python or stack:python); repeatable. "
+                "Overrides workspace stack detection."
+            ),
+        ),
     ] = None,
     max_chars: Annotated[
         int,
@@ -665,6 +678,7 @@ def context(
         run_context_hook(
             cfg,
             scopes=scope,
+            workspace_stacks=stack,
             max_items=max_items,
             max_chars=max_chars,
             agent_id=agent or "factory-droid",
@@ -675,6 +689,7 @@ def context(
         project=project,
         cwd=cwd,
         scopes=scope,
+        workspace_stacks=stack,
         max_chars=max_chars,
         max_items=max_items,
         agent_id=agent or "human",

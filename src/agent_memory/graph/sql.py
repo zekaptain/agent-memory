@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from ..db import sql_literal
+from ..db import sql_in_list, sql_literal
+from ..scopes import scope_where_sql
 
 GRAPH_STRATEGY = "graph_hop_v1"
 LISTING_STRATEGY = "graph_relations_v1"
@@ -48,16 +49,12 @@ _PROJECTION = (
 _SELECT = ", ".join(f"r.{c}" for c in ROW[:-1])
 
 
-def _in_list(values: Sequence[str]) -> str:
-    return ", ".join(sql_literal(v) for v in values)
-
-
 def _relations_cte(scopes: Sequence[str], types: Sequence[str] | None) -> str:
-    type_filter = f" AND m.type IN ({_in_list(types)})" if types else ""
+    type_filter = f" AND m.type IN ({sql_in_list(types)})" if types else ""
     return (
         f"rel AS (SELECT {_PROJECTION} "
         "FROM active_memories m JOIN memory_status ms USING (memory_id) "
-        f"WHERE m.scope IN ({_in_list(scopes)}) "
+        f"WHERE {scope_where_sql(scopes, 'm')} "
         f"AND json_extract(m.metadata::JSON, '$.graph') IS NOT NULL{type_filter})"
     )
 
@@ -96,8 +93,8 @@ def relations_sql(
     where = ""
     if entity_norms:
         where = (
-            f" WHERE r.s_norm IN ({_in_list(entity_norms)}) "
-            f"OR r.o_norm IN ({_in_list(entity_norms)})"
+            f" WHERE r.s_norm IN ({sql_in_list(entity_norms)}) "
+            f"OR r.o_norm IN ({sql_in_list(entity_norms)})"
         )
     return (
         f"WITH {_relations_cte(scopes, types)} "
@@ -108,5 +105,5 @@ def relations_sql(
 def sources_sql(memory_ids: Sequence[str]) -> str:
     return (
         "SELECT memory_id::VARCHAR, event_id::VARCHAR, relation FROM memory_sources "
-        f"WHERE memory_id IN ({_in_list(memory_ids)})"
+        f"WHERE memory_id IN ({sql_in_list(memory_ids)})"
     )

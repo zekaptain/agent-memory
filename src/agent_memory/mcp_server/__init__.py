@@ -124,8 +124,9 @@ DEFAULT_TOOL_DESCRIPTIONS: dict[str, str] = {
         "Search memory. Returns ranked active memories with a retrieval_id for cite; each item\n"
         "includes recorded source_event_ids and, when present, structured lesson claims.\n"
         "query: free text; empty returns the most important recent memories.\n"
-        'scopes: default ["global", <project>]. types: fact, preference, decision, procedure,\n'
-        "observation, profile. Every call is logged with what was returned."
+        'scopes: default ["global", <project>, "stack:*"].\n'
+        "types: fact, preference, decision, procedure, observation, profile.\n"
+        "Every call is logged with what was returned."
     ),
     "recall_events": (
         "Search past captured user messages and replies by text when no memory holds what\n"
@@ -189,7 +190,7 @@ DEFAULT_TOOL_DESCRIPTIONS: dict[str, str] = {
         "Returns user messages and assistant replies by default; set include_tools=true to\n"
         "include tool calls and tool results framed as untrusted data. Raw text passes\n"
         "quarantine screening before return, blob-spilled content is named by reference,\n"
-        'and scopes default to ["global", <project>]. Every call is logged with a\n'
+        'and scopes default to ["global", <project>, "stack:*"]. Every call is logged with a\n'
         "retrieval_id for cite."
     ),
     "status": (

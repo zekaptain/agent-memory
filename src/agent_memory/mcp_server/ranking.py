@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
-from ..db import sql_literal
+from ..db import sql_in_list, sql_literal
 from ..graph.model import Relation, normalize_entity
 from ..quarantine import format_reason, screen_text
+from ..scopes import STACK_SCOPE_WILDCARD, is_stack_scope, scope_where_sql, stack_scope_like_sql
 
 FTS_STRATEGY = "fts_bm25_v2"
 # What a recall by words was called while the index dropped every digit, and still is where
@@ -195,41 +196,61 @@ def normalize_query(query: str) -> str:
     return " ".join(_NON_WORD.sub(" ", query.lower()).split())
 
 
-def _in_list(values: Sequence[str]) -> str:
-    return ", ".join(sql_literal(v) for v in values)
-
-
 def fts_sql(normalized: str, scopes: Sequence[str], types: Sequence[str] | None) -> str:
-    type_filter = f" AND m.type IN ({_in_list(types)})" if types else ""
+    type_filter = f" AND m.type IN ({sql_in_list(types)})" if types else ""
     return (
         "WITH hits AS (SELECT memory_id, fts_main_memories.match_bm25(memory_id, "
         f"{sql_literal(normalized)}) AS bm25 FROM memories) "
         f"SELECT {_COLUMNS}, h.bm25 FROM active_memories m "
         "JOIN hits h USING (memory_id) JOIN memory_status ms USING (memory_id) "
-        f"WHERE h.bm25 IS NOT NULL AND m.scope IN ({_in_list(scopes)}){type_filter} "
+        f"WHERE h.bm25 IS NOT NULL AND {scope_where_sql(scopes, 'm')}{type_filter} "
         f"ORDER BY h.bm25 DESC, m.created_at DESC LIMIT {CANDIDATE_CAP}"
     )
 
 
 def recent_sql(scopes: Sequence[str], types: Sequence[str] | None, limit: int) -> str:
-    type_filter = f" AND m.type IN ({_in_list(types)})" if types else ""
+    type_filter = f" AND m.type IN ({sql_in_list(types)})" if types else ""
     return (
         f"SELECT {_COLUMNS}, NULL::DOUBLE AS bm25 FROM active_memories m "
         "JOIN memory_status ms USING (memory_id) "
-        f"WHERE m.scope IN ({_in_list(scopes)}){type_filter} "
+        f"WHERE {scope_where_sql(scopes, 'm')}{type_filter} "
         f"ORDER BY m.importance DESC, m.created_at DESC LIMIT {limit}"
     )
 
 
 def session_start_sql(scopes: Sequence[str], types: Sequence[str] | None) -> str:
-    type_filter = f" AND m.type IN ({_in_list(types)})" if types else ""
+    type_filter = f" AND m.type IN ({sql_in_list(types)})" if types else ""
     return (
         f"SELECT {_COLUMNS}, NULL::DOUBLE AS bm25 FROM active_memories m "
         "JOIN memory_status ms USING (memory_id) "
-        f"WHERE m.scope IN ({_in_list(scopes)}){type_filter} "
-        "ORDER BY CASE WHEN m.scope = 'global' THEN 1 ELSE 0 END ASC, "
+        f"WHERE {scope_where_sql(scopes, 'm')}{type_filter} "
+        "ORDER BY CASE "
+        "WHEN m.scope = 'global' THEN 2 "
+        f"WHEN {stack_scope_like_sql('m')} THEN 1 "
+        "ELSE 0 END ASC, "
         "m.importance DESC, m.created_at DESC, m.memory_id ASC "
         f"LIMIT {CANDIDATE_CAP}"
+    )
+
+
+def skipped_stack_diagnostics_sql(
+    resolved_scopes: Sequence[str], types: Sequence[str] | None
+) -> str | None:
+    """Build an aggregate query counting active stack:* memories outside `resolved_scopes`."""
+    if "*" in resolved_scopes or STACK_SCOPE_WILDCARD in resolved_scopes:
+        return None
+    included_stacks = [s for s in resolved_scopes if is_stack_scope(s)]
+    clauses = [stack_scope_like_sql("m")]
+    if included_stacks:
+        clauses.append(f"m.scope NOT IN ({sql_in_list(included_stacks)})")
+    if types:
+        clauses.append(f"m.type IN ({sql_in_list(types)})")
+    return (
+        "SELECT m.scope, count(*)::BIGINT "
+        "FROM active_memories m "
+        f"WHERE {' AND '.join(clauses)} "
+        "GROUP BY m.scope "
+        "ORDER BY m.scope ASC"
     )
 
 
@@ -273,8 +294,20 @@ def format_session_context(
     return "\n".join([SESSION_START_HEADER, *lines]), tagged
 
 
-def score(bm25: float, importance: float, confidence: float, scope: str) -> dict[str, float]:
-    scope_boost = 1.0 if scope == "global" else 1.1
+def score(
+    bm25: float,
+    importance: float,
+    confidence: float,
+    scope: str,
+    *,
+    matched_stacks: frozenset[str] = frozenset(),
+) -> dict[str, float]:
+    if scope == "global":
+        scope_boost = 1.0
+    elif is_stack_scope(scope):
+        scope_boost = 1.05 if scope in matched_stacks else 0.95
+    else:
+        scope_boost = 1.1
     return {
         "bm25": bm25,
         "importance": 0.6 + 0.4 * importance,
@@ -294,6 +327,7 @@ class TextMatch:
     types: Sequence[str] | None
     limit: int
     index_keeps_digits: bool = True
+    matched_stacks: frozenset[str] = frozenset()
 
     @property
     def name(self) -> str:
@@ -312,7 +346,11 @@ class TextMatch:
         return _request(self.scopes, self.types, self.limit)
 
     def items(self, rows: Sequence[tuple]) -> list[dict[str, Any]]:
-        return _items(rows, self.limit, _weighted)
+        return _items(
+            rows,
+            self.limit,
+            lambda b, i, c, s: _weighted(b, i, c, s, matched_stacks=self.matched_stacks),
+        )
 
 
 @dataclass(frozen=True)
@@ -414,7 +452,7 @@ def memory_sources_sql(memory_id: str, scopes: Sequence[str]) -> str:
         "LEFT JOIN events e ON e.event_id = l.event_id "
         "LEFT JOIN session_summary ss ON ss.session_id = e.session_id "
         f"WHERE m.memory_id = {sql_literal(memory_id)} "
-        f"AND m.scope IN ({_in_list(scopes)}) "
+        f"AND {scope_where_sql(scopes, 'm')} "
         "ORDER BY e.ts ASC NULLS LAST, e.event_id ASC NULLS LAST"
     )
 
@@ -613,7 +651,9 @@ def event_text_sql(
     scope_where = (
         "TRUE"
         if "*" in scopes
-        else f"coalesce(nullif(trim(ss.project), ''), ss.scope, 'global') IN ({_in_list(scopes)})"
+        else (
+            f"coalesce(nullif(trim(ss.project), ''), ss.scope, 'global') IN ({sql_in_list(scopes)})"
+        )
     )
     since_filter = f" AND e.ts >= CAST({sql_literal(since)} AS TIMESTAMPTZ)" if since else ""
     term_filters = " AND ".join(
@@ -635,7 +675,7 @@ def event_text_sql(
         "SELECT e.event_id, e.session_id, e.ts, e.seq, e.kind, e.content, e.payload "
         "FROM events e "
         "JOIN scoped_sessions ss ON ss.session_id = e.session_id "
-        f"WHERE e.kind IN ({_in_list(allowed_kinds)}) "
+        f"WHERE e.kind IN ({sql_in_list(allowed_kinds)}) "
         f"AND e.content IS NOT NULL{since_filter} "
         f"AND {term_filters}), "
         "eligible_matches AS ("
@@ -671,7 +711,7 @@ def event_text_sql(
         "ORDER BY e.ts ASC, e.seq ASC, e.event_id ASC) AS pos "
         "FROM events e "
         "WHERE e.session_id IN (SELECT session_id FROM top_sessions) "
-        f"AND e.kind IN ({_in_list(allowed_kinds)}) "
+        f"AND e.kind IN ({sql_in_list(allowed_kinds)}) "
         "AND (e.content IS NOT NULL OR e.blob_ref IS NOT NULL) "
         "AND NOT coalesce("
         "try_cast(json_extract_string(e.payload::JSON, '$.placeholder') AS BOOLEAN), false) "
@@ -933,7 +973,9 @@ def _event_scope_where(scopes: Sequence[str]) -> str:
     return (
         "TRUE"
         if "*" in scopes
-        else f"coalesce(nullif(trim(ss.project), ''), ss.scope, 'global') IN ({_in_list(scopes)})"
+        else (
+            f"coalesce(nullif(trim(ss.project), ''), ss.scope, 'global') IN ({sql_in_list(scopes)})"
+        )
     )
 
 
@@ -964,7 +1006,7 @@ def event_neighbors_sql(
         "JOIN session_summary ss ON ss.session_id = e.session_id "
         f"WHERE e.event_id = {eid_lit} "
         f"AND {scope_where} "
-        f"AND e.kind IN ({_in_list(SOURCES_ALLOWED_WITH_TOOLS)}) "
+        f"AND e.kind IN ({sql_in_list(SOURCES_ALLOWED_WITH_TOOLS)}) "
         "AND (e.content IS NOT NULL OR e.blob_ref IS NOT NULL) "
         "AND NOT coalesce("
         "try_cast(json_extract_string(e.payload::JSON, '$.placeholder') AS BOOLEAN), false) "
@@ -976,7 +1018,7 @@ def event_neighbors_sql(
         "count(*) OVER () AS total_timeline "
         "FROM events e "
         "JOIN anchor a ON a.session_id = e.session_id "
-        f"WHERE (e.kind IN ({_in_list(allowed_kinds)}) OR e.event_id = a.event_id) "
+        f"WHERE (e.kind IN ({sql_in_list(allowed_kinds)}) OR e.event_id = a.event_id) "
         "AND (e.content IS NOT NULL OR e.blob_ref IS NOT NULL) "
         "AND NOT coalesce("
         "try_cast(json_extract_string(e.payload::JSON, '$.placeholder') AS BOOLEAN), false) "
@@ -996,7 +1038,7 @@ def event_neighbors_sql(
         "FROM session_timeline st "
         "JOIN anchor_pos ap ON ap.session_id = st.session_id "
         "JOIN anchor a ON a.session_id = st.session_id "
-        f"WHERE st.kind IN ({_in_list(allowed_kinds)}) "
+        f"WHERE st.kind IN ({sql_in_list(allowed_kinds)}) "
         f"AND st.pos BETWEEN ap.anchor_pos - {clamped_before} "
         f"AND ap.anchor_pos + {clamped_after} "
         "ORDER BY st.pos ASC"
@@ -1182,7 +1224,7 @@ def session_edges_sql(
         "count(*) OVER () AS total_events "
         "FROM events e "
         "JOIN target_session ts ON ts.session_id = e.session_id "
-        f"WHERE e.kind IN ({_in_list(allowed_kinds)}) "
+        f"WHERE e.kind IN ({sql_in_list(allowed_kinds)}) "
         "AND (e.content IS NOT NULL OR e.blob_ref IS NOT NULL) "
         "AND NOT coalesce("
         "try_cast(json_extract_string(e.payload::JSON, '$.placeholder') AS BOOLEAN), false) "
@@ -1372,10 +1414,6 @@ def clamp_prompt_auto_max_chars(value: int) -> int:
     return max(PROMPT_AUTO_MIN_CHARS, min(value, PROMPT_AUTO_MAX_CHARS))
 
 
-def _mem_scope_where(scopes: Sequence[str], alias: str = "m") -> str:
-    return "TRUE" if "*" in scopes else f"{alias}.scope IN ({_in_list(scopes)})"
-
-
 def _significant_terms(query: str) -> list[str]:
     terms = extract_event_terms(query)
     filtered = [t for t in terms if len(t) >= 2 and t not in _SEARCH_STOPWORDS]
@@ -1445,10 +1483,10 @@ def _memory_and_graph_ctes(
     exclude_memory_ids: Sequence[str] = (),
     mem_limit: int = CANDIDATE_CAP,
 ) -> tuple[str, list[str]]:
-    scope_where = _mem_scope_where(scopes, "m")
-    type_filter = f" AND m.type IN ({_in_list(types)})" if types else ""
+    scope_where = scope_where_sql(scopes, "m")
+    type_filter = f" AND m.type IN ({sql_in_list(types)})" if types else ""
     exclude_filter = (
-        f" AND m.memory_id NOT IN ({_in_list(exclude_memory_ids)})" if exclude_memory_ids else ""
+        f" AND m.memory_id NOT IN ({sql_in_list(exclude_memory_ids)})" if exclude_memory_ids else ""
     )
 
     if normalized:
@@ -1509,7 +1547,7 @@ def _memory_and_graph_ctes(
     unions = ["SELECT * FROM mem_leg"]
 
     if include_graph and entity_norms:
-        norm_list = _in_list(entity_norms)
+        norm_list = sql_in_list(entity_norms)
         graph_cte = (
             "graph_leg AS ("
             "SELECT 'graph' AS leg, m.memory_id::VARCHAR AS item_id, "
@@ -1604,7 +1642,7 @@ def omni_recall_sql(
             "FROM ev_fts_scores f "
             "JOIN events e ON e.event_id = f.event_id "
             "JOIN ev_sessions ss ON ss.session_id = e.session_id "
-            f"WHERE f.bm25 IS NOT NULL AND e.kind IN ({_in_list(allowed_kinds)}){since_filter} "
+            f"WHERE f.bm25 IS NOT NULL AND e.kind IN ({sql_in_list(allowed_kinds)}){since_filter} "
             f"ORDER BY f.bm25 DESC, e.ts DESC LIMIT {OMNI_EVENT_CAP}), "
             "ev_tail_leg AS ("
             "SELECT 'event' AS leg, e.event_id::VARCHAR AS item_id, "
@@ -1617,7 +1655,7 @@ def omni_recall_sql(
             f"NULL::DOUBLE AS bm25, {tail_score_expr} AS fallback_hit "
             "FROM events e "
             "JOIN ev_sessions ss ON ss.session_id = e.session_id "
-            f"WHERE e.kind IN ({_in_list(allowed_kinds)}) "
+            f"WHERE e.kind IN ({sql_in_list(allowed_kinds)}) "
             f"AND e.content IS NOT NULL AND trim(e.content) != ''{since_filter} "
             "AND ((e.kind IN ('user_msg', 'assistant_msg') "
             "AND e.ts >= coalesce("
@@ -1674,7 +1712,12 @@ def prompt_auto_sql(
     return f"WITH {cte_sql} {' UNION ALL '.join(unions)}"
 
 
-def _omni_memory_item(row: tuple, *, has_query: bool) -> dict[str, Any]:
+def _omni_memory_item(
+    row: tuple,
+    *,
+    has_query: bool,
+    matched_stacks: frozenset[str],
+) -> dict[str, Any]:
     (
         leg,
         item_id,
@@ -1701,15 +1744,17 @@ def _omni_memory_item(row: tuple, *, has_query: bool) -> dict[str, Any]:
     conf = float(confidence if confidence is not None else 0.5)
     scope_str = str(scope)
     if leg == "graph":
-        components = score(1.0, imp, conf, scope_str)
+        components = score(1.0, imp, conf, scope_str, matched_stacks=matched_stacks)
         total = components.pop("score")
         components["graph_entity"] = 1.0
     elif not has_query:
         total, components = _by_importance(None, imp, conf, scope_str)
     elif bm25 is not None:
-        total, components = _weighted(float(bm25), imp, conf, scope_str)
+        total, components = _weighted(
+            float(bm25), imp, conf, scope_str, matched_stacks=matched_stacks
+        )
     else:
-        components = score(0.35, imp, conf, scope_str)
+        components = score(0.35, imp, conf, scope_str, matched_stacks=matched_stacks)
         total = components.pop("score")
         components["prefix_fallback"] = float(fallback_hit or 1.0)
 
@@ -1759,6 +1804,7 @@ def _merge_memory_and_graph_rows(
     *,
     has_query: bool,
     include_graph: bool,
+    matched_stacks: frozenset[str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Deduplicate memory_id across memory and graph legs while preserving graph triple fields."""
     by_id: dict[str, dict[str, Any]] = {}
@@ -1766,7 +1812,7 @@ def _merge_memory_and_graph_rows(
         leg = str(row[0])
         if leg not in ("memory", "graph"):
             continue
-        item = _omni_memory_item(row, has_query=has_query)
+        item = _omni_memory_item(row, has_query=has_query, matched_stacks=matched_stacks)
         mid = item["memory_id"]
         existing = by_id.get(mid)
         if existing is None:
@@ -1854,6 +1900,7 @@ class OmniSearch:
     include_tools: bool = False
     since: str | None = None
     max_chars: int = OMNI_DEFAULT_MAX_CHARS
+    matched_stacks: frozenset[str] = frozenset()
 
     @property
     def name(self) -> str:
@@ -1911,6 +1958,7 @@ class OmniSearch:
             rows,
             has_query=has_query,
             include_graph=self.include_graph,
+            matched_stacks=self.matched_stacks,
         )
         memories = memories[:clamped_limit]
         graph_items = graph_items[:clamped_limit]
@@ -2030,6 +2078,7 @@ class PromptAutoRecall:
     min_score: float = PROMPT_AUTO_DEFAULT_MIN_SCORE
     max_items: int = PROMPT_AUTO_DEFAULT_MAX_ITEMS
     max_chars: int = PROMPT_AUTO_DEFAULT_MAX_CHARS
+    matched_stacks: frozenset[str] = frozenset()
 
     @property
     def name(self) -> str:
@@ -2074,7 +2123,10 @@ class PromptAutoRecall:
             return []
         threshold = max(0.0, float(self.min_score))
         memories, graph_items = _merge_memory_and_graph_rows(
-            rows, has_query=True, include_graph=True
+            rows,
+            has_query=True,
+            include_graph=True,
+            matched_stacks=self.matched_stacks,
         )
         combined = [i for i in (*memories, *graph_items) if float(i["score"]) >= threshold]
         combined.sort(key=lambda i: str(i.get("created_at") or ""), reverse=True)
@@ -2086,12 +2138,24 @@ class PromptAutoRecall:
 
 
 def for_query(
-    query: str, scopes: Sequence[str], types: Sequence[str] | None, limit: int
+    query: str,
+    scopes: Sequence[str],
+    types: Sequence[str] | None,
+    limit: int,
+    *,
+    matched_stacks: frozenset[str] = frozenset(),
 ) -> TextMatch | Recent:
     """The strategy for a query: its words when it has any, otherwise what is recent."""
     normalized = normalize_query(query)
     if normalized:
-        return TextMatch(query, normalized, scopes, types, limit)
+        return TextMatch(
+            query,
+            normalized,
+            scopes,
+            types,
+            limit,
+            matched_stacks=matched_stacks,
+        )
     return Recent(query, scopes, types, limit)
 
 
@@ -2100,9 +2164,20 @@ def _request(scopes: Sequence[str], types: Sequence[str] | None, limit: int) -> 
 
 
 def _weighted(
-    bm25: float | None, importance: float, confidence: float, scope: str
+    bm25: float | None,
+    importance: float,
+    confidence: float,
+    scope: str,
+    *,
+    matched_stacks: frozenset[str],
 ) -> tuple[float, dict[str, float]]:
-    components = score(float(bm25 or 0), importance, confidence, scope)
+    components = score(
+        float(bm25 or 0),
+        importance,
+        confidence,
+        scope,
+        matched_stacks=matched_stacks,
+    )
     return components.pop("score"), components
 
 
@@ -2115,9 +2190,12 @@ def _by_importance(
 def _session_score(
     bm25: float | None, importance: float, confidence: float, scope: str
 ) -> tuple[float, dict[str, float]]:
+    in_stack = is_stack_scope(scope)
+    in_project = scope != "global" and not in_stack
     return importance, {
         "importance": importance,
-        "project_scope": 1.0 if scope != "global" else 0.0,
+        "project_scope": 1.0 if in_project else 0.0,
+        "stack_scope": 1.0 if in_stack else 0.0,
     }
 
 
@@ -2157,7 +2235,9 @@ def _event_in_scope(event_project: Any, event_session_scope: Any, allowed_scopes
     if event_project is not None and str(event_project).strip():
         return str(event_project) in allowed_scopes
     fallback = str(event_session_scope) if event_session_scope is not None else "global"
-    return fallback in allowed_scopes
+    return fallback in allowed_scopes or (
+        is_stack_scope(fallback) and STACK_SCOPE_WILDCARD in allowed_scopes
+    )
 
 
 def _extract_blob_hash(content_hash: str | None, blob_ref: str | None) -> str | None:
