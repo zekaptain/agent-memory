@@ -411,8 +411,21 @@ does not redirect later review actions.
 ## Memories awaiting approval
 
 A quarantined memory is not recalled until a human approves it. With the
-server running, list the memories awaiting approval, then approve or
-retire one by its ID:
+server running, triage waiting memories interactively at a terminal:
+
+```sh
+uv run mem review --scope my-project
+```
+
+`mem review` walks through waiting memories oldest first, lets you
+approve or retire each one with an optional custom audit reason (or a
+default reason when left blank), and opens full provenance (`p`) and the
+review guide (`?`) on demand. Use `--limit N` to cap a sitting, `--scope`
+(repeatable) to filter scopes, or `--plain` for numbered prompts without
+the full-screen terminal UI. Interactive review requires a human at a
+terminal and refuses piped input even with `--plain`.
+
+You can also list waiting memories or act on one by its ID:
 
 ```sh
 uv run mem review list --scope my-project

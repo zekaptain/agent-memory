@@ -64,7 +64,7 @@ def frontend_binary(
 ) -> Path:
     go = shutil.which("go")
     if go is None:
-        raise JudgeError("Label UI needs Go. Install Go, then retry, or use judge label --plain.")
+        raise JudgeError("Label UI needs Go. Install Go, then retry, or pass --plain.")
     env = {
         **os.environ,
         "GOTOOLCHAIN": "local",
@@ -134,5 +134,5 @@ def frontend_binary(
     except (OSError, subprocess.SubprocessError, UnicodeError):
         raise JudgeError(
             "Could not build the label UI. Check Go and network access for dependencies, "
-            "then retry, or use judge label --plain."
+            "then retry, or pass --plain."
         ) from None

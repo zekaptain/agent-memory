@@ -757,3 +757,261 @@ func TestTrialSubjectRendersAndNavigates(t *testing.T) {
 		t.Fatalf("expected answer 'n', got %+v", a)
 	}
 }
+
+func reviewScreen(subject, key string) screen {
+	s := syntheticScreen()
+	s.Subject = subject
+	s.Key = key
+	s.Metadata = "memory mem_1 · quarantined · tool_output"
+	s.Evidence = strings.Repeat("Memory content line 界 e\u0301\n", 60)
+	s.Projection = strings.Repeat("Full provenance line [literal]\n", 80)
+	s.Guide = strings.Repeat("Review guide line.\n", 60)
+	s.Drafts = []draft{}
+	s.Question = "Approve this memory?"
+	s.Options = []option{{"approve", "Approve"}, {"retire", "Retire"}}
+	s.CanBack = true
+	if subject == "Reason" {
+		s.Question = "Add a reason?"
+		s.Note = "Existing "
+		s.Options = []option{{"edit", "Add/edit reason"}, {"continue", "Continue"}}
+	}
+	if subject == "Summary" {
+		s.Question = "Apply these review decisions?"
+		s.Options = []option{{"apply", "Apply"}, {"redo", "Redo item"}}
+		s.CanRedo = true
+	}
+	return s
+}
+
+func TestMemoryReviewChromeAndNonReviewUnchanged(t *testing.T) {
+	cases := []struct {
+		subject string
+		key     string
+		wantTag string
+	}{
+		{"Memory", "review:mem_1:decision", "Memory   ·   0%"},
+		{"Reason", "review:mem_1:reason", "Reason   ·   0%"},
+		{"Summary", "review:summary", "Review summary   ·   0%"},
+		{"Turn", "review:fallback", "Turn   ·   0%"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.subject, func(t *testing.T) {
+			m, _ := testModel(t, reviewScreen(tc.subject, tc.key))
+			m.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
+			view := ansi.Strip(m.View().Content)
+			if !strings.Contains(view, "MEM / REVIEW   1 of 3   ·   "+tc.subject) {
+				t.Fatalf("missing MEM / REVIEW header:\n%s", view)
+			}
+			if !strings.Contains(view, tc.wantTag) {
+				t.Fatalf("missing evidence tag %q:\n%s", tc.wantTag, view)
+			}
+			footer := ansi.Strip(m.footer)
+			for _, want := range []string{"p provenance", "pgup/pgdn scroll", "? guide"} {
+				if !strings.Contains(footer, want) {
+					t.Fatalf("missing footer label %q in %q", want, footer)
+				}
+			}
+			if strings.Contains(footer, "p projection") || strings.Contains(footer, "pgup/pgdn evidence") {
+				t.Fatalf("review footer kept judge labels: %q", footer)
+			}
+		})
+	}
+
+	m, _ := testModel(t, syntheticScreen())
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "JUDGE / LABEL   1 of 3   ·   Turn") || !strings.Contains(view, "Evidence   ·   0%") {
+		t.Fatalf("non-review screen changed header or tag:\n%s", view)
+	}
+	footer := ansi.Strip(m.footer)
+	for _, want := range []string{"p projection", "pgup/pgdn evidence", "? guide"} {
+		if !strings.Contains(footer, want) {
+			t.Fatalf("non-review footer missing %q in %q", want, footer)
+		}
+	}
+}
+
+func TestMemoryReviewPagersTitlesAndStateRestore(t *testing.T) {
+	m, out := testModel(t, reviewScreen("Memory", "review:mem_1:decision"))
+	press(m, "down")
+	press(m, "pgdown")
+	offset := m.evidence.YOffset()
+	if offset == 0 {
+		t.Fatal("review evidence did not scroll")
+	}
+	cases := []struct {
+		shortcut  string
+		wantTitle string
+		closeKey  string
+	}{
+		{"p", "Full provenance", "esc"},
+		{"?", "Review guide", "q"},
+	}
+	for _, tc := range cases {
+		press(m, tc.shortcut)
+		if m.pagerTitle != tc.wantTitle {
+			t.Fatalf("%s opened pager %q, want %q", tc.shortcut, m.pagerTitle, tc.wantTitle)
+		}
+		if !strings.Contains(ansi.Strip(m.View().Content), tc.wantTitle) {
+			t.Fatalf("pager view missing title %q", tc.wantTitle)
+		}
+		press(m, tc.closeKey)
+		if m.pagerTitle != "" || m.selected != "retire" || m.evidence.YOffset() != offset || out.Len() != 0 {
+			t.Fatalf("closing %s pager lost state or emitted action", tc.wantTitle)
+		}
+	}
+
+	nonReview, _ := testModel(t, syntheticScreen())
+	press(nonReview, "p")
+	if nonReview.pagerTitle != "Full projection" {
+		t.Fatalf("non-review p opened %q", nonReview.pagerTitle)
+	}
+	press(nonReview, "esc")
+	press(nonReview, "?")
+	if nonReview.pagerTitle != "Labeling guide" {
+		t.Fatalf("non-review ? opened %q", nonReview.pagerTitle)
+	}
+}
+
+func TestReasonSubjectEditorShortcutsCancelAndBlankClear(t *testing.T) {
+	s := reviewScreen("Reason", "review:mem_1:reason")
+	s.Evidence = "Memory content line"
+	m, out := testModel(t, s)
+	if !strings.Contains(ansi.Strip(m.evidenceContent(m.evidence.Width())), "Current reason\nExisting ") {
+		t.Fatalf("missing Current reason preview:\n%s", m.evidenceContent(m.evidence.Width()))
+	}
+	if view := ansi.Strip(m.View().Content); !strings.Contains(view, "Current reason") || !strings.Contains(view, "Existing") {
+		t.Fatalf("Current reason preview not visible in view:\n%s", view)
+	}
+	noNote := reviewScreen("Reason", "review:mem_1:reason")
+	noNote.Evidence = "Memory content line"
+	noNote.Note = ""
+	nm, _ := testModel(t, noNote)
+	if strings.Contains(ansi.Strip(nm.View().Content), "Current reason") {
+		t.Fatal("empty reason showed Current reason preview")
+	}
+	press(m, "enter")
+	if !m.editing || m.waiting || out.Len() != 0 || m.note != "Existing " {
+		t.Fatal("edit on Reason sent an action or failed to bind existing reason")
+	}
+	editingView := ansi.Strip(m.View().Content)
+	if !strings.Contains(editingView, "Reason · single line · 4096 bytes maximum") {
+		t.Fatalf("missing Reason editor header:\n%s", editingView)
+	}
+	for _, letter := range []string{"q", "s", "b", "r", "p", "?"} {
+		press(m, letter)
+	}
+	if m.note != "Existing qsbrp?" || m.pagerTitle != "" || m.waiting {
+		t.Fatalf("shortcuts were not literal reason text: %q", m.note)
+	}
+	press(m, "esc")
+	if m.editing || m.screen.Note != "Existing " || out.Len() != 0 || m.waiting {
+		t.Fatal("esc cancel saved or failed to exit Reason editor")
+	}
+	press(m, "enter")
+	if m.note != "Existing " {
+		t.Fatal("cancelled edit replaced controller reason")
+	}
+	press(m, "x")
+	a := sentAction(t, m, out, press(m, "enter"))
+	if a.Action != "note" || a.Value != "Existing x" {
+		t.Fatalf("wrong submitted reason: %+v", a)
+	}
+
+	// Blank value is allowed and clears back to default; check placeholder too.
+	blank := reviewScreen("Reason", "review:mem_1:reason")
+	blank.Note = "ok"
+	bm, bout := testModel(t, blank)
+	press(bm, "enter")
+	bm.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	bm.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	if bm.note != "" {
+		t.Fatalf("backspace did not clear reason: %q", bm.note)
+	}
+	if !strings.Contains(ansi.Strip(bm.View().Content), "Optional reason (leave blank for default)") {
+		t.Fatalf("missing Reason placeholder when blank:\n%s", ansi.Strip(bm.View().Content))
+	}
+	a = sentAction(t, bm, bout, press(bm, "enter"))
+	if a.Action != "note" || a.Value != "" {
+		t.Fatalf("blank reason Enter did not emit empty note action: %+v", a)
+	}
+
+	// Direct answer "edit" and note outside editor fail closed.
+	badAnswer, _ := testModel(t, reviewScreen("Reason", "review:mem_1:reason"))
+	badAnswer.send("answer", "edit")
+	if badAnswer.err != errProtocol {
+		t.Fatal("Reason allowed answer=edit")
+	}
+	badNote, _ := testModel(t, reviewScreen("Memory", "review:mem_1:decision"))
+	badNote.editing = true
+	badNote.send("note", "nope")
+	if badNote.err != errProtocol {
+		t.Fatal("Memory allowed note action")
+	}
+}
+
+func TestMemoryReviewCanRedoRules(t *testing.T) {
+	for _, subject := range []string{"Memory", "Reason"} {
+		s := reviewScreen(subject, "review:mem_1:"+strings.ToLower(subject))
+		s.CanRedo = true
+		m, out := testModel(t, s)
+		if m.canRedo() {
+			t.Fatalf("canRedo() must be false on %s", subject)
+		}
+		if strings.Contains(ansi.Strip(m.footer), "r redo") {
+			t.Fatalf("footer showed redo on %s", subject)
+		}
+		if cmd := press(m, "r"); cmd != nil || m.waiting || out.Len() != 0 {
+			t.Fatalf("r emitted redo on %s", subject)
+		}
+	}
+	m, out := testModel(t, reviewScreen("Summary", "review:summary"))
+	if !m.canRedo() {
+		t.Fatal("canRedo() must be true on Summary with CanRedo=true")
+	}
+	if a := sentAction(t, m, out, press(m, "r")); a.Action != "redo" {
+		t.Fatalf("expected redo action on Summary, got %+v", a)
+	}
+}
+
+func TestMemoryReviewResizeAndNoColorFit(t *testing.T) {
+	screens := []screen{
+		reviewScreen("Memory", "review:mem_1:decision"),
+		reviewScreen("Reason", "review:mem_1:reason"),
+		reviewScreen("Summary", "review:summary"),
+	}
+	for _, s := range screens {
+		for _, mode := range []string{"default", "editing", "pager"} {
+			if mode == "editing" && s.Subject != "Reason" {
+				continue
+			}
+			for _, noColor := range []bool{false, true} {
+				for _, bg := range []color.Color{color.Black, color.White} {
+					for _, size := range [][2]int{{140, 45}, {80, 30}, {40, 35}, {20, 10}, {100, 9}, {1, 1}} {
+						m, _ := testModel(t, s)
+						m.styles.noColor = noColor
+						m.Update(tea.BackgroundColorMsg{Color: bg})
+						if mode == "editing" {
+							press(m, "enter")
+						} else if mode == "pager" {
+							press(m, "p")
+						}
+						m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+						assertFits(t, m, size[0], size[1])
+						view := m.View().Content
+						if noColor {
+							check := view
+							if mode == "editing" {
+								// huh.Input keeps textinput's reverse-video virtual cursor even with NO_COLOR.
+								check = strings.Replace(check, "\x1b[7m \x1b[m", " ", 1)
+							}
+							if strings.Contains(check, "\x1b") {
+								t.Fatalf("NO_COLOR view contains ANSI on %s/%s at %v: %q", s.Subject, mode, size, check)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}

@@ -17,7 +17,14 @@ const (
 	protocolVersion = 2
 	maxFrame        = 8 * 1024 * 1024 // Includes the terminating newline.
 	maxNote         = 4096
-	draftSlots      = "ABCD" // Mirrors labeling.SLOTS at the Python producer boundary.
+	draftSlots      = "ABCD"    // Mirrors labeling.SLOTS at the Python producer boundary.
+	reviewKeyPrefix = "review:" // Mirrors label_questions.REVIEW_KEY_PREFIX for mem review chrome.
+
+	subjectMemory  = "Memory"
+	subjectReason  = "Reason"
+	subjectNotes   = "Notes"
+	subjectReview  = "Review"
+	subjectSummary = "Summary"
 )
 
 var (
@@ -42,7 +49,7 @@ type screen struct {
 	Item       int      `json:"item"`
 	Total      int      `json:"total"`
 	Subject    string   `json:"subject"`
-	Key        string   `json:"key"`
+	Key        string   `json:"key"` // Scroll key; reviewKeyPrefix selects MEM / REVIEW chrome.
 	Metadata   string   `json:"metadata"`
 	Evidence   string   `json:"evidence"`
 	Projection string   `json:"projection"`
@@ -249,7 +256,7 @@ func decodeFrame(data []byte) (frame, error) {
 		return frame{}, errProtocol
 	}
 	switch s.Subject {
-	case "Turn", "Trial", "Compare drafts", "Notes", "Review", "Summary":
+	case "Turn", "Trial", "Compare drafts", subjectNotes, subjectReview, subjectSummary, subjectMemory, subjectReason:
 	default:
 		slot, found := strings.CutPrefix(s.Subject, "Draft ")
 		if !found || !validDraftSlot(slot) {

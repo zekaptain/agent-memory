@@ -23,8 +23,9 @@ type frameMsg struct {
 type sentMsg struct{ err error }
 
 type bindings struct {
-	choose, enter, pages, back, skip, quit, redo, projection, guide key.Binding
-	pagerMove, pagerHome, pagerEnd, close, cancel                   key.Binding
+	choose, enter, pages, reviewPages, back, skip, quit, redo key.Binding
+	projection, reviewProjection, guide                       key.Binding
+	pagerMove, pagerHome, pagerEnd, close, cancel             key.Binding
 }
 
 func bind(keys []string, display, description string) key.Binding {
@@ -33,20 +34,22 @@ func bind(keys []string, display, description string) key.Binding {
 
 func newBindings() bindings {
 	return bindings{
-		choose:     bind([]string{"up", "down"}, "↑/↓", "choose"),
-		enter:      bind([]string{"enter"}, "enter", "confirm"),
-		pages:      bind([]string{"pgup", "pgdown"}, "pgup/pgdn", "evidence"),
-		back:       bind([]string{"b"}, "b", "back"),
-		skip:       bind([]string{"s"}, "s", "skip"),
-		quit:       bind([]string{"q", "ctrl+c"}, "q", "quit"),
-		redo:       bind([]string{"r"}, "r", "redo"),
-		projection: bind([]string{"p"}, "p", "projection"),
-		guide:      bind([]string{"?"}, "?", "guide"),
-		pagerMove:  bind([]string{"up", "down", "pgup", "pgdown"}, "↑/↓ pgup/pgdn", "scroll"),
-		pagerHome:  bind([]string{"home"}, "home", "start"),
-		pagerEnd:   bind([]string{"end"}, "end", "end"),
-		close:      bind([]string{"esc", "q"}, "esc/q", "return"),
-		cancel:     bind([]string{"esc"}, "esc", "cancel"),
+		choose:           bind([]string{"up", "down"}, "↑/↓", "choose"),
+		enter:            bind([]string{"enter"}, "enter", "confirm"),
+		pages:            bind([]string{"pgup", "pgdown"}, "pgup/pgdn", "evidence"),
+		reviewPages:      bind([]string{"pgup", "pgdown"}, "pgup/pgdn", "scroll"),
+		back:             bind([]string{"b"}, "b", "back"),
+		skip:             bind([]string{"s"}, "s", "skip"),
+		quit:             bind([]string{"q", "ctrl+c"}, "q", "quit"),
+		redo:             bind([]string{"r"}, "r", "redo"),
+		projection:       bind([]string{"p"}, "p", "projection"),
+		reviewProjection: bind([]string{"p"}, "p", "provenance"),
+		guide:            bind([]string{"?"}, "?", "guide"),
+		pagerMove:        bind([]string{"up", "down", "pgup", "pgdown"}, "↑/↓ pgup/pgdn", "scroll"),
+		pagerHome:        bind([]string{"home"}, "home", "start"),
+		pagerEnd:         bind([]string{"end"}, "end", "end"),
+		close:            bind([]string{"esc", "q"}, "esc/q", "return"),
+		cancel:           bind([]string{"esc"}, "esc", "cancel"),
 	}
 }
 
@@ -231,11 +234,37 @@ func (m *model) makeSelection() {
 	m.selection.Focus()
 }
 
+func (m *model) isMemoryReview() bool {
+	return m.screen != nil && strings.HasPrefix(m.screen.Key, reviewKeyPrefix)
+}
+
+func isNoteSubject(subject string) bool {
+	return subject == subjectNotes || subject == subjectReason
+}
+
+func (m *model) pagesBinding() key.Binding {
+	if m.isMemoryReview() {
+		return m.keys.reviewPages
+	}
+	return m.keys.pages
+}
+
+func (m *model) projectionBinding() key.Binding {
+	if m.isMemoryReview() {
+		return m.keys.reviewProjection
+	}
+	return m.keys.projection
+}
+
 func (m *model) openEditor() tea.Cmd {
 	m.editing, m.noteError = true, ""
 	m.note = m.screen.Note
+	placeholder := "A short, optional note"
+	if m.screen.Subject == subjectReason {
+		placeholder = "Optional reason (leave blank for default)"
+	}
 	m.editor = huh.NewInput().Value(&m.note).CharLimit(maxNote).
-		Placeholder("A short, optional note").
+		Placeholder(placeholder).
 		Validate(func(value string) error {
 			if len(value) > maxNote || cleanLine(value) != value {
 				return errors.New("Use a single line of at most 4096 bytes")
@@ -259,7 +288,7 @@ func (m *model) send(name, value string) (tea.Model, tea.Cmd) {
 		for _, o := range m.screen.Options {
 			found = found || o.ID == value
 		}
-		if !found || (m.screen.Subject == "Notes" && value == "edit") {
+		if !found || (isNoteSubject(m.screen.Subject) && value == "edit") {
 			return m.fail(errProtocol)
 		}
 	case "back":
@@ -271,7 +300,7 @@ func (m *model) send(name, value string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	case "note":
-		if !m.editing || m.screen.Subject != "Notes" {
+		if !m.editing || !isNoteSubject(m.screen.Subject) {
 			return m.fail(errProtocol)
 		}
 	}
@@ -286,7 +315,7 @@ func (m *model) send(name, value string) (tea.Model, tea.Cmd) {
 
 func (m *model) canRedo() bool {
 	return m.screen != nil && m.screen.CanRedo &&
-		(m.screen.Subject == "Summary" || m.screen.Subject == "Review")
+		(m.screen.Subject == subjectSummary || m.screen.Subject == subjectReview)
 }
 
 func (m *model) keypress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -370,15 +399,25 @@ func (m *model) keypress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.send("back", "")
 	case key.Matches(msg, m.keys.redo):
 		return m.send("redo", "")
-	case key.Matches(msg, m.keys.projection):
-		m.pagerTitle, m.pagerText = "Full projection", m.screen.Projection
+	case key.Matches(msg, m.projectionBinding()):
+		if m.isMemoryReview() {
+			m.pagerTitle = "Full provenance"
+		} else {
+			m.pagerTitle = "Full projection"
+		}
+		m.pagerText = m.screen.Projection
 		m.pager.GotoTop()
 		m.layout()
 	case key.Matches(msg, m.keys.guide):
-		m.pagerTitle, m.pagerText = "Labeling guide", m.screen.Guide
+		if m.isMemoryReview() {
+			m.pagerTitle = "Review guide"
+		} else {
+			m.pagerTitle = "Labeling guide"
+		}
+		m.pagerText = m.screen.Guide
 		m.pager.GotoTop()
 		m.layout()
-	case key.Matches(msg, m.keys.pages):
+	case key.Matches(msg, m.pagesBinding()):
 		m.evidence, _ = m.evidence.Update(msg)
 	case key.Matches(msg, m.keys.choose):
 		_, _ = m.selection.Update(msg)
@@ -386,7 +425,7 @@ func (m *model) keypress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// Let Huh commit the bound highlighted value. Its NextField command
 		// is intentionally not run: the controller owns question navigation.
 		_, _ = m.selection.Update(msg)
-		if m.screen.Subject == "Notes" && m.selected == "edit" {
+		if isNoteSubject(m.screen.Subject) && m.selected == "edit" {
 			return m, m.openEditor()
 		}
 		return m.send("answer", m.selected)
@@ -404,7 +443,7 @@ func (m *model) activeBindings() []key.Binding {
 	if m.editing {
 		return []key.Binding{m.keys.enter, m.keys.cancel}
 	}
-	keys := []key.Binding{m.keys.choose, m.keys.enter, m.keys.pages, m.keys.projection, m.keys.guide}
+	keys := []key.Binding{m.keys.choose, m.keys.enter, m.pagesBinding(), m.projectionBinding(), m.keys.guide}
 	if m.screen.CanBack {
 		keys = append(keys, m.keys.back)
 	}
