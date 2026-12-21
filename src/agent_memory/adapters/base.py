@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..capture.record import Record
+from ..capture.attribution import evidence_from_records
+from ..capture.record import Record, SessionInfo
 
 
 class UnsupportedTranscript(Exception):
@@ -89,3 +92,48 @@ def iter_jsonl(path: Path) -> Iterable[tuple[int, dict[str, Any] | None, str]]:
                 yield number, None, line
                 continue
             yield number, obj if isinstance(obj, dict) else None, line
+
+
+def placed_record(rec: Record, ts: datetime) -> Record:
+    """Place a record without its own timestamp at ``ts``, keeping capture_error times."""
+    if rec.kind == "capture_error":
+        return rec
+    session = replace(rec.session, started_at=ts) if rec.session else None
+    return replace(rec, ts=ts, session=session)
+
+
+def with_model(rec: Record, model: str) -> Record:
+    info = rec.session or SessionInfo()
+    return replace(rec, session=replace(info, model=model))
+
+
+def build_observation(
+    *,
+    adapter_version: str,
+    source_hash: str,
+    records: Sequence[Record],
+    all_records: Sequence[Record],
+    cursor_start: str | None,
+    cursor_end: str | None,
+    range_start: int,
+    range_end: int,
+    parse_errors: list[dict[str, Any]],
+    exclusions: list[str],
+    session_metadata: dict[str, Any],
+) -> dict[str, Any]:
+    observed = [r.ts for r in records if r.kind != "capture_error"]
+    return {
+        "source_mode": "transcript_import",
+        "adapter_version": adapter_version,
+        "source_fingerprint": "nonempty_jsonl_sha256:" + source_hash,
+        "covered_from": min(observed) if observed else None,
+        "covered_through": max(observed) if observed else None,
+        "cursor_start": cursor_start,
+        "cursor_end": cursor_end,
+        "range_start": range_start,
+        "range_end": range_end,
+        "parse_errors": parse_errors,
+        "exclusions": exclusions,
+        "session_metadata": session_metadata,
+        "attribution_evidence": evidence_from_records(all_records),
+    }

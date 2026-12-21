@@ -9,9 +9,17 @@ from pathlib import Path
 from typing import Any
 
 from ..capture import identity
-from ..capture.attribution import evidence_from_records
 from ..capture.record import OutcomeStatus, Record, SessionInfo, now, parse_ts
-from .base import UnsupportedTranscript, iter_jsonl, project_of, render_tool_call, text_of
+from .base import (
+    UnsupportedTranscript,
+    build_observation,
+    iter_jsonl,
+    placed_record,
+    project_of,
+    render_tool_call,
+    text_of,
+    with_model,
+)
 
 AGENT_ID = "factory-droid"
 
@@ -266,7 +274,9 @@ class DroidAdapter:
             if entry.get("timestamp"):
                 ts = parse_ts(entry["timestamp"])
                 if last_ts is None:
-                    records[:] = [_placed(rec, ts - timedelta(milliseconds=1)) for rec in records]
+                    records[:] = [
+                        placed_record(rec, ts - timedelta(milliseconds=1)) for rec in records
+                    ]
                 last_ts = ts
             elif last_ts is not None:
                 ts = last_ts = last_ts + timedelta(milliseconds=1)
@@ -368,7 +378,7 @@ class DroidAdapter:
             raise ValueError("since_key was not found; no coverage boundary can be verified")
         if model:
             # The transcript names the model on assistant messages, not up front.
-            records = [_with_model(r, model) if r.kind == "session_start" else r for r in records]
+            records = [with_model(r, model) if r.kind == "session_start" else r for r in records]
         if records and not any(r.kind == "session_start" for r in records) and since_key is None:
             records[0] = _with_session(records[0], session)
         all_records = records
@@ -381,26 +391,24 @@ class DroidAdapter:
         exclusions.extend(f"unsupported_entry_type:{kind}" for kind in sorted(unsupported))
         # Fingerprint exactly the non-empty lines parsed, not a second read of
         # a transcript the harness may still be appending.
-        source_fingerprint = "nonempty_jsonl_sha256:" + source_hash.hexdigest()
-        observed = [r.ts for r in records if r.kind != "capture_error"]
         metadata = asdict(session)
         metadata["model"] = model
-        observation = {
-            "source_mode": "transcript_import",
-            "adapter_version": "droid_transcript_v4",
-            "source_fingerprint": source_fingerprint,
-            "covered_from": min(observed) if observed else None,
-            "covered_through": max(observed) if observed else None,
-            "cursor_start": since_key,
-            "cursor_end": cursor_end,
-            "range_start": range_start,
-            "range_end": range_end,
-            "parse_errors": parse_errors,
-            "exclusions": exclusions,
-            "session_metadata": metadata,
-            "attribution_evidence": evidence_from_records(all_records),
-        }
-        records[0] = replace(records[0], observation=observation)
+        records[0] = replace(
+            records[0],
+            observation=build_observation(
+                adapter_version="droid_transcript_v4",
+                source_hash=source_hash.hexdigest(),
+                records=records,
+                all_records=all_records,
+                cursor_start=since_key,
+                cursor_end=cursor_end,
+                range_start=range_start,
+                range_end=range_end,
+                parse_errors=parse_errors,
+                exclusions=exclusions,
+                session_metadata=metadata,
+            ),
+        )
         return records
 
 
@@ -550,20 +558,6 @@ def _bad_line(hsid: str, path: Path, number: int, raw: str) -> Record:
         content=f"unparseable transcript line {number}",
         payload={"line": raw[:4096]},
     )
-
-
-def _placed(rec: Record, ts: datetime) -> Record:
-    """The record of an entry that carries no time, at the time its place in the file gives
-    it. A line that could not be read keeps the time it was found."""
-    if rec.kind == "capture_error":
-        return rec
-    session = replace(rec.session, started_at=ts) if rec.session else None
-    return replace(rec, ts=ts, session=session)
-
-
-def _with_model(rec: Record, model: str) -> Record:
-    info = rec.session or SessionInfo()
-    return replace(rec, session=replace(info, model=model))
 
 
 def _with_session(rec: Record, session: SessionInfo) -> Record:
