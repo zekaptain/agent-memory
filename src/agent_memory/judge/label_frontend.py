@@ -13,7 +13,12 @@ from typing import IO, Any, Protocol, TextIO
 
 from .label_build import MAX_FRAME, PROTOCOL_VERSION, frontend_binary
 from .label_controller import Action, LabelController, Screen
-from .label_questions import display_safe
+from .label_questions import (
+    NOTE_SUBJECTS,
+    REVIEW_KEY_PREFIX,
+    display_safe,
+    is_valid_note_line,
+)
 from .labeling import LabelSummary
 from .store import JudgeError, RunStore
 
@@ -132,7 +137,9 @@ class PlainFrontend:
         return line.rstrip("\r\n") if line else None
 
     def exchange(self, screen: Screen) -> Action:
-        self.write(f"\nLabel | Item {screen.item} of {screen.total} | {screen.subject}")
+        is_review = screen.key.startswith(REVIEW_KEY_PREFIX)
+        title = "Review" if is_review else "Label"
+        self.write(f"\n{title} | Item {screen.item} of {screen.total} | {screen.subject}")
         self.write(screen.metadata.replace(" · ", "\n"))
         if screen.notice:
             self.write(screen.notice)
@@ -150,7 +157,7 @@ class PlainFrontend:
                 self.write(f"{index}. {option.label}{current}")
             commands = [
                 *(["back"] if screen.can_back else []),
-                "evidence",
+                "provenance" if is_review else "evidence",
                 "help",
                 *(["redo"] if screen.can_redo else []),
                 "skip",
@@ -161,7 +168,7 @@ class PlainFrontend:
             if value is None or value.lower() in ("quit", "q"):
                 return Action("quit")
             lower = value.strip().lower()
-            if lower in ("evidence", "p"):
+            if lower == "p" or lower == ("provenance" if is_review else "evidence"):
                 self.write(screen.projection)
             elif lower in ("help", "?"):
                 self.write(screen.guide)
@@ -173,15 +180,16 @@ class PlainFrontend:
                 return Action("skip")
             elif lower in {str(number) for number in range(1, len(screen.options) + 1)}:
                 selected = screen.options[int(lower) - 1].id
-                if screen.key.endswith(":note") and selected == "edit":
-                    self.write("Note (one line, letters are literal; /cancel cancels):")
+                if screen.subject in NOTE_SUBJECTS and selected == "edit":
+                    prompt = "Reason" if screen.subject == "Reason" else "Note"
+                    self.write(f"{prompt} (one line, letters are literal; /cancel cancels):")
                     note = self.line()
                     if note is None:
                         return Action("quit")
                     if note == "/cancel":
                         continue
                     note = note.replace("\t", " ")  # as the Go helper's input reads a tab
-                    if display_safe(note) != note or len(note.encode("utf-8")) > 4096:
+                    if not is_valid_note_line(note):
                         self.write("Use one line of plain text, at most 4096 bytes.")
                         continue
                     return Action("note", note)
@@ -217,9 +225,9 @@ def drive(
 ) -> None:
     """Show a controller's screens and hand it each answer, until it is done or interrupted.
 
-    Labeling and admission review each bring their own controller. What they share is here:
-    which frontend to open, that an interrupt stops the controller without losing what it
-    saved, and that the Go helper is closed whatever happens.
+    Labeling, admission review, and memory review each bring their own controller. What they
+    share is here: which frontend to open, that an interrupt stops the controller without
+    losing what it saved, and that the Go helper is closed whatever happens.
     """
     frontend: GoFrontend | PlainFrontend | None = None
     try:

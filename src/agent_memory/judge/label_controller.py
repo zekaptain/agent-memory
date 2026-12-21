@@ -7,7 +7,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .label_questions import GUIDE, INTRO, NAMES, Option, display_safe, question
+from .label_questions import (
+    GUIDE,
+    INTRO,
+    NAMES,
+    Option,
+    display_safe,
+    is_valid_note_line,
+    question,
+)
 from .labeling import (
     LABELS_VERSION,
     SLOTS,
@@ -42,11 +50,27 @@ class DisplayDraft:
     focus: str = ""
 
 
+VALID_SUBJECTS = frozenset(
+    {
+        "Turn",
+        "Trial",
+        "Memory",
+        "Reason",
+        "Compare drafts",
+        "Notes",
+        "Review",
+        "Summary",
+        *(f"Draft {slot}" for slot in SLOTS),
+    }
+)
+
+
 @dataclass
 class Screen:
     item: int
     total: int
     subject: str
+    # Stable scroll-offset key; keys starting with REVIEW_KEY_PREFIX select mem review chrome.
     key: str
     metadata: str
     evidence: str
@@ -68,15 +92,7 @@ class Screen:
             len(slot) != 1 or slot not in SLOTS for slot in slots
         ):
             raise JudgeError("Invalid labeling draft slots.")
-        if self.subject not in {
-            "Turn",
-            "Trial",
-            "Compare drafts",
-            "Notes",
-            "Review",
-            "Summary",
-            *(f"Draft {slot}" for slot in SLOTS),
-        }:
+        if self.subject not in VALID_SUBJECTS:
             raise JudgeError("Invalid labeling subject.")
 
     def payload(self) -> dict[str, Any]:
@@ -337,10 +353,7 @@ class LabelController:
         elif action.action == "redo" and screen.can_redo:
             self._redo()
         elif action.action == "note" and step == "note":
-            if (
-                any(ch in "\r\n\t" or unicodedata_control(ch) for ch in action.value)
-                or len(action.value.encode("utf-8")) > 4096
-            ):
+            if not is_valid_note_line(action.value):
                 raise JudgeError("note must be one line of text, at most 4096 bytes")
             self.answers["note"] = action.value
         elif action.action == "answer" and action.value in {o.id for o in screen.options}:
@@ -415,8 +428,3 @@ class LabelController:
             f"{prefix}Labeled {summary.labeled}, skipped {summary.skipped}, "
             f"{summary.changed} changed, {summary.remaining} still unlabeled."
         )
-
-
-def unicodedata_control(ch: str) -> bool:
-    # Same policy as the display sanitizer, but refuse controls in newly entered notes.
-    return display_safe(ch) != ch
