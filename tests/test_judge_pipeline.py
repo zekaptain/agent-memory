@@ -32,7 +32,7 @@ from agent_memory.judge.pipeline import (
 )
 from agent_memory.judge.provenance import HUMAN, SUMMARY_MIGRATION, session_callers
 from agent_memory.judge.store import JudgeError, RunStore, imports_log, sole_writer
-from agent_memory.judge.triggers import fetch_turn_events, segment_turns
+from agent_memory.judge.triggers import candidates_from_turns, fetch_turn_events, segment_turns
 from tests.conftest import FIXTURES
 from tests.test_adapters import said, seen_by, write
 
@@ -588,3 +588,126 @@ def test_a_notice_only_the_user_saw_starts_no_turn(live_cfg, live_client, tmp_pa
     (turn,) = segment_turns(fetch_turn_events(live_client, session_ids=[sid]))
     assert [event.kind for event in turn.events] == ["user_msg", "assistant_msg", "outcome"]
     assert (turn.closed_by, turn.next_user) == ("outcome", None)
+
+
+def test_fetch_turn_events_reads_outcome_payload_signals(live_cfg, live_client):
+    t0 = datetime(2026, 12, 12, 10, 0, tzinfo=UTC)
+    omp_session = SessionInfo(project="demo")
+    records = [
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-outcomes-1",
+            kind="session_start",
+            ts=t0,
+            source_key="start",
+            role="harness",
+            session=omp_session,
+        ),
+        # Turn 1: clean oh-my-pi turn (content="stop", result_kind="text", stop_reason="stop")
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-outcomes-1",
+            kind="user_msg",
+            ts=t0 + timedelta(seconds=1),
+            source_key="u1",
+            role="user",
+            content="Check git status.",
+            session=omp_session,
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-outcomes-1",
+            kind="assistant_msg",
+            ts=t0 + timedelta(seconds=2),
+            source_key="a1",
+            role="assistant",
+            content="Clean working tree.",
+            session=omp_session,
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-outcomes-1",
+            kind="outcome",
+            ts=t0 + timedelta(seconds=3),
+            source_key="turn:u1",
+            role="harness",
+            content="stop",
+            payload={"closed_by": "session_stop", "result_kind": "text", "stop_reason": "stop"},
+            session=omp_session,
+        ),
+        # Turn 2: aborted with free-form error text in content, structured stop_reason in payload
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-outcomes-1",
+            kind="user_msg",
+            ts=t0 + timedelta(seconds=4),
+            source_key="u2",
+            role="user",
+            content="Run the full benchmark.",
+            session=omp_session,
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-outcomes-1",
+            kind="assistant_msg",
+            ts=t0 + timedelta(seconds=5),
+            source_key="a2",
+            role="assistant",
+            content="Starting benchmark.",
+            session=omp_session,
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-outcomes-1",
+            kind="outcome",
+            ts=t0 + timedelta(seconds=6),
+            source_key="turn:u2",
+            role="harness",
+            content="Stopped by parent agent",
+            payload={"closed_by": "agent_end", "result_kind": "aborted", "stop_reason": "aborted"},
+            session=omp_session,
+        ),
+        # Turn 3: provider error with raw HTTP error message in content, structured payload
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-outcomes-1",
+            kind="user_msg",
+            ts=t0 + timedelta(seconds=7),
+            source_key="u3",
+            role="user",
+            content="Summarize the log.",
+            session=omp_session,
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-outcomes-1",
+            kind="assistant_msg",
+            ts=t0 + timedelta(seconds=8),
+            source_key="a3",
+            role="assistant",
+            content="Reading log.",
+            session=omp_session,
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-outcomes-1",
+            kind="outcome",
+            ts=t0 + timedelta(seconds=9),
+            source_key="turn:u3",
+            role="harness",
+            content="400 request exceeds context size",
+            payload={"closed_by": "agent_end", "result_kind": "error", "stop_reason": "error"},
+            session=omp_session,
+        ),
+    ]
+    written = deliver(live_cfg, records).written
+    assert written is not None
+    assert written.events == len(records)
+    sid = ids.session_id("oh-my-pi", "omp-outcomes-1")
+    turns = segment_turns(fetch_turn_events(live_client, session_ids=[sid]))
+    candidates = candidates_from_turns(turns)
+    assert [(c.stratum, c.outcome_reason) for c in candidates] == [
+        ("T0", "stop"),
+        ("T1", "Stopped by parent agent"),
+        ("T2", "400 request exceeds context size"),
+    ]

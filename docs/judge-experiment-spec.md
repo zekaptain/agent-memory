@@ -1259,3 +1259,30 @@ calibration items unlabeled, was refused where it would have frozen.
 Not covered: a calibration item that has a label but no verdict from
 some judge. That judge's thresholds are still chosen without it, and
 nothing says so. Regressions are in `tests/test_judge.py`.
+
+### Multi-harness outcome triggers (`triggers_v4`), as built (2026-12-12)
+
+`triggers_v3` matched only Droid's original outcome strings (`completed`,
+`cancelled`, and four provider-error codes). On real production sessions
+this dropped clean `oh-my-pi` turns (which record `outcome.content = "stop"`
+with `payload.result_kind = "text"`), `oh-my-pi` aborted/error turns whose
+`content` carries a free-form error message alongside structured
+`payload.stop_reason` / `payload.result_kind`, and Droid's newer
+`model_usage_exhausted` and `model_request_rejected` outcomes.
+
+`triggers_v4` (`src/agent_memory/judge/triggers.py`) extracts
+`payload.result_kind` and `payload.stop_reason` on `outcome` events and
+evaluates outcome triggers over `outcome_reason` together with those
+structured payload fields:
+
+- T0 clean: `completed` or `stop` (unless `interrupted` is present) with no
+  T1–T5 flags.
+- T1 cancelled: `cancelled`, `aborted`, or `session_shutdown`.
+- T2 provider/API error: `error`, `model_provider_unavailable`,
+  `model_rate_limited`, `model_authentication_failed`,
+  `model_usage_exhausted`, or `model_request_rejected`.
+
+Older runs (`triggers_v1`–`triggers_v3`) retain their stored `items.jsonl`
+and `triggers_version` and remain compatible with labeling, freezing,
+reporting, and admission label import. Regressions are in
+`tests/test_judge.py`.

@@ -201,6 +201,81 @@ def test_closed_by_distinguishes_outcome_next_message_and_session_end():
     assert for_drafter.rstrip().endswith("OUTCOME: none recorded")
 
 
+def test_triggers_v4_handles_omp_and_droid_outcomes():
+    def turn_with_outcome(
+        reason: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        tool_error: bool = False,
+    ) -> list[tuple[str, str | None, str | None, TurnEvent]]:
+        events = [
+            TurnEvent("u1", "user_msg", 1, "2026-12-12T00:00:00+00:00", snippet="Check status"),
+            TurnEvent(
+                "tc1", "tool_call", 2, "2026-12-12T00:00:01+00:00", payload={"tool_name": "bash"}
+            ),
+            TurnEvent(
+                "tr1",
+                "tool_result",
+                3,
+                "2026-12-12T00:00:02+00:00",
+                payload={"is_error": tool_error},
+                parent_event_id="tc1",
+            ),
+            TurnEvent("a1", "assistant_msg", 4, "2026-12-12T00:00:03+00:00"),
+            TurnEvent(
+                "o1", "outcome", 5, "2026-12-12T00:00:04+00:00", snippet=reason, payload=payload
+            ),
+        ]
+        return [("s1", "demo", "2026-12-12T00:00:00+00:00", ev) for ev in events]
+
+    # oh-my-pi clean turn emits content="stop" with result_kind="text", stop_reason="stop".
+    omp_clean = segment_turns(
+        turn_with_outcome("stop", {"result_kind": "text", "stop_reason": "stop"})
+    )
+    assert trigger_flags(omp_clean[0]) == ["T0"]
+    assert [c.stratum for c in candidates_from_turns(omp_clean)] == ["T0"]
+
+    # Clean stop reason does not add T0 when a tool error already triggered T3.
+    omp_tool_err = segment_turns(
+        turn_with_outcome("stop", {"result_kind": "text", "stop_reason": "stop"}, tool_error=True)
+    )
+    assert trigger_flags(omp_tool_err[0]) == ["T3"]
+
+    # oh-my-pi aborted turn whose content holds a human/parent message keeps structured stop_reason.
+    omp_aborted = segment_turns(
+        turn_with_outcome(
+            "Stopped by parent agent", {"result_kind": "aborted", "stop_reason": "aborted"}
+        )
+    )
+    assert trigger_flags(omp_aborted[0]) == ["T1"]
+
+    # Shutdown mid-turn must never become T0 even if an earlier step had stop_reason="stop".
+    omp_shutdown = segment_turns(
+        turn_with_outcome("session_shutdown", {"result_kind": "interrupted", "stop_reason": "stop"})
+    )
+    assert trigger_flags(omp_shutdown[0]) == ["T1"]
+
+    # Interrupted turn without cancellation stays excluded from T0 controls.
+    omp_interrupted = segment_turns(
+        turn_with_outcome("toolUse", {"result_kind": "interrupted", "stop_reason": "stop"})
+    )
+    assert trigger_flags(omp_interrupted[0]) == []
+    assert candidates_from_turns(omp_interrupted) == []
+
+    # oh-my-pi API error whose content holds the raw provider message maps to T2 via payload.
+    omp_api_err = segment_turns(
+        turn_with_outcome(
+            "400 request exceeds context window", {"result_kind": "error", "stop_reason": "error"}
+        )
+    )
+    assert trigger_flags(omp_api_err[0]) == ["T2"]
+
+    # Droid newer provider-error codes map to T2.
+    for code in ("model_usage_exhausted", "model_request_rejected"):
+        droid_err = segment_turns(turn_with_outcome(code))
+        assert trigger_flags(droid_err[0]) == ["T2"]
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
