@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -34,10 +35,12 @@ from ..graph import (
     normalize_entity,
 )
 from ..lifecycle import (
+    HUMAN_AGENT,
     REVIEW_ACTIONS,
     LifecycleError,
     LifecyclePlan,
     check_asker,
+    check_trust_level,
     is_validation_error,
     maintain_corrections,
     validate_interval,
@@ -60,6 +63,11 @@ MAX_LIMIT = 50
 DEFAULT_GRAPH_LIMIT = 25
 MAX_GRAPH_LIMIT = 100
 MCP = Observed("mem-mcp", "mcp", "mem_mcp_v1", ("non_mcp_activity_unobserved",))
+
+
+_ALLOW_EXTRACTED_USER_TRUST: ContextVar[bool] = ContextVar(
+    "_allow_extracted_user_trust", default=False
+)
 
 
 class ToolError(McpToolError, ValueError):
@@ -668,6 +676,36 @@ class MemoryTools:
             valid_to=valid_to,
         )
 
+    def _write_extracted_memory(
+        self,
+        *,
+        content: str | None = None,
+        memory_type: str = "fact",
+        relation: Mapping[str, Any] | None = None,
+        scope: str | None = None,
+        key: str | None = None,
+        confidence: float = 0.7,
+        importance: float = 0.5,
+        trust_level: str = "agent",
+        source_event_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Internal write seam for capture/extract.py explicit-user cue extractions."""
+        token = _ALLOW_EXTRACTED_USER_TRUST.set(trust_level == "user")
+        try:
+            return self._memory_write_one(
+                content=content,
+                memory_type=memory_type,
+                relation=relation,
+                scope=scope,
+                key=key,
+                confidence=confidence,
+                importance=importance,
+                trust_level=trust_level,
+                source_event_ids=source_event_ids,
+            )
+        finally:
+            _ALLOW_EXTRACTED_USER_TRUST.reset(token)
+
     def memory_write(
         self,
         *,
@@ -1259,8 +1297,11 @@ class MemoryTools:
         sources: Sequence[str],
     ) -> dict[str, Any]:
         """Use the same lifecycle plan as queued replay and entity merges."""
+        allow_user_trust = _ALLOW_EXTRACTED_USER_TRUST.get()
         spec = {**spec, "source_event_ids": list(sources)}
         try:
+            if not allow_user_trust:
+                check_trust_level(self.agent_id, spec["trust_level"])
             validate_interval(spec)
         except LifecycleError as exc:
             raise ToolError(str(exc)) from None
@@ -1348,10 +1389,19 @@ class MemoryTools:
             if is_validation_error(exc):
                 raise ToolError(f"memory write conflict or validation failure: {exc}") from None
             self._reset()
+            # Replay cannot distinguish trusted local extraction from a spoofed stream
+            # record, so downgrade offline extracted user-trust writes to agent trust.
+            queued_spec = (
+                {**spec, "trust_level": "agent"}
+                if allow_user_trust
+                and spec["trust_level"] == "user"
+                and self.agent_id != HUMAN_AGENT
+                else spec
+            )
             return self._queue(
                 "memory_write",
                 content,
-                memory=spec,
+                memory=queued_spec,
                 reason=f"{type(exc).__name__}: {exc}",
             )
 

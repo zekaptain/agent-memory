@@ -14,7 +14,13 @@ from typing import Any
 import duckdb
 
 from ..db import AgentMemoryError, MemoryClient, retrying, sql_literal
-from ..lifecycle import LifecycleError, LifecyclePlan, check_asker, is_validation_error
+from ..lifecycle import (
+    LifecycleError,
+    LifecyclePlan,
+    check_asker,
+    check_trust_level,
+    is_validation_error,
+)
 from . import blobs, ids
 from .attribution import reconcile_answers
 from .observations import pending_observations
@@ -366,6 +372,8 @@ class Writer:
         content = str(spec.get("content", ""))
         if not content:
             raise WriterError(f"memory in record {rec.source_key} has no content")
+        trust_level = str(spec.get("trust_level") or "agent")
+        check_trust_level(rec.agent_id, trust_level)
         return {
             "memory_id": mid,
             "scope": spec.get("scope") or "global",
@@ -375,7 +383,7 @@ class Writer:
             "content_hash": blobs.content_hash(content),
             "confidence": float(spec.get("confidence", 0.7)),
             "importance": float(spec.get("importance", 0.5)),
-            "trust_level": spec.get("trust_level") or "agent",
+            "trust_level": trust_level,
             "supersedes": spec.get("supersedes"),
             "valid_from": _ts(spec.get("valid_from")),
             "valid_to": _ts(spec.get("valid_to")),

@@ -110,7 +110,7 @@ def test_persistent_tools_picks_up_new_manifest_and_normalizes_read_scopes(
             "Always run uv run pytest in Python workspaces",
             "fact",
             scope="stack:python",
-            trust_level="user",
+            trust_level="agent",
             importance=0.9,
         )
         # Initially empty workspace -> no detected stacks.
@@ -305,48 +305,48 @@ def test_session_context_stack_filtering_ordering_and_diagnostics(fresh_cfg, tmp
             "procedure",
             scope="corvus-ts",
             importance=0.3,
-            trust_level="user",
+            trust_level="agent",
         )["memory_id"]
         ts_id = writer.remember(
             "TypeScript rule: avoid non-null assertions in strict mode",
             "preference",
             scope="stack:TypeScript",  # tests normalization on write
             importance=0.6,
-            trust_level="user",
+            trust_level="agent",
         )["memory_id"]
         g_id = writer.remember(
             "Global preference: keep responses direct and concise",
             "preference",
             scope="global",
             importance=0.99,
-            trust_level="user",
+            trust_level="agent",
         )["memory_id"]
         py_id = writer.remember(
             "Python rule: prefer uv run pytest over bare pytest",
             "preference",
             scope="stack:python",
             importance=0.95,
-            trust_level="user",
+            trust_level="agent",
         )["memory_id"]
         marimo_id = writer.remember(
             "Marimo rule: never mutate globals across reactive cells",
             "fact",
             scope="stack:marimo",
             importance=0.95,
-            trust_level="user",
+            trust_level="agent",
         )["memory_id"]
         other_proj_id = writer.remember(
             "Other project secret: deployment port is 9443",
             "fact",
             scope="other-project",
             importance=0.99,
-            trust_level="user",
+            trust_level="agent",
         )["memory_id"]
         # Invalid stack scopes are rejected on write.
         with pytest.raises(ToolError):
-            writer.remember("Bad wildcard scope", "fact", scope="stack:*", trust_level="user")
+            writer.remember("Bad wildcard scope", "fact", scope="stack:*", trust_level="agent")
         with pytest.raises(ToolError):
-            writer.remember("Empty stack scope", "fact", scope="stack:", trust_level="user")
+            writer.remember("Empty stack scope", "fact", scope="stack:", trust_level="agent")
 
         # 1. TypeScript workspace session_context (live mode: no diagnostics fields).
         ts_ctx = writer.session_context()
@@ -478,7 +478,7 @@ def test_graph_discovers_stack_relations_and_bridge_and_cli_stack_flag(fresh_cfg
                             "object": "jupyter",
                         },
                         "scope": "stack:Python",
-                        "trust_level": "user",
+                        "trust_level": "agent",
                     },
                 }
             )
