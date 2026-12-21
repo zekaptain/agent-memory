@@ -2662,3 +2662,14 @@ boundaries after recalling an event without issuing a fresh text search:
   not-found or out-of-scope reads) so citations (`retrieval_id` +
   `context_event_ids`) flow through `why_answer` and usefulness accounting
   classifies both strategies as `event_context`.
+
+### Bridge parity for relation graph tools (2026-12-14)
+
+Added `relate` and `graph` operations to `mem bridge` (`src/agent_memory/bridge.py`),
+giving `SUPPORTED_OPS` full 10-tool parity with `mem-mcp`'s `TOOL_NAMES` alongside
+`BRIDGE_ONLY_OPS` (`session_context`, `memory_search`, `prompt_context`,
+`memory_inspect`, `memory_write`, `extract_turn`, `checkpoint_compact`). Both ops
+reuse the existing `MemoryTools.relate` and `MemoryTools.graph` methods, share the
+common memory-write argument parser with `remember`, preserve quarantine screening,
+spooling when the server is down, and recorded `graph_hop_v1` retrievals in the
+caller's session.
