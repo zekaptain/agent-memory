@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -147,11 +148,20 @@ def run_command(
         result = run_day(
             cfg, day=day, drafter=drafter, backend=backend, log=lambda s: print(s, flush=True)
         )
+    failed = int(result.get("failed", 0))
+    suffix = f", {failed} failed" if failed else ""
     print(
-        f"Admission {result['day']}: {result['processed']} processed ({result['mode']}); "
+        f"Admission {result['day']}: {result['processed']} processed{suffix} ({result['mode']}); "
         f"{result['exact_values_failed']} of {result['lessons']} "
         "lesson(s) failed exact-value check."
     )
+    if failed:
+        print(
+            f"{failed} admission item(s) failed; check the warnings above, "
+            "then rerun mem admit run to resume",
+            file=sys.stderr,
+        )
+        raise typer.Exit(1)
 
 
 @admit_app.command("report")
