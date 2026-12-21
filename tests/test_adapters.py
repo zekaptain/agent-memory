@@ -97,7 +97,10 @@ def test_droid_transcript_maps_every_entry_type():
     assert compaction.payload["removedCount"] == 4
 
     outcome = r[("outcome", "turn-1")]
-    assert (outcome.content, outcome.payload) == ("completed", {"resultKind": "text"})
+    assert (outcome.content, outcome.payload) == (
+        "completed",
+        {"resultKind": "text", "outcome_status": "completed"},
+    )
     # No timestamp of its own: it follows the entry before it so it sorts inside its turn.
     assert outcome.ts.isoformat() == "2026-10-25T10:00:06.001000+00:00"
     assert outcome.seq == 4
@@ -735,3 +738,41 @@ def test_droid_unknown_hook_becomes_a_note():
 def test_droid_hook_requires_identity():
     with pytest.raises(ValueError, match="session_id"):
         DroidAdapter().from_hook({"hook_event_name": "Stop"})
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("completed", "completed"),
+        ("cancelled", "cancelled"),
+        ("error", "error"),
+        ("model_provider_unavailable", "error"),
+        ("model_rate_limited", "error"),
+        ("model_authentication_failed", "error"),
+        ("model_usage_exhausted", "error"),
+        ("model_request_rejected", "error"),
+        (None, None),
+        ("max_tokens", None),
+    ],
+)
+def test_droid_outcome_status_mapping(tmp_path, reason, expected):
+    outcome_entry: dict[str, object] = {
+        "type": "agent_turn_outcome",
+        "turnId": "p1",
+        "resultKind": "text" if reason == "completed" else None,
+    }
+    if reason is not None:
+        outcome_entry["reason"] = reason
+    entries = [
+        {"type": "session_start", "id": "s-outcome", "timestamp": "2026-12-20T10:00:00Z"},
+        said("p1", "user", "Run it.", "2026-12-20T10:00:01Z"),
+        said("r1", "assistant", "Done.", "2026-12-20T10:00:02Z"),
+        outcome_entry,
+    ]
+    records = DroidAdapter().from_transcript(write(tmp_path / "outcome.jsonl", entries))
+    outcome = by_key(records)[("outcome", "p1")]
+    assert outcome.payload is not None
+    if expected is None:
+        assert "outcome_status" not in outcome.payload
+    else:
+        assert outcome.payload["outcome_status"] == expected

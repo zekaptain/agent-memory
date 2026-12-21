@@ -24,6 +24,7 @@ from rich.table import Table
 from ..config import Config
 from ..db import MemoryClient, open_direct, sql_literal
 from ..judge.drafter import draft_hash
+from ..judge.harnesses import EXCLUDED_AGENTS
 from ..judge.projection import (
     CONTENT_SQL,
     PROJECTION_BOUNDS,
@@ -34,7 +35,6 @@ from ..judge.projection import (
     diagnose_projection_text,
 )
 from ..judge.provenance import (
-    CALLERS_SQL,
     HUMAN,
     SUMMARY_MIGRATION,
     Caller,
@@ -44,51 +44,23 @@ from ..judge.provenance import (
 from ..judge.questions import TURN_QUESTIONS
 from ..judge.store import JudgeError, RunStore, imports_log, safe_name
 from ..judge.triggers import (
-    EVENTS_SQL,
-    HARNESS_BLOCK_SQL,
-    SNIPPET_CHARS,
     Candidate,
-    TurnEvent,
     candidates_from_turns,
+    events_sql,
     parse_payload,
     read_blob,
+    rows_to_turn_events,
     segment_turns,
-    user_snippet,
 )
-from ..judge.verdict import JUDGE_AGENT
 from . import AdmissionError
 from .exact_values import check_draft
-from .ledger import ADMISSION_AGENT
 from .store import latest_examples, read_jsonl
 
 YIELD_AUDIT_VERSION = "yield_audit_v1"
 
-_TURN_KINDS = ("user_msg", "assistant_msg", "tool_call", "tool_result", "outcome")
 _TURN_QUESTION_IDS = frozenset(q.id for q in TURN_QUESTIONS)
-_EXCLUDED_AGENTS = (JUDGE_AGENT, ADMISSION_AGENT)
 _EVENT_BATCH_SIZE = 400
 _RULE_NEAR_LIMIT_CHARS = 270
-
-_LEGACY_EVENTS_SQL = (
-    "SELECT e.session_id::VARCHAR, s.project, e.event_id::VARCHAR, e.kind, e.seq, "
-    "e.ts::VARCHAR, "
-    "CASE WHEN e.kind = 'user_msg' THEN left(trim(regexp_replace(e.content, "
-    + HARNESS_BLOCK_SQL
-    + ", '', 'gs')), {snippet}) WHEN e.kind = 'outcome' THEN left(e.content, {snippet}) END "
-    "AS snippet, "
-    "CASE WHEN e.kind = 'tool_call' THEN json_object('tool_name', "
-    "json_extract_string(CAST(e.payload AS JSON), '$.tool_name')) "
-    "WHEN e.kind = 'tool_result' THEN json_object('is_error', "
-    "json_extract(CAST(e.payload AS JSON), '$.is_error')) "
-    "WHEN e.kind = 'outcome' THEN json_object('result_kind', "
-    "json_extract_string(CAST(e.payload AS JSON), '$.result_kind'), 'stop_reason', "
-    "json_extract_string(CAST(e.payload AS JSON), '$.stop_reason')) END::VARCHAR AS payload, "
-    "e.parent_event_id::VARCHAR, s.started_at::VARCHAR, "
-    "CASE WHEN e.kind = 'user_msg' AND e.truncated THEN e.blob_ref END AS blob_ref "
-    "FROM events e JOIN sessions s USING (session_id) "
-    "WHERE e.kind IN ({kinds}){extra} "
-    "ORDER BY e.session_id, e.ts, e.seq, e.recorded_at"
-)
 
 _REASON_CATEGORIES: tuple[str, ...] = (
     "projection_clipping",
@@ -411,10 +383,6 @@ def _raw_turn_text(
     return "\n".join(chunks)
 
 
-def _needs_blob(snippet: str | None) -> bool:
-    return not snippet or snippet.lstrip().startswith("<system-")
-
-
 def _start_entry(path: Path) -> dict[str, Any]:
     try:
         with path.open(encoding="utf-8") as fh:
@@ -442,7 +410,7 @@ def _fetch_captured_candidates(
     query: QueryFn,
 ) -> tuple[list[Candidate], int]:
     """Read-only segmentation of all captured non-system turns and total captured event count."""
-    excluded = ", ".join(sql_literal(a) for a in _EXCLUDED_AGENTS)
+    excluded = ", ".join(sql_literal(a) for a in EXCLUDED_AGENTS)
     _, count_rows = query(
         "SELECT count(*) FROM events e JOIN sessions s USING (session_id) "
         f"WHERE s.agent_id NOT IN ({excluded})"
@@ -451,6 +419,7 @@ def _fetch_captured_candidates(
 
     has_summary = _has_summary_migration(query)
     callers: dict[str, Caller] = {}
+    agents: dict[str, str] = {}
     session_ids: list[str] = []
     if has_summary:
         transcripts: dict[str, Path] = {}
@@ -459,46 +428,42 @@ def _fetch_captured_candidates(
             for row in RunStore.read_jsonl(log_path, strict=False):
                 if row.get("path"):
                     transcripts[Path(str(row["path"])).stem] = Path(str(row["path"]))
-        _, rows = query(f"{CALLERS_SQL} WHERE agent_id NOT IN ({excluded})")
-        for sid, hsid, title, calling in rows:
+        _, rows = query(
+            "SELECT session_id::VARCHAR, harness_session_id, title, calling_session_id, agent_id "
+            f"FROM session_summary WHERE agent_id NOT IN ({excluded})"
+        )
+        for sid, hsid, title, calling, agent_id in rows:
             sid_str = str(sid)
             session_ids.append(sid_str)
+            if agent_id:
+                agents[sid_str] = str(agent_id)
             start = {"title": title, "calling_session_id": calling}
             if not calling and isinstance(hsid, str) and hsid in transcripts:
                 start.update(_start_entry(transcripts[hsid]))
             callers[sid_str] = caller_from_start(start)
     else:
         _, rows = query(
-            f"SELECT session_id::VARCHAR FROM sessions WHERE agent_id NOT IN ({excluded})"
+            f"SELECT session_id::VARCHAR, agent_id FROM sessions WHERE agent_id NOT IN ({excluded})"
         )
-        for (sid,) in rows:
+        for sid, agent_id in rows:
             sid_str = str(sid)
             session_ids.append(sid_str)
+            if agent_id:
+                agents[sid_str] = str(agent_id)
             callers[sid_str] = HUMAN
 
     if not session_ids:
         return [], captured_events
 
-    kinds = ", ".join(f"'{k}'" for k in _TURN_KINDS)
-    extra = " AND e.session_id IN (" + ", ".join(sql_literal(s) for s in session_ids) + ")"
-    sql_template = EVENTS_SQL if has_summary else _LEGACY_EVENTS_SQL
-    _, event_rows = query(sql_template.format(kinds=kinds, extra=extra, snippet=SNIPPET_CHARS))
-    turn_rows: list[tuple[str, str | None, str | None, TurnEvent]] = []
-    blob_dir = cfg.blob_dir if cfg.blob_dir.exists() else None
-    for sid, project, eid, kind, seq, ts, snippet, payload, parent, started, blob_ref in event_rows:
-        if blob_ref and blob_dir is not None and _needs_blob(snippet):
-            snippet = user_snippet(read_blob(blob_dir, str(blob_ref)))
-        turn_event = TurnEvent(
-            event_id=str(eid),
-            kind=str(kind),
-            seq=int(seq or 0),
-            ts=str(ts),
-            snippet=snippet,
-            payload=parse_payload(payload),
-            parent_event_id=str(parent) if parent else None,
+    _, event_rows = query(
+        events_sql(
+            sessions_table="session_summary" if has_summary else "sessions",
+            session_ids=session_ids,
         )
-        turn_rows.append((str(sid), project, str(started) if started else None, turn_event))
-    turns = segment_turns(turn_rows, callers)
+    )
+    blob_dir = cfg.blob_dir if cfg.blob_dir.exists() else None
+    turn_rows = rows_to_turn_events(event_rows, blob_dir=blob_dir)
+    turns = segment_turns(turn_rows, callers, agents=agents)
     return sorted(candidates_from_turns(turns), key=lambda c: c.item_id), captured_events
 
 
@@ -1095,6 +1060,7 @@ def _execute_yield_audit(
                     opener_provenance=str(item.get("opener_provenance") or "human"),
                     next_provenance=item.get("next_provenance"),
                     closed_by=str(item.get("closed_by") or "outcome"),
+                    agent_id=str(item["agent_id"]) if item.get("agent_id") else None,
                 )
                 next_user = events_map.get(next_id) if next_id else None
                 turn_events = [

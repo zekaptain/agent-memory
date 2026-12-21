@@ -66,7 +66,9 @@ from agent_memory.judge.triggers import (
     Candidate,
     TurnEvent,
     candidates_from_turns,
+    classify_outcome,
     closed_by_of,
+    events_sql,
     is_correction,
     sample_candidates,
     segment_turns,
@@ -274,6 +276,167 @@ def test_triggers_v4_handles_omp_and_droid_outcomes():
     for code in ("model_usage_exhausted", "model_request_rejected"):
         droid_err = segment_turns(turn_with_outcome(code))
         assert trigger_flags(droid_err[0]) == ["T2"]
+
+
+def test_harness_profiles_isolate_provenance_and_legacy_outcomes():
+    from agent_memory.judge.harnesses import (
+        DEFAULT_PROFILE,
+        DROID_PROFILE,
+        OMP_PROFILE,
+        profile_for,
+    )
+    from agent_memory.judge.provenance import message_provenance
+
+    assert profile_for("factory-droid") is DROID_PROFILE
+    assert profile_for("oh-my-pi") is OMP_PROFILE
+    assert profile_for(None) is DEFAULT_PROFILE
+    assert profile_for("future-harness") is DEFAULT_PROFILE
+
+    # Droid-only harness/parent prefixes stay isolated from oh-my-pi human prompts.
+    for prompt in ("interrupted", 'skill "review"', "# Follow-up Instructions\nFix it."):
+        assert message_provenance(prompt, "human", agent_id="oh-my-pi") == "human"
+        assert message_provenance(prompt, "agent", agent_id="oh-my-pi") == "parent_agent"
+    assert message_provenance("interrupted", "human", agent_id="factory-droid") == "harness"
+    assert message_provenance('skill "review"', "human", agent_id="factory-droid") == "harness"
+    assert (
+        message_provenance("# Follow-up Instructions\nFix it.", "human", agent_id="factory-droid")
+        == "parent_agent"
+    )
+    # System-reminder-only messages remain harness for oh-my-pi too.
+    assert (
+        message_provenance(
+            "<system-reminder>hook note</system-reminder>", "human", agent_id="oh-my-pi"
+        )
+        == "harness"
+    )
+
+    # Segmentation honors per-session agent_id for opener provenance and legacy outcome lookup.
+    rows = [
+        (
+            "s-omp",
+            "demo",
+            "2026-12-20T00:00:00+00:00",
+            TurnEvent("u-omp", "user_msg", 1, "2026-12-20T00:00:01+00:00", snippet="interrupted"),
+        ),
+        (
+            "s-omp",
+            "demo",
+            "2026-12-20T00:00:00+00:00",
+            TurnEvent("a-omp", "assistant_msg", 2, "2026-12-20T00:00:02+00:00"),
+        ),
+        (
+            "s-omp",
+            "demo",
+            "2026-12-20T00:00:00+00:00",
+            TurnEvent(
+                "o-omp",
+                "outcome",
+                3,
+                "2026-12-20T00:00:03+00:00",
+                snippet="stop",
+                payload={"stop_reason": "stop", "result_kind": "text"},
+            ),
+        ),
+        (
+            "s-droid",
+            "demo",
+            "2026-12-20T00:00:00+00:00",
+            TurnEvent("u-dr", "user_msg", 1, "2026-12-20T00:00:01+00:00", snippet="interrupted"),
+        ),
+        (
+            "s-droid",
+            "demo",
+            "2026-12-20T00:00:00+00:00",
+            TurnEvent("a-dr", "assistant_msg", 2, "2026-12-20T00:00:02+00:00"),
+        ),
+        (
+            "s-droid",
+            "demo",
+            "2026-12-20T00:00:00+00:00",
+            TurnEvent("o-dr", "outcome", 3, "2026-12-20T00:00:03+00:00", snippet="completed"),
+        ),
+    ]
+    turns = segment_turns(rows, agents={"s-omp": "oh-my-pi", "s-droid": "factory-droid"})
+    assert [t.opener_provenance for t in turns] == ["human", "harness"]
+    cands = candidates_from_turns(turns)
+    assert [(c.session_id, c.agent_id, c.stratum) for c in cands] == [("s-omp", "oh-my-pi", "T0")]
+
+    # Legacy outcome signals are scoped per profile (Droid ignores "stop", omp ignores Droid codes).
+    droid_stop = segment_turns(
+        [
+            ("s1", "demo", None, TurnEvent("u1", "user_msg", 1, "t1", snippet="Hi")),
+            ("s1", "demo", None, TurnEvent("a1", "assistant_msg", 2, "t2")),
+            ("s1", "demo", None, TurnEvent("o1", "outcome", 3, "t3", snippet="stop")),
+        ],
+        agents={"s1": "factory-droid"},
+    )
+    assert classify_outcome(droid_stop[0]) is None
+    assert trigger_flags(droid_stop[0]) == []
+
+    omp_droid_code = segment_turns(
+        [
+            ("s2", "demo", None, TurnEvent("u2", "user_msg", 1, "t1", snippet="Hi")),
+            ("s2", "demo", None, TurnEvent("a2", "assistant_msg", 2, "t2")),
+            ("s2", "demo", None, TurnEvent("o2", "outcome", 3, "t3", snippet="model_rate_limited")),
+        ],
+        agents={"s2": "oh-my-pi"},
+    )
+    assert classify_outcome(omp_droid_code[0]) is None
+    assert trigger_flags(omp_droid_code[0]) == []
+
+
+def test_canonical_outcome_status_takes_precedence_and_events_sql_validates_table():
+    def turn_for(agent_id: str | None, reason: str, payload: dict[str, Any] | None) -> list[Any]:
+        rows = [
+            ("s1", "demo", None, TurnEvent("u1", "user_msg", 1, "t1", snippet="Run checks")),
+            ("s1", "demo", None, TurnEvent("a1", "assistant_msg", 2, "t2")),
+            (
+                "s1",
+                "demo",
+                None,
+                TurnEvent("o1", "outcome", 3, "t3", snippet=reason, payload=payload),
+            ),
+        ]
+        return segment_turns(rows, agents={"s1": agent_id} if agent_id else None)
+
+    # Future unregistered harness emits canonical outcome_status with arbitrary raw text.
+    (amp_err,) = turn_for("amp", "upstream_503", {"outcome_status": "error"})
+    assert classify_outcome(amp_err) == "error"
+    assert trigger_flags(amp_err) == ["T2"]
+
+    # Canonical outcome_status overrides conflicting raw text or legacy fields.
+    (canon_ok,) = turn_for("factory-droid", "cancelled", {"outcome_status": "completed"})
+    assert classify_outcome(canon_ok) == "completed"
+    assert trigger_flags(canon_ok) == ["T0"]
+
+    (canon_int,) = turn_for(
+        "oh-my-pi", "stop", {"outcome_status": "interrupted", "stop_reason": "stop"}
+    )
+    assert classify_outcome(canon_int) == "interrupted"
+    assert trigger_flags(canon_int) == []
+
+    # Invalid canonical value falls back to legacy profile signals rather than crashing.
+    (invalid_canon,) = turn_for(
+        "factory-droid", "cancelled", {"outcome_status": "unexpected_value"}
+    )
+    assert classify_outcome(invalid_canon) == "cancelled"
+    assert trigger_flags(invalid_canon) == ["T1"]
+
+    # events_sql validates table name and includes canonical + legacy outcome fields.
+    summary_sql = events_sql(sessions_table="session_summary")
+    assert "FROM events e JOIN session_summary s USING (session_id)" in summary_sql
+    assert "'outcome_status'" in summary_sql
+    assert "'result_kind'" in summary_sql
+    assert "'stop_reason'" in summary_sql
+
+    legacy_sql = events_sql(sessions_table="sessions", session_ids=["s1"])
+    assert "FROM events e JOIN sessions s USING (session_id)" in legacy_sql
+    assert "e.session_id IN ('s1')" in legacy_sql
+
+    assert "AND 1 = 0" in events_sql(session_ids=[])
+
+    with pytest.raises(ValueError, match="unsupported sessions table"):
+        events_sql(sessions_table="other")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(

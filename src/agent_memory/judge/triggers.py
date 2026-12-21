@@ -1,9 +1,9 @@
 """Turn segmentation over the ledger and the deterministic failure triggers (`triggers_v4`).
 
 A turn is a `user_msg` and everything up to the next `outcome` event in the same session.
-Triggers read only what the ledger already records: the outcome reason (and structured
-`stop_reason` / `result_kind` payload fields), tool-result error flags, and the next message.
-They never read the agent's own claims.
+Triggers read only what the ledger already records: canonical `payload.outcome_status` (or
+legacy outcome reason / structured payload fields resolved through `HarnessProfile`),
+tool-result error flags, and the next message. They never read the agent's own claims.
 
 Every turn records how it closed: at its `outcome`, at the `next_message` that cut it off, or
 at the `session_end` with neither. Clean controls (T0) must have completed; triggered strata
@@ -24,28 +24,22 @@ import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 from ..capture.ids import NAMESPACE
-from ..db import MemoryClient
+from ..capture.record import OUTCOME_STATUSES, OutcomeStatus
+from ..db import MemoryClient, sql_literal
+from .harnesses import DEFAULT_PROFILE, HarnessProfile, profile_for
 from .provenance import HUMAN, Caller, Provenance, message_provenance, strip_harness_blocks
 
 TRIGGERS_VERSION = "triggers_v4"
 
 # T1 cancelled, T2 error or provider failure, T3 tool error, T4 human correction,
-# T5 parent-agent correction, T0 clean.
-COMPLETED_OUTCOMES = frozenset({"completed", "stop"})
-CANCELLED_OUTCOMES = frozenset({"cancelled", "aborted", "session_shutdown"})
-PROVIDER_ERRORS = frozenset(
-    {
-        "error",
-        "model_provider_unavailable",
-        "model_rate_limited",
-        "model_authentication_failed",
-        "model_usage_exhausted",
-        "model_request_rejected",
-    }
-)
+# T5 parent-agent correction, T0 clean. Re-exported from DEFAULT_PROFILE.
+COMPLETED_OUTCOMES = DEFAULT_PROFILE.completed_outcomes
+CANCELLED_OUTCOMES = DEFAULT_PROFILE.cancelled_outcomes
+PROVIDER_ERRORS = DEFAULT_PROFILE.provider_errors
+INTERRUPTED_OUTCOMES = DEFAULT_PROFILE.interrupted_outcomes
 STRATUM_PRIORITY = ("T2", "T1", "T3", "T4", "T5", "T0")
 TRIGGERED_STRATA = ("T1", "T3", "T4", "T5")
 CALLER_KINDS = ("human", "agent")
@@ -79,27 +73,54 @@ _TURN_KINDS = ("user_msg", "assistant_msg", "tool_call", "tool_result", "outcome
 # longer than the snippet; a message truncated inside a block is finished from its blob.
 # A session's project and start are the summary's, not its row's: the row holds what the
 # first record received of the session knew, and that record need not be the session's first.
-HARNESS_BLOCK_SQL = "'<system-(reminder|notification)>.*?</system-(reminder|notification)>'"
-EVENTS_SQL = (
-    "SELECT e.session_id::VARCHAR, s.project, e.event_id::VARCHAR, e.kind, e.seq, "
-    "e.ts::VARCHAR, "
-    "CASE WHEN e.kind = 'user_msg' THEN left(trim(regexp_replace(e.content, "
-    + HARNESS_BLOCK_SQL
-    + ", '', 'gs')), {snippet}) WHEN e.kind = 'outcome' THEN left(e.content, {snippet}) END "
-    "AS snippet, "
-    "CASE WHEN e.kind = 'tool_call' THEN json_object('tool_name', "
-    "json_extract_string(CAST(e.payload AS JSON), '$.tool_name')) "
-    "WHEN e.kind = 'tool_result' THEN json_object('is_error', "
-    "json_extract(CAST(e.payload AS JSON), '$.is_error')) "
-    "WHEN e.kind = 'outcome' THEN json_object('result_kind', "
-    "json_extract_string(CAST(e.payload AS JSON), '$.result_kind'), 'stop_reason', "
-    "json_extract_string(CAST(e.payload AS JSON), '$.stop_reason')) END::VARCHAR AS payload, "
-    "e.parent_event_id::VARCHAR, s.started_at::VARCHAR, "
-    "CASE WHEN e.kind = 'user_msg' AND e.truncated THEN e.blob_ref END AS blob_ref "
-    "FROM events e JOIN session_summary s USING (session_id) "
-    "WHERE e.kind IN ({kinds}){extra} "
-    "ORDER BY e.session_id, e.ts, e.seq, e.recorded_at"
-)
+HARNESS_BLOCK_SQL = DEFAULT_PROFILE.harness_block_sql or "''"
+
+
+def events_sql(
+    *,
+    sessions_table: Literal["session_summary", "sessions"] = "session_summary",
+    session_ids: Sequence[str] | None = None,
+    snippet_chars: int = SNIPPET_CHARS,
+) -> str:
+    """Build the compact turn-segmentation SELECT over `session_summary` or legacy `sessions`."""
+    if sessions_table not in ("session_summary", "sessions"):
+        raise ValueError(f"unsupported sessions table: {sessions_table!r}")
+    if snippet_chars <= 0:
+        raise ValueError(f"snippet_chars must be positive, got {snippet_chars!r}")
+    kinds = ", ".join(f"'{k}'" for k in _TURN_KINDS)
+    extra = ""
+    if session_ids is not None:
+        if not session_ids:
+            extra = " AND 1 = 0"
+        else:
+            ids = ", ".join(sql_literal(s) for s in session_ids)
+            extra = f" AND e.session_id IN ({ids})"
+    block_sql = DEFAULT_PROFILE.harness_block_sql
+    user_snippet_sql = (
+        f"left(trim(regexp_replace(e.content, {block_sql}, '', 'gs')), {snippet_chars})"
+        if block_sql
+        else f"left(trim(e.content), {snippet_chars})"
+    )
+    return (
+        "SELECT e.session_id::VARCHAR, s.project, e.event_id::VARCHAR, e.kind, e.seq, "
+        "e.ts::VARCHAR, "
+        f"CASE WHEN e.kind = 'user_msg' THEN {user_snippet_sql} "
+        f"WHEN e.kind = 'outcome' THEN left(e.content, {snippet_chars}) END AS snippet, "
+        "CASE WHEN e.kind = 'tool_call' THEN json_object('tool_name', "
+        "json_extract_string(CAST(e.payload AS JSON), '$.tool_name')) "
+        "WHEN e.kind = 'tool_result' THEN json_object('is_error', "
+        "json_extract(CAST(e.payload AS JSON), '$.is_error')) "
+        "WHEN e.kind = 'outcome' THEN json_object("
+        "'outcome_status', json_extract_string(CAST(e.payload AS JSON), '$.outcome_status'), "
+        "'result_kind', json_extract_string(CAST(e.payload AS JSON), '$.result_kind'), "
+        "'stop_reason', json_extract_string(CAST(e.payload AS JSON), '$.stop_reason')) "
+        "END::VARCHAR AS payload, "
+        "e.parent_event_id::VARCHAR, s.started_at::VARCHAR, "
+        "CASE WHEN e.kind = 'user_msg' AND e.truncated THEN e.blob_ref END AS blob_ref "
+        f"FROM events e JOIN {sessions_table} s USING (session_id) "
+        f"WHERE e.kind IN ({kinds}){extra} "
+        "ORDER BY e.session_id, e.ts, e.seq, e.recorded_at"
+    )
 
 
 @dataclass(frozen=True)
@@ -122,6 +143,7 @@ class Turn:
     outcome_reason: str | None = None
     next_user: TurnEvent | None = None
     caller: Caller = HUMAN
+    agent_id: str | None = None
 
     @property
     def user_event(self) -> TurnEvent:
@@ -133,13 +155,17 @@ class Turn:
 
     @property
     def opener_provenance(self) -> Provenance:
-        return message_provenance(self.user_event.snippet, self.caller.kind)
+        if self.agent_id is None:
+            return message_provenance(self.user_event.snippet, self.caller.kind)
+        return message_provenance(self.user_event.snippet, self.caller.kind, agent_id=self.agent_id)
 
     @property
     def next_provenance(self) -> Provenance | None:
         if self.next_user is None:
             return None
-        return message_provenance(self.next_user.snippet, self.caller.kind)
+        if self.agent_id is None:
+            return message_provenance(self.next_user.snippet, self.caller.kind)
+        return message_provenance(self.next_user.snippet, self.caller.kind, agent_id=self.agent_id)
 
     @property
     def closed_by(self) -> str:
@@ -163,23 +189,13 @@ def parse_payload(raw: Any) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def fetch_turn_events(
-    client: MemoryClient,
+def rows_to_turn_events(
+    rows: Iterable[tuple[Any, ...]],
     *,
-    session_ids: Sequence[str] | None = None,
     blob_dir: Path | None = None,
 ) -> list[tuple[str, str | None, str | None, TurnEvent]]:
-    """Compact event rows for segmentation: (session_id, project, session_started_at, event)."""
-    from ..db import sql_literal
-
-    extra = ""
-    if session_ids is not None:
-        if not session_ids:
-            return []
-        extra = " AND e.session_id IN (" + ", ".join(sql_literal(s) for s in session_ids) + ")"
-    kinds = ", ".join(f"'{k}'" for k in _TURN_KINDS)
-    _, rows = client.query(EVENTS_SQL.format(kinds=kinds, extra=extra, snippet=SNIPPET_CHARS))
-    out = []
+    """Decode raw rows from `events_sql` into compact segmentation tuples."""
+    out: list[tuple[str, str | None, str | None, TurnEvent]] = []
     for sid, project, eid, kind, seq, ts, snippet, payload, parent, started, blob_ref in rows:
         if blob_ref and blob_dir is not None and _needs_blob(snippet):
             snippet = user_snippet(read_blob(blob_dir, str(blob_ref)))
@@ -196,6 +212,19 @@ def fetch_turn_events(
     return out
 
 
+def fetch_turn_events(
+    client: MemoryClient,
+    *,
+    session_ids: Sequence[str] | None = None,
+    blob_dir: Path | None = None,
+) -> list[tuple[str, str | None, str | None, TurnEvent]]:
+    """Compact event rows for segmentation: (session_id, project, session_started_at, event)."""
+    if session_ids is not None and not session_ids:
+        return []
+    _, rows = client.query(events_sql(session_ids=session_ids))
+    return rows_to_turn_events(rows, blob_dir=blob_dir)
+
+
 def _needs_blob(snippet: str | None) -> bool:
     """The inline 4 KiB ended inside a harness block, so the message itself is in the blob."""
     return not snippet or snippet.lstrip().startswith("<system-")
@@ -208,14 +237,16 @@ def read_blob(blob_dir: Path, blob_ref: str) -> str | None:
         return None
 
 
-def user_snippet(content: str | None) -> str:
-    body, _ = strip_harness_blocks(content)
+def user_snippet(content: str | None, *, agent_id: str | None = None) -> str:
+    body, _ = strip_harness_blocks(content, agent_id=agent_id)
     return body[:SNIPPET_CHARS]
 
 
 def segment_turns(
     rows: Iterable[tuple[str, str | None, str | None, TurnEvent]],
     callers: Mapping[str, Caller] | None = None,
+    *,
+    agents: Mapping[str, str] | None = None,
 ) -> list[Turn]:
     """Group ordered events into turns. A turn closes at its outcome or at the next user message.
     The next message of a turn is the next one a person or a parent agent wrote."""
@@ -233,6 +264,7 @@ def segment_turns(
                 project=project,
                 session_started_at=started,
                 caller=(callers or {}).get(sid, HUMAN),
+                agent_id=(agents or {}).get(sid),
             )
             current.events.append(event)
             turns.append(current)
@@ -293,31 +325,53 @@ def tool_error_facts(turn: Turn) -> dict[str, Any]:
     }
 
 
-def _outcome_signals(turn: Turn) -> set[str]:
+def _outcome_signals(turn: Turn, profile: HarnessProfile) -> set[str]:
     signals: set[str] = set()
     if turn.outcome_reason:
         signals.add(turn.outcome_reason)
     for event in turn.of_kind("outcome"):
         payload = event.payload or {}
-        for key in ("stop_reason", "result_kind"):
+        for key in profile.outcome_payload_keys:
             value = payload.get(key)
             if isinstance(value, str) and value.strip():
                 signals.add(value.strip())
     return signals
 
 
+def classify_outcome(turn: Turn) -> OutcomeStatus | None:
+    """Resolve a turn's canonical outcome status: explicit `payload.outcome_status` first,
+    else legacy signals resolved under the turn's harness profile."""
+    for event in turn.of_kind("outcome"):
+        raw = (event.payload or {}).get("outcome_status")
+        if isinstance(raw, str):
+            status = raw.strip()
+            if status in OUTCOME_STATUSES:
+                return cast(OutcomeStatus, status)
+    profile = profile_for(turn.agent_id)
+    signals = _outcome_signals(turn, profile)
+    if signals & profile.provider_errors:
+        return "error"
+    if signals & profile.cancelled_outcomes:
+        return "cancelled"
+    if signals & profile.interrupted_outcomes:
+        return "interrupted"
+    if signals & profile.completed_outcomes:
+        return "completed"
+    return None
+
+
 def trigger_flags(turn: Turn) -> list[str]:
-    flags = []
-    signals = _outcome_signals(turn)
-    if signals & CANCELLED_OUTCOMES:
+    flags: list[str] = []
+    status = classify_outcome(turn)
+    if status == "cancelled":
         flags.append("T1")
-    if signals & PROVIDER_ERRORS:
+    elif status == "error":
         flags.append("T2")
     if any((e.payload or {}).get("is_error") for e in turn.of_kind("tool_result")):
         flags.append("T3")
     if turn.next_user is not None and is_correction(turn.next_user.snippet):
         flags.append("T4" if turn.next_provenance == "human" else "T5")
-    if not flags and (signals & COMPLETED_OUTCOMES) and "interrupted" not in signals:
+    if not flags and status == "completed":
         flags.append("T0")
     return flags
 
@@ -347,6 +401,7 @@ class Candidate:
     opener_provenance: str = "human"
     next_provenance: str | None = None
     closed_by: str = "outcome"  # outcome, next_message, or session_end
+    agent_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -401,6 +456,7 @@ def candidates_from_turns(turns: Iterable[Turn]) -> list[Candidate]:
                 opener_provenance=turn.opener_provenance,
                 next_provenance=turn.next_provenance,
                 closed_by=turn.closed_by,
+                agent_id=turn.agent_id,
             )
         )
     return out

@@ -26,9 +26,10 @@ from ..config import Config
 from ..db import AgentMemoryError, MemoryClient, sql_literal
 from .backends import make_backend
 from .drafter import DRAFTER_VERSION, draft_hash, make_drafter
+from .harnesses import EXCLUDED_AGENTS
 from .labeling import LABELS_VERSION
 from .projection import PROJECTION_VERSION, drafter_rendering, project_candidate
-from .provenance import PROVENANCE_VERSION, require_summary, session_callers
+from .provenance import PROVENANCE_VERSION, require_summary, session_agents, session_callers
 from .questions import DEFAULT_THRESHOLDS, QUESTIONS_VERSION, thresholds_from_run
 from .store import (
     JudgeError,
@@ -252,13 +253,26 @@ def assign_splits(
     return split
 
 
-def _session_ids_since(client: MemoryClient, since: datetime) -> list[str]:
-    """Droid's sessions that began at or after `since`. A session's row can carry a later
+def _session_ids_since(
+    client: MemoryClient,
+    since: datetime,
+    *,
+    agent_ids: Sequence[str] | None = None,
+) -> list[str]:
+    """Non-system sessions that began at or after `since`. A session's row can carry a later
     time than its first event, so the start is the summary's."""
     stamp = sql_literal(since.astimezone(UTC).isoformat())
+    if agent_ids is not None:
+        if not agent_ids:
+            return []
+        included = ", ".join(sql_literal(a) for a in agent_ids)
+        agent_filter = f"agent_id IN ({included})"
+    else:
+        excluded = ", ".join(sql_literal(a) for a in EXCLUDED_AGENTS)
+        agent_filter = f"agent_id NOT IN ({excluded})"
     _, rows = client.query(
         "SELECT session_id::VARCHAR FROM session_summary "
-        f"WHERE agent_id = 'factory-droid' AND started_at >= {stamp}::TIMESTAMPTZ"
+        f"WHERE {agent_filter} AND started_at >= {stamp}::TIMESTAMPTZ"
     )
     return [str(r[0]) for r in rows]
 
@@ -284,8 +298,9 @@ def build_candidates(
     excluded = set(exclude_item_ids)
     with MemoryClient.from_config(cfg) as client:
         callers = session_callers(cfg, client)
+        agents = session_agents(client, session_ids=session_ids)
         rows = fetch_turn_events(client, session_ids=session_ids, blob_dir=cfg.blob_dir)
-        turns = segment_turns(rows, callers)
+        turns = segment_turns(rows, callers, agents=agents)
         harness_turns = sum(1 for t in turns if t.opener_provenance == "harness")
         pool = [c for c in candidates_from_turns(turns) if c.item_id not in excluded]
         chosen = (

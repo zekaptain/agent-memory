@@ -183,8 +183,10 @@ def _one_line(text: str, limit: int) -> str:
     return clipped
 
 
-def _user_text_with_flag(content: str, limit: int) -> tuple[str, bool]:
-    body, removed = strip_harness_blocks(content)
+def _user_text_with_flag(
+    content: str, limit: int, *, agent_id: str | None = None
+) -> tuple[str, bool]:
+    body, removed = strip_harness_blocks(content, agent_id=agent_id)
     note = f" [{removed} harness block(s) removed]" if removed else ""
     if not body:
         return "(harness only)" + note, False
@@ -192,8 +194,8 @@ def _user_text_with_flag(content: str, limit: int) -> tuple[str, bool]:
     return clipped + note, did_clip
 
 
-def _user_text(content: str, limit: int) -> str:
-    text, _ = _user_text_with_flag(content, limit)
+def _user_text(content: str, limit: int, *, agent_id: str | None = None) -> str:
+    text, _ = _user_text_with_flag(content, limit, agent_id=agent_id)
     return text
 
 
@@ -241,7 +243,9 @@ def _build_projection(
     lines.append(header)
     if user is not None:
         who = "REQUEST (parent agent)" if candidate.caller != "human" else "REQUEST (human)"
-        rendered_user, user_clipped = _user_text_with_flag(user.content, USER_CHARS)
+        rendered_user, user_clipped = _user_text_with_flag(
+            user.content, USER_CHARS, agent_id=candidate.agent_id
+        )
         add(f"{who}: " + rendered_user, user, "user_msg")
 
     shown = calls
@@ -298,7 +302,9 @@ def _build_projection(
     add(f"OUTCOME: {candidate.outcome_reason or 'none recorded'}", None, "outcome")
     if next_user is not None:
         who = PROVENANCE_LABEL.get(candidate.next_provenance or "", "unknown")
-        rendered_next, next_user_clipped = _user_text_with_flag(next_user.content, NEXT_USER_CHARS)
+        rendered_next, next_user_clipped = _user_text_with_flag(
+            next_user.content, NEXT_USER_CHARS, agent_id=candidate.agent_id
+        )
         add(
             f"NEXT MESSAGE ({who}): " + rendered_next,
             next_user,
