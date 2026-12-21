@@ -116,10 +116,12 @@ class MemoryTools:
     # Connection and session
 
     def close(self) -> None:
-        if self._client is not None:
-            self._client.close()
+        try:
+            if self._client is not None:
+                self._client.close()
+        finally:
             self._client = None
-        self._session_ready = False
+            self._session_ready = False
 
     def _client_or_raise(self) -> MemoryClient:
         if self._client is None:

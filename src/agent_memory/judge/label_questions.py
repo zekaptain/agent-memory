@@ -7,6 +7,10 @@ from dataclasses import dataclass
 
 from .labeling import CATEGORY_ORDER, ENFORCED_ORDER, LESSON_ORDER
 
+MAX_NOTE_BYTES = 4096
+NOTE_SUBJECTS = frozenset({"Notes", "Reason"})
+REVIEW_KEY_PREFIX = "review:"
+
 
 def display_safe(value: str) -> str:
     """Make terminal controls visible, including ESC, C1, bidi overrides and carriage returns."""
@@ -15,6 +19,17 @@ def display_safe(value: str) -> str:
         if ch in "\n\t\u200c\u200d" or unicodedata.category(ch) not in ("Cc", "Cf", "Cs")
         else f"\\u{ord(ch):04x}"
         for ch in value
+    )
+
+
+def is_valid_note_line(value: str) -> bool:
+    """True when value is one line of plain text within the protocol note byte limit."""
+    return (
+        "\r" not in value
+        and "\n" not in value
+        and "\t" not in value
+        and display_safe(value) == value
+        and len(value.encode("utf-8")) <= MAX_NOTE_BYTES
     )
 
 

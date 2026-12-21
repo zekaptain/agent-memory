@@ -54,7 +54,11 @@ func (m *model) renderQuestion(width int) string {
 	form := m.selection.View()
 	if m.editing && m.editor != nil {
 		m.editor.WithWidth(inner)
-		form = nonempty(m.styles.subtle().Render("Note · single line · 4096 bytes maximum"),
+		label := "Note · single line · 4096 bytes maximum"
+		if m.screen.Subject == subjectReason {
+			label = "Reason · single line · 4096 bytes maximum"
+		}
+		form = nonempty(m.styles.subtle().Render(label),
 			m.editor.View(), m.styles.subtle().Render(m.noteError))
 	}
 	status := ""
@@ -106,7 +110,10 @@ func (m *model) evidenceContent(width int) string {
 }
 
 func notesText(s *screen) string {
-	if s.Subject == "Notes" && s.Note != "" {
+	if isNoteSubject(s.Subject) && s.Note != "" {
+		if s.Subject == subjectReason {
+			return "Current reason\n" + s.Note
+		}
 		return "Current note\n" + s.Note
 	}
 	return ""
@@ -120,9 +127,13 @@ func (m *model) layout() {
 	}
 	width := max(1, m.width-2)
 	inner := max(1, width-m.styles.panel(width).GetHorizontalFrameSize())
+	banner := "JUDGE / LABEL"
+	if m.isMemoryReview() {
+		banner = "MEM / REVIEW"
+	}
 	m.header = nonempty(
-		m.styles.title().Render(ansi.Truncate(fmt.Sprintf("JUDGE / LABEL   %d of %d   ·   %s",
-			m.screen.Item, m.screen.Total, m.screen.Subject), width, "…")),
+		m.styles.title().Render(ansi.Truncate(fmt.Sprintf("%s   %d of %d   ·   %s",
+			banner, m.screen.Item, m.screen.Total, m.screen.Subject), width, "…")),
 		m.styles.subtle().Render(ansi.Truncate(cleanLine(m.screen.Metadata), width, "…")),
 	)
 	m.footer = m.renderFooter(width)
@@ -188,6 +199,11 @@ func (m *model) View() (v tea.View) {
 			tag = m.screen.Subject
 			if len(m.screen.Drafts) == 1 && m.screen.Drafts[0].Focus != "" {
 				tag += " · " + m.screen.Drafts[0].Focus
+			}
+		} else if m.isMemoryReview() {
+			tag = m.screen.Subject
+			if m.screen.Subject == subjectSummary {
+				tag = "Review summary"
 			}
 		}
 		tag = m.styles.subtle().Render(fmt.Sprintf("%s   ·   %d%%", tag,

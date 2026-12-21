@@ -82,7 +82,7 @@ func TestProtocolRoundTrip(t *testing.T) {
 		f.Screen.Evidence != s.Evidence || len(f.Screen.Options) != 3 {
 		t.Fatalf("round trip: frame=%+v error=%v", f, err)
 	}
-	for _, subject := range []string{"Turn", "Trial", "Draft A", "Draft B", "Compare drafts", "Notes", "Review", "Summary"} {
+	for _, subject := range []string{"Turn", "Trial", "Draft A", "Draft B", "Compare drafts", "Notes", "Review", "Summary", "Memory", "Reason"} {
 		s.Subject = subject
 		if _, err := decodeFrame(screenWire(t, s, 1)); err != nil {
 			t.Fatalf("subject %s: %v", subject, err)
@@ -171,6 +171,8 @@ func TestProtocolValidatesScreenSemantics(t *testing.T) {
 		"lowercase slot":   func(s *screen) { s.Drafts = []draft{{Slot: "a"}} },
 		"fifth slot":       func(s *screen) { s.Drafts = []draft{{Slot: "E"}} },
 		"fifth subject":    func(s *screen) { s.Subject = "Draft E" },
+		"bad memory case":  func(s *screen) { s.Subject = "memory" },
+		"bad reason case":  func(s *screen) { s.Subject = "reason" },
 		"too many drafts":  func(s *screen) { *s = multiDraftScreen(5) },
 	}
 	for name, edit := range tests {
