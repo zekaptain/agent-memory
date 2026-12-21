@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 RECORD_VERSION = 1
+
+OutcomeStatus = Literal["completed", "cancelled", "error", "interrupted"]
+OUTCOME_STATUSES: frozenset[str] = frozenset({"completed", "cancelled", "error", "interrupted"})
 
 # Mirrors the event_kinds seed in migration 0001.
 EVENT_KINDS = frozenset(

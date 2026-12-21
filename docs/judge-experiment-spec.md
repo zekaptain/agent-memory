@@ -1260,29 +1260,53 @@ Not covered: a calibration item that has a label but no verdict from
 some judge. That judge's thresholds are still chosen without it, and
 nothing says so. Regressions are in `tests/test_judge.py`.
 
-### Multi-harness outcome triggers (`triggers_v4`), as built (2026-12-12)
+### Multi-harness outcome triggers (`triggers_v4`), as built (2026-12-20)
 
 `triggers_v3` matched only Droid's original outcome strings (`completed`,
-`cancelled`, and four provider-error codes). On real production sessions
-this dropped clean `oh-my-pi` turns (which record `outcome.content = "stop"`
-with `payload.result_kind = "text"`), `oh-my-pi` aborted/error turns whose
+`cancelled`, and four provider-error codes), hardcoded `factory-droid` in
+live-loop session discovery, and applied Droid-only provenance prefixes to
+every harness. On real production sessions this dropped clean `oh-my-pi`
+turns (which record `outcome.content = "stop"` with
+`payload.result_kind = "text"`), `oh-my-pi` aborted/error turns whose
 `content` carries a free-form error message alongside structured
 `payload.stop_reason` / `payload.result_kind`, and Droid's newer
 `model_usage_exhausted` and `model_request_rejected` outcomes.
 
-`triggers_v4` (`src/agent_memory/judge/triggers.py`) extracts
-`payload.result_kind` and `payload.stop_reason` on `outcome` events and
-evaluates outcome triggers over `outcome_reason` together with those
-structured payload fields:
+`triggers_v4` separates canonical capture semantics from per-harness legacy
+rules in three parts:
 
-- T0 clean: `completed` or `stop` (unless `interrupted` is present) with no
-  T1–T5 flags.
-- T1 cancelled: `cancelled`, `aborted`, or `session_shutdown`.
-- T2 provider/API error: `error`, `model_provider_unavailable`,
-  `model_rate_limited`, `model_authentication_failed`,
-  `model_usage_exhausted`, or `model_request_rejected`.
+1. **Canonical `payload.outcome_status` at capture time**:
+   `src/agent_memory/capture/record.py` defines `OutcomeStatus`
+   (`completed`, `cancelled`, `error`, `interrupted`; never rejected on
+   ingest so capture's never-drop rule holds). `DroidAdapter`
+   (`src/agent_memory/adapters/droid.py`) and both `oh-my-pi` mappers emit
+   `payload.outcome_status` on `outcome` records alongside raw harness
+   fields. `classify_outcome` checks canonical `payload.outcome_status`
+   first, so future harnesses work without editing `judge/triggers.py` or
+   bumping `TRIGGERS_VERSION`.
+2. **Declarative `HarnessProfile` registry**:
+   `src/agent_memory/judge/harnesses.py` centralizes per-harness legacy
+   outcome vocabularies, payload keys, provenance block regexes/SQL,
+   opening prefixes, and `EXCLUDED_AGENTS` (`("judge", "admission")`).
+   Built-in presets cover `factory-droid` and `oh-my-pi` (isolating
+   Droid-only prefixes such as `'skill "'` and `"interrupted"` from
+   `oh-my-pi` human prompts), with `DEFAULT_PROFILE` as the union fallback
+   when `agent_id` is absent or unregistered. `classify_outcome` resolves
+   legacy rows in priority order `error` → `cancelled` → `interrupted` →
+   `completed`, mapping `cancelled` to `T1`, `error` to `T2`,
+   `interrupted` to no outcome trigger, and `completed` (with no T1–T5
+   flags) to `T0`.
+3. **Shared segmentation SQL**:
+   `events_sql(sessions_table=..., session_ids=..., snippet_chars=...)` and
+   `rows_to_turn_events(...)` in `src/agent_memory/judge/triggers.py`
+   extract `payload.outcome_status`, `payload.result_kind`, and
+   `payload.stop_reason` over either `session_summary` or legacy
+   `sessions`, and are shared by `admission/yield_audit.py` instead of
+   maintaining duplicate SQL queries.
 
 Older runs (`triggers_v1`–`triggers_v3`) retain their stored `items.jsonl`
 and `triggers_version` and remain compatible with labeling, freezing,
 reporting, and admission label import. Regressions are in
-`tests/test_judge.py`.
+`tests/test_adapters.py`, `tests/test_judge.py`,
+`tests/test_judge_pipeline.py`, `tests/test_admission_yield.py`, and
+`src/agent_memory/adapters/omp/omp.test.ts`.

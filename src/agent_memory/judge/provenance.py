@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from ..config import Config
-from ..db import MemoryClient
+from ..db import MemoryClient, sql_literal
+from .harnesses import DEFAULT_PROFILE, profile_for
 from .store import JudgeError, RunStore, imports_log
 
 PROVENANCE_VERSION = "provenance_v1"
@@ -25,52 +26,44 @@ PROVENANCE_VERSION = "provenance_v1"
 CallerKind = Literal["human", "agent"]
 Provenance = Literal["human", "parent_agent", "harness"]
 
-_BLOCK = re.compile(r"<system-(reminder|notification)>.*?</system-\1>", re.DOTALL)
-# A block the inline 4 KiB cut off before its closing tag.
-_UNCLOSED = re.compile(r"<system-(?:reminder|notification)>.*\Z", re.DOTALL)
 _ROLE = re.compile(r"^\s*([A-Za-z][\w -]{0,40}?)\s*:")
 
-# Openings of what remains after the harness blocks are removed. Lowercased prefix match.
-PARENT_OPENINGS: tuple[str, ...] = (
-    "# task tool invocation",
-    "# follow-up instructions",
-    "## your assigned feature",
-)
-HARNESS_OPENINGS: tuple[str, ...] = (
-    "request interrupted by user",
-    "request cancelled by user",
-    "the user interrupted the agent",
-    "background task completed",
-    "background execute commands",
-    "script output from",
-    "[script completed",
-    "script toolu_",
-    "mcp status:",
-    'skill "',
-    "[resume the mission]",
-    "you've reached your",
-)
-HARNESS_EXACT: frozenset[str] = frozenset({"interrupted"})
+# Re-exported from DEFAULT_PROFILE for callers that inspect the default provenance rules.
+PARENT_OPENINGS: tuple[str, ...] = DEFAULT_PROFILE.parent_openings
+HARNESS_OPENINGS: tuple[str, ...] = DEFAULT_PROFILE.harness_openings
+HARNESS_EXACT: frozenset[str] = DEFAULT_PROFILE.harness_exact
 
 
-def strip_harness_blocks(text: str | None) -> tuple[str, int]:
-    """The message without its `<system-reminder>`/`<system-notification>` blocks, and how
-    many were removed."""
+def strip_harness_blocks(text: str | None, *, agent_id: str | None = None) -> tuple[str, int]:
+    """The message without its harness blocks (e.g. `<system-reminder>`/`<system-notification>`),
+    and how many were removed."""
     if not text:
         return "", 0
-    body, n = _BLOCK.subn("", text)
-    body, m = _UNCLOSED.subn("", body)
-    return body.strip(), n + m
+    profile = profile_for(agent_id)
+    body = text
+    removed = 0
+    if profile.harness_block_re is not None:
+        body, n = profile.harness_block_re.subn("", body)
+        removed += n
+    if profile.unclosed_block_re is not None:
+        body, m = profile.unclosed_block_re.subn("", body)
+        removed += m
+    return body.strip(), removed
 
 
-def message_provenance(text: str | None, caller_kind: CallerKind) -> Provenance:
-    body, _ = strip_harness_blocks(text)
+def message_provenance(
+    text: str | None, caller_kind: CallerKind, *, agent_id: str | None = None
+) -> Provenance:
+    body, _ = strip_harness_blocks(text, agent_id=agent_id)
     if not body:
         return "harness"
+    profile = profile_for(agent_id)
     head = body[:80].lower()
-    if head.startswith(PARENT_OPENINGS):
+    if profile.parent_openings and head.startswith(profile.parent_openings):
         return "parent_agent"
-    if head.startswith(HARNESS_OPENINGS) or head in HARNESS_EXACT:
+    if (profile.harness_openings and head.startswith(profile.harness_openings)) or (
+        head in profile.harness_exact
+    ):
         return "harness"
     return "parent_agent" if caller_kind == "agent" else "human"
 
@@ -152,6 +145,25 @@ def session_callers(cfg: Config, client: MemoryClient) -> dict[str, Caller]:
             start.update(_start_entry(transcripts[str(hsid)]))
         out[str(sid)] = caller_from_start(start)
     return out
+
+
+def session_agents(
+    client: MemoryClient,
+    *,
+    session_ids: Sequence[str] | None = None,
+    sessions_table: Literal["session_summary", "sessions"] = "session_summary",
+) -> dict[str, str]:
+    """Map ledger session_id -> agent_id without altering `CALLERS_SQL` or `session_callers`."""
+    if sessions_table not in ("session_summary", "sessions"):
+        raise ValueError(f"unsupported sessions table: {sessions_table!r}")
+    where = ""
+    if session_ids is not None:
+        if not session_ids:
+            return {}
+        ids = ", ".join(sql_literal(sid) for sid in session_ids)
+        where = f" WHERE session_id IN ({ids})"
+    _, rows = client.query(f"SELECT session_id::VARCHAR, agent_id FROM {sessions_table}{where}")
+    return {str(sid): str(agent_id) for sid, agent_id in rows if agent_id}
 
 
 def _start_entry(path: Path) -> dict[str, Any]:

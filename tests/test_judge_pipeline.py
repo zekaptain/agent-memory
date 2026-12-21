@@ -25,12 +25,13 @@ from agent_memory.judge import pipeline
 from agent_memory.judge.drafter import Draft
 from agent_memory.judge.lesson import Claim, Lesson
 from agent_memory.judge.pipeline import (
+    _session_ids_since,
     build_candidates,
     decide_items,
     import_sessions,
     purge_run,
 )
-from agent_memory.judge.provenance import HUMAN, SUMMARY_MIGRATION, session_callers
+from agent_memory.judge.provenance import HUMAN, SUMMARY_MIGRATION, session_agents, session_callers
 from agent_memory.judge.store import JudgeError, RunStore, imports_log, sole_writer
 from agent_memory.judge.triggers import candidates_from_turns, fetch_turn_events, segment_turns
 from tests.conftest import FIXTURES
@@ -711,3 +712,191 @@ def test_fetch_turn_events_reads_outcome_payload_signals(live_cfg, live_client):
         ("T1", "Stopped by parent agent"),
         ("T2", "400 request exceeds context size"),
     ]
+
+
+def test_fetch_turn_events_build_candidates_and_session_ids_since_multi_harness(
+    live_cfg, live_client
+):
+    t0 = datetime(2026, 12, 20, 15, 0, tzinfo=UTC)
+    records = [
+        # Unregistered future harness relying solely on canonical payload.outcome_status.
+        Record(
+            agent_id="amp",
+            harness_session_id="amp-canon-1",
+            kind="session_start",
+            ts=t0,
+            source_key="start",
+            role="harness",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="amp",
+            harness_session_id="amp-canon-1",
+            kind="user_msg",
+            ts=t0 + timedelta(seconds=1),
+            source_key="u1",
+            role="user",
+            content="Deploy service.",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="amp",
+            harness_session_id="amp-canon-1",
+            kind="assistant_msg",
+            ts=t0 + timedelta(seconds=2),
+            source_key="a1",
+            role="assistant",
+            content="Starting deploy.",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="amp",
+            harness_session_id="amp-canon-1",
+            kind="outcome",
+            ts=t0 + timedelta(seconds=3),
+            source_key="turn:u1",
+            role="harness",
+            content="custom_provider_503",
+            payload={"outcome_status": "error"},
+            session=SessionInfo(project="demo"),
+        ),
+        # oh-my-pi session with a human message "interrupted" (must NOT be dropped as harness).
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-multi-1",
+            kind="session_start",
+            ts=t0 + timedelta(seconds=10),
+            source_key="start",
+            role="harness",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-multi-1",
+            kind="user_msg",
+            ts=t0 + timedelta(seconds=11),
+            source_key="u1",
+            role="user",
+            content="interrupted",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-multi-1",
+            kind="assistant_msg",
+            ts=t0 + timedelta(seconds=12),
+            source_key="a1",
+            role="assistant",
+            content="Resuming where we left off.",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="omp-multi-1",
+            kind="outcome",
+            ts=t0 + timedelta(seconds=13),
+            source_key="turn:u1",
+            role="harness",
+            content="stop",
+            payload={"outcome_status": "completed", "stop_reason": "stop", "result_kind": "text"},
+            session=SessionInfo(project="demo"),
+        ),
+        # factory-droid session with "interrupted" (harness marker -> filtered out as non-candidate)
+        # plus a normal human turn.
+        Record(
+            agent_id="factory-droid",
+            harness_session_id="droid-multi-1",
+            kind="session_start",
+            ts=t0 + timedelta(seconds=20),
+            source_key="start",
+            role="harness",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="factory-droid",
+            harness_session_id="droid-multi-1",
+            kind="user_msg",
+            ts=t0 + timedelta(seconds=21),
+            source_key="u1",
+            role="user",
+            content="interrupted",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="factory-droid",
+            harness_session_id="droid-multi-1",
+            kind="assistant_msg",
+            ts=t0 + timedelta(seconds=22),
+            source_key="a1",
+            role="assistant",
+            content="Stopped.",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="factory-droid",
+            harness_session_id="droid-multi-1",
+            kind="outcome",
+            ts=t0 + timedelta(seconds=23),
+            source_key="turn:u1",
+            role="harness",
+            content="cancelled",
+            payload={"outcome_status": "cancelled"},
+            session=SessionInfo(project="demo"),
+        ),
+        # System sessions (judge & admission) must be excluded from _session_ids_since by default.
+        Record(
+            agent_id="judge",
+            harness_session_id="judge-sys-1",
+            kind="session_start",
+            ts=t0 + timedelta(seconds=30),
+            source_key="start",
+            role="harness",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="admission",
+            harness_session_id="admission-sys-1",
+            kind="session_start",
+            ts=t0 + timedelta(seconds=31),
+            source_key="start",
+            role="harness",
+            session=SessionInfo(project="demo"),
+        ),
+    ]
+    assert deliver(live_cfg, records).written is not None
+
+    amp_sid = ids.session_id("amp", "amp-canon-1")
+    omp_sid = ids.session_id("oh-my-pi", "omp-multi-1")
+    droid_sid = ids.session_id("factory-droid", "droid-multi-1")
+    judge_sid = ids.session_id("judge", "judge-sys-1")
+    admission_sid = ids.session_id("admission", "admission-sys-1")
+
+    # _session_ids_since picks up all non-system harnesses and excludes judge/admission.
+    since_ids = set(_session_ids_since(live_client, t0))
+    assert {amp_sid, omp_sid, droid_sid} <= since_ids
+    assert judge_sid not in since_ids
+    assert admission_sid not in since_ids
+    assert set(_session_ids_since(live_client, t0, agent_ids=["oh-my-pi"])) == {omp_sid}
+
+    # session_agents resolves agent_id cleanly.
+    agents = session_agents(live_client, session_ids=[amp_sid, omp_sid, droid_sid])
+    assert agents == {amp_sid: "amp", omp_sid: "oh-my-pi", droid_sid: "factory-droid"}
+
+    # fetch_turn_events reads outcome_status end-to-end.
+    amp_turns = segment_turns(
+        fetch_turn_events(live_client, session_ids=[amp_sid]),
+        agents=agents,
+    )
+    assert [(c.stratum, c.agent_id) for c in candidates_from_turns(amp_turns)] == [("T2", "amp")]
+
+    # build_candidates wires session_agents into segment_turns so omp keeps "interrupted" while
+    # factory-droid filters it out as a harness turn.
+    build_candidates(
+        live_cfg,
+        "multi-harness-run",
+        n=None,
+        session_ids=[amp_sid, omp_sid, droid_sid],
+    )
+    items = RunStore(live_cfg, "multi-harness-run").items()
+    by_agent = {(row["agent_id"], row["stratum"]) for row in items}
+    assert by_agent == {("amp", "T2"), ("oh-my-pi", "T0")}
