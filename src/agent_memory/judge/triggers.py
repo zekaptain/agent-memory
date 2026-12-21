@@ -1,8 +1,9 @@
-"""Turn segmentation over the ledger and the deterministic failure triggers (`triggers_v3`).
+"""Turn segmentation over the ledger and the deterministic failure triggers (`triggers_v4`).
 
 A turn is a `user_msg` and everything up to the next `outcome` event in the same session.
-Triggers read only what the ledger already records: the outcome reason, tool-result error
-flags, and the next message. They never read the agent's own claims.
+Triggers read only what the ledger already records: the outcome reason (and structured
+`stop_reason` / `result_kind` payload fields), tool-result error flags, and the next message.
+They never read the agent's own claims.
 
 Every turn records how it closed: at its `outcome`, at the `next_message` that cut it off, or
 at the `session_end` with neither. Clean controls (T0) must have completed; triggered strata
@@ -29,12 +30,21 @@ from ..capture.ids import NAMESPACE
 from ..db import MemoryClient
 from .provenance import HUMAN, Caller, Provenance, message_provenance, strip_harness_blocks
 
-TRIGGERS_VERSION = "triggers_v3"
+TRIGGERS_VERSION = "triggers_v4"
 
 # T1 cancelled, T2 error or provider failure, T3 tool error, T4 human correction,
 # T5 parent-agent correction, T0 clean.
+COMPLETED_OUTCOMES = frozenset({"completed", "stop"})
+CANCELLED_OUTCOMES = frozenset({"cancelled", "aborted", "session_shutdown"})
 PROVIDER_ERRORS = frozenset(
-    {"error", "model_provider_unavailable", "model_rate_limited", "model_authentication_failed"}
+    {
+        "error",
+        "model_provider_unavailable",
+        "model_rate_limited",
+        "model_authentication_failed",
+        "model_usage_exhausted",
+        "model_request_rejected",
+    }
 )
 STRATUM_PRIORITY = ("T2", "T1", "T3", "T4", "T5", "T0")
 TRIGGERED_STRATA = ("T1", "T3", "T4", "T5")
@@ -80,7 +90,10 @@ EVENTS_SQL = (
     "CASE WHEN e.kind = 'tool_call' THEN json_object('tool_name', "
     "json_extract_string(CAST(e.payload AS JSON), '$.tool_name')) "
     "WHEN e.kind = 'tool_result' THEN json_object('is_error', "
-    "json_extract(CAST(e.payload AS JSON), '$.is_error')) END::VARCHAR AS payload, "
+    "json_extract(CAST(e.payload AS JSON), '$.is_error')) "
+    "WHEN e.kind = 'outcome' THEN json_object('result_kind', "
+    "json_extract_string(CAST(e.payload AS JSON), '$.result_kind'), 'stop_reason', "
+    "json_extract_string(CAST(e.payload AS JSON), '$.stop_reason')) END::VARCHAR AS payload, "
     "e.parent_event_id::VARCHAR, s.started_at::VARCHAR, "
     "CASE WHEN e.kind = 'user_msg' AND e.truncated THEN e.blob_ref END AS blob_ref "
     "FROM events e JOIN session_summary s USING (session_id) "
@@ -280,18 +293,31 @@ def tool_error_facts(turn: Turn) -> dict[str, Any]:
     }
 
 
+def _outcome_signals(turn: Turn) -> set[str]:
+    signals: set[str] = set()
+    if turn.outcome_reason:
+        signals.add(turn.outcome_reason)
+    for event in turn.of_kind("outcome"):
+        payload = event.payload or {}
+        for key in ("stop_reason", "result_kind"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                signals.add(value.strip())
+    return signals
+
+
 def trigger_flags(turn: Turn) -> list[str]:
     flags = []
-    reason = turn.outcome_reason
-    if reason == "cancelled":
+    signals = _outcome_signals(turn)
+    if signals & CANCELLED_OUTCOMES:
         flags.append("T1")
-    if reason in PROVIDER_ERRORS:
+    if signals & PROVIDER_ERRORS:
         flags.append("T2")
     if any((e.payload or {}).get("is_error") for e in turn.of_kind("tool_result")):
         flags.append("T3")
     if turn.next_user is not None and is_correction(turn.next_user.snippet):
         flags.append("T4" if turn.next_provenance == "human" else "T5")
-    if not flags and reason == "completed":
+    if not flags and (signals & COMPLETED_OUTCOMES) and "interrupted" not in signals:
         flags.append("T0")
     return flags
 
