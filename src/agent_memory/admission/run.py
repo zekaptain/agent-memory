@@ -14,13 +14,14 @@ from ..db import MemoryClient, sql_literal
 from ..judge.backends import make_backend
 from ..judge.backends.base import DecisionBackend, require_remote
 from ..judge.drafter import make_drafter
+from ..judge.harnesses import EXCLUDED_AGENTS
 from ..judge.pipeline import Log, quiet
 from ..judge.projection import PROJECTION_VERSION, project_candidate
 from ..judge.provenance import require_summary, session_callers
 from ..judge.questions import QUESTIONS_VERSION
 from ..judge.store import JudgeError, RunStore, utc_now_iso
 from ..judge.triggers import candidates_from_turns, fetch_turn_events, segment_turns
-from ..judge.verdict import JUDGE_AGENT, ask_turn, judge
+from ..judge.verdict import ask_turn, judge
 from . import approver, ledger
 from .embed import make_embedder
 from .exact_values import check_draft
@@ -76,15 +77,19 @@ def _discover(cfg: Config, store: AdmissionStore, day: RunStore, cutoff: str) ->
     known = set()
     for path in (store.root / "days").glob("*/items.jsonl"):
         known.update(row["item_id"] for row in RunStore.read_jsonl(path))
+    excluded = ", ".join(sql_literal(a) for a in EXCLUDED_AGENTS)
     with MemoryClient.from_config(cfg) as client:
         _, rows = client.query(
-            "SELECT s.session_id::VARCHAR FROM session_summary s WHERE s.agent_id NOT IN "
-            f"({sql_literal(JUDGE_AGENT)}, {sql_literal(ledger.ADMISSION_AGENT)}) "
+            "SELECT s.session_id::VARCHAR, s.agent_id FROM session_summary s "
+            f"WHERE s.agent_id NOT IN ({excluded}) "
             f"AND s.started_at <= {sql_literal(cutoff)}::TIMESTAMPTZ{since}"
         )
+        session_ids = [str(r[0]) for r in rows]
+        agents = {str(r[0]): str(r[1]) for r in rows if r[1]}
         turns = segment_turns(
-            fetch_turn_events(client, session_ids=[str(r[0]) for r in rows], blob_dir=cfg.blob_dir),
+            fetch_turn_events(client, session_ids=session_ids, blob_dir=cfg.blob_dir),
             session_callers(cfg, client),
+            agents=agents,
         )
         redactor = make_redactor(cfg)
         for candidate in sorted(candidates_from_turns(turns), key=lambda c: c.item_id):

@@ -10,7 +10,7 @@ from typing import Any
 
 from ..capture import identity
 from ..capture.attribution import evidence_from_records
-from ..capture.record import Record, SessionInfo, now, parse_ts
+from ..capture.record import OutcomeStatus, Record, SessionInfo, now, parse_ts
 from .base import UnsupportedTranscript, iter_jsonl, project_of, render_tool_call, text_of
 
 AGENT_ID = "factory-droid"
@@ -57,6 +57,29 @@ HOOK_EVENTS = tuple(
 )
 
 _ASSISTANT_META = ("modelId", "apiProvider", "reasoningEffort", "compactionSummaryId")
+
+_DROID_ERROR_REASONS: frozenset[str] = frozenset(
+    {
+        "error",
+        "model_provider_unavailable",
+        "model_rate_limited",
+        "model_authentication_failed",
+        "model_usage_exhausted",
+        "model_request_rejected",
+    }
+)
+
+
+def _droid_outcome_status(reason: Any) -> OutcomeStatus | None:
+    if not isinstance(reason, str):
+        return None
+    if reason == "completed":
+        return "completed"
+    if reason == "cancelled":
+        return "cancelled"
+    if reason in _DROID_ERROR_REASONS:
+        return "error"
+    return None
 
 
 class DroidAdapter:
@@ -319,13 +342,16 @@ class DroidAdapter:
                                     "turn_complete": entry.get("resultKind") == "text",
                                 },
                             )
+                    payload: dict[str, Any] = {"resultKind": entry.get("resultKind")}
+                    if (status := _droid_outcome_status(entry.get("reason"))) is not None:
+                        payload["outcome_status"] = status
                     records.append(
                         Record(
                             **base,
                             kind="outcome",
                             source_key=str(entry.get("turnId") or f"outcome:{number}"),
                             content=entry.get("reason"),
-                            payload={"resultKind": entry.get("resultKind")},
+                            payload=payload,
                         )
                     )
                     segment_start = len(records)

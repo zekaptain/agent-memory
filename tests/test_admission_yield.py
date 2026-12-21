@@ -998,3 +998,115 @@ def test_standalone_judge_run_no_ledger_and_cli_option_guards(cfg, tmp_path, cap
     capsys.readouterr()
     assert main(["--home", str(cfg.home), "admit", "yield", "--direct", "--no-ledger"]) != 0
     capsys.readouterr()
+
+
+def test_fetch_captured_candidates_supports_summary_and_legacy_sessions_tables(
+    live_cfg, live_client, monkeypatch
+):
+    from agent_memory.admission import yield_audit as ya
+    from agent_memory.capture.pipeline import deliver
+
+    t0 = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    records = [
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="yield-omp-1",
+            kind="session_start",
+            ts=t0,
+            source_key="start",
+            role="harness",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="yield-omp-1",
+            kind="user_msg",
+            ts=t0 + timedelta(seconds=1),
+            source_key="u1",
+            role="user",
+            content="interrupted",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="yield-omp-1",
+            kind="assistant_msg",
+            ts=t0 + timedelta(seconds=2),
+            source_key="a1",
+            role="assistant",
+            content="Continuing as asked.",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="oh-my-pi",
+            harness_session_id="yield-omp-1",
+            kind="outcome",
+            ts=t0 + timedelta(seconds=3),
+            source_key="turn:u1",
+            role="harness",
+            content="stop",
+            payload={
+                "closed_by": "session_stop",
+                "outcome_status": "completed",
+                "result_kind": "text",
+                "stop_reason": "stop",
+            },
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="factory-droid",
+            harness_session_id="yield-droid-1",
+            kind="session_start",
+            ts=t0 + timedelta(seconds=10),
+            source_key="start",
+            role="harness",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="factory-droid",
+            harness_session_id="yield-droid-1",
+            kind="user_msg",
+            ts=t0 + timedelta(seconds=11),
+            source_key="du1",
+            role="user",
+            content="interrupted",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="factory-droid",
+            harness_session_id="yield-droid-1",
+            kind="assistant_msg",
+            ts=t0 + timedelta(seconds=12),
+            source_key="da1",
+            role="assistant",
+            content="Stopped.",
+            session=SessionInfo(project="demo"),
+        ),
+        Record(
+            agent_id="factory-droid",
+            harness_session_id="yield-droid-1",
+            kind="outcome",
+            ts=t0 + timedelta(seconds=13),
+            source_key="turn:du1",
+            role="harness",
+            content="cancelled",
+            payload={"resultKind": None, "outcome_status": "cancelled"},
+            session=SessionInfo(project="demo"),
+        ),
+    ]
+    assert deliver(live_cfg, records).written is not None
+
+    summary_candidates, summary_events = ya._fetch_captured_candidates(live_cfg, live_client.query)
+    assert summary_events >= len(records)
+    # oh-my-pi human prompt "interrupted" becomes a T0 candidate; Droid's "interrupted" is harness.
+    assert [(c.agent_id, c.stratum, c.outcome_reason) for c in summary_candidates] == [
+        ("oh-my-pi", "T0", "stop"),
+    ]
+
+    # Legacy table path (before migration 0009): uses events_sql(sessions_table="sessions").
+    monkeypatch.setattr(ya, "_has_summary_migration", lambda _q: False)
+    legacy_candidates, legacy_events = ya._fetch_captured_candidates(live_cfg, live_client.query)
+    assert legacy_events == summary_events
+    assert [(c.agent_id, c.stratum, c.outcome_reason) for c in legacy_candidates] == [
+        ("oh-my-pi", "T0", "stop"),
+    ]
