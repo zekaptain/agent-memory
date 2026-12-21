@@ -343,3 +343,25 @@ emitting only counts, rates, durations, and deterministic reason categories
   model-call hour beside the zero-LLM capture baseline (`0` model calls,
   `0.0s`, raw events preserved). Missing latencies and zero denominators remain
   `null` / `n/a` rather than being coerced to zero.
+
+### Auto-mode quarantine guard, per-item failure isolation, and review TTY enforcement (2026-12-20)
+
+Closed three production admission defects:
+
+- **Auto-mode duplicate and quarantine guard (`admission/ledger.py`).**
+  `write_lesson` now checks `_has_quarantine_or_retire(client, mid)` in addition
+  to `duplicate` and `plan.content_quarantined`, so auto mode never approves a
+  duplicate's canonical memory or overrides any prior human/content quarantine
+  or retirement.
+- **Per-item failure isolation (`admission/run.py`, `admission/cli.py`).**
+  `_model_call` preserves `ServerUnreachable` / `endpoints.Unreachable` as
+  `ServerUnreachable`. `_process` catches `(JudgeError, AgentMemoryError,
+  duckdb.Error)` per candidate item, logs a warning, skips the failed item, and
+  continues remaining items and days. A shared `_Failures` tracker stops early
+  after three consecutive `ServerUnreachable` errors or three consecutive
+  failures with zero items written. `run_day` advances the day watermark only
+  when `failed == 0`, and `mem admit run` reports the failed count and exits
+  `1` when any item failed.
+- **Interactive terminal check (`admission/review.py`).** `review_day` now
+  requires `sys.stdin.isatty()` before running, refusing piped stdin so an
+  automated caller cannot silently approve lessons as `human`.

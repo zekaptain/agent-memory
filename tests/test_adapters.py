@@ -11,12 +11,9 @@ import pytest
 from agent_memory.adapters import UnsupportedTranscript, get_adapter
 from agent_memory.adapters.droid import HOOK_EVENTS, DroidAdapter
 from tests.conftest import FIXTURES
+from tests.support import by_key
 
 TRANSCRIPT = FIXTURES / "droid_session.jsonl"
-
-
-def by_key(records):
-    return {(r.kind, r.source_key): r for r in records}
 
 
 def test_registry_accepts_cli_names_and_agent_ids():

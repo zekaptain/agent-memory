@@ -437,7 +437,7 @@ def extract_and_store(
         importance = _clamp_unit(entry.get("importance"), default_importance)
         confidence = _clamp_unit(entry.get("confidence"), default_confidence)
 
-        res = tools.memory_write(
+        res = tools._write_extracted_memory(
             content=content,
             memory_type=memory_type,
             relation=relation,

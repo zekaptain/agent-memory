@@ -109,8 +109,11 @@ def test_harness_session_is_shared_with_hooks(droid_tools, live_client):
 
 
 def test_remember_recall_cite_review_chain(tools, human, live_client):
-    kept = tools.remember(
-        "The user prefers uv over pip for Python work", "preference", trust_level="user"
+    kept = human.remember(
+        "The user prefers uv over pip for Python work",
+        "preference",
+        scope=tools.project,
+        trust_level="user",
     )
     assert kept["status"] == "active"
     assert not kept["deduplicated"]
@@ -216,6 +219,52 @@ def test_an_agent_cannot_approve_a_memory(tools, live_client):
     # Every other review is still the agent's to ask for.
     assert tools.review("confirm", held, "seen again")["status"] == "quarantined"
     assert tools.review("retire", held, "the limit changed")["status"] == "retired"
+
+
+def test_an_agent_cannot_write_with_user_trust(tools, human, live_client):
+    with pytest.raises(ToolError, match="only a human can write a memory with trust_level='user'"):
+        tools.remember("Always use uv", "preference", trust_level="user")
+    with pytest.raises(ToolError, match="only a human can write a memory with trust_level='user'"):
+        tools.relate("payments-api", "owned by", "Dana", trust_level="user")
+    with pytest.raises(ToolError, match="only a human can write a memory with trust_level='user'"):
+        tools.memory_write(content="Always use uv", memory_type="preference", trust_level="user")
+    with pytest.raises(ToolError, match="only a human can write a memory with trust_level='user'"):
+        tools.memory_write(
+            items=[{"content": "Batch user trust", "type": "fact", "trust_level": "user"}]
+        )
+    server = build_server(tools)
+
+    async def through_mcp():
+        from mcp.server.mcpserver.exceptions import ToolError as McpToolError
+
+        with pytest.raises(McpToolError, match="trust_level='user'"):
+            await server.call_tool(
+                "remember",
+                {"content": "MCP user trust", "type": "preference", "trust_level": "user"},
+            )
+        with pytest.raises(McpToolError, match="trust_level='user'"):
+            await server.call_tool(
+                "relate",
+                {
+                    "subject": "svc",
+                    "predicate": "uses",
+                    "object": "db",
+                    "trust_level": "user",
+                },
+            )
+
+    asyncio.run(through_mcp())
+    # A human caller is allowed to write with trust_level="user" and user_stated provenance.
+    written = human.remember(
+        "Human-stated rule", "preference", scope=tools.project, trust_level="user"
+    )
+    assert written["status"] == "active"
+    _, rows = live_client.query(
+        "SELECT m.trust_level, ms.relation FROM memories m "
+        "JOIN memory_sources ms USING (memory_id) "
+        f"WHERE m.memory_id = '{written['memory_id']}'"
+    )
+    assert rows == [("user", "user_stated")]
 
 
 def test_an_agent_cannot_queue_an_approval(down_cfg):

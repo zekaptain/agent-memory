@@ -5,24 +5,27 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 from typing import Any
+
+import duckdb
 
 from .. import endpoints
 from ..capture.pipeline import make_redactor
 from ..config import Config
-from ..db import MemoryClient, sql_literal
+from ..db import AgentMemoryError, MemoryClient, sql_literal
 from ..judge.backends import make_backend
 from ..judge.backends.base import DecisionBackend, require_remote
 from ..judge.drafter import make_drafter
 from ..judge.harnesses import EXCLUDED_AGENTS
-from ..judge.pipeline import Log, quiet
-from ..judge.projection import PROJECTION_VERSION, project_candidate
+from ..judge.pipeline import Log, _Failures, quiet
+from ..judge.projection import PROJECTION_VERSION, drafter_rendering, project_candidate
 from ..judge.provenance import require_summary, session_callers
 from ..judge.questions import QUESTIONS_VERSION
-from ..judge.store import JudgeError, RunStore, utc_now_iso
+from ..judge.store import JudgeError, RunStore, ServerUnreachable, utc_now_iso
 from ..judge.triggers import candidates_from_turns, fetch_turn_events, segment_turns
 from ..judge.verdict import ask_turn, judge
-from . import approver, ledger
+from . import AdmissionError, approver, ledger
 from .embed import make_embedder
 from .exact_values import check_draft
 from .examples import example_for
@@ -30,6 +33,14 @@ from .report import day_report
 from .store import AdmissionStore, write_jsonl
 
 DEFAULT_DRAFTER = "ollama:gemma4:26b"
+
+
+def _has_jsonl_rows(path: Path) -> bool:
+    try:
+        with path.open(encoding="utf-8") as fh:
+            return any(line.strip() for line in fh)
+    except FileNotFoundError:
+        return False
 
 
 def _local_drafter(spec: str) -> Any:
@@ -55,7 +66,12 @@ def _backend(spec: str) -> DecisionBackend:
 def _model_call(call: Callable[[], Any], subject: str) -> Any:
     try:
         return call()
-    except (JudgeError, endpoints.EgressError):
+    except (ServerUnreachable, endpoints.Unreachable):
+        raise ServerUnreachable(
+            f"{subject} failed; check the configured model service and egress settings, "
+            "then rerun mem admit run to resume"
+        ) from None
+    except (AdmissionError, JudgeError, endpoints.EgressError):
         # Model/HTTP errors can quote a private reply or request. Keep those out of
         # terminal output (and scheduler logs); completed stage files remain intact.
         raise JudgeError(
@@ -111,7 +127,13 @@ def _discover(cfg: Config, store: AdmissionStore, day: RunStore, cutoff: str) ->
             )
 
 
-def _process(cfg: Config, store: AdmissionStore, day: RunStore, log: Log) -> int:
+def _process(
+    cfg: Config,
+    store: AdmissionStore,
+    day: RunStore,
+    log: Log,
+    failures: _Failures | None = None,
+) -> tuple[int, int]:
     run = day.read_run()
     model = run["approver"]
     drafter = _local_drafter(run["drafter"])
@@ -125,100 +147,123 @@ def _process(cfg: Config, store: AdmissionStore, day: RunStore, log: Log) -> int
     scores_path = day.root / "scores.jsonl"
     scores = {row["item_id"]: row for row in RunStore.read_jsonl(scores_path)}
     done = {row["item_id"] for row in RunStore.read_jsonl(day.root / "admitted.jsonl")}
+    redactor = make_redactor(cfg)
+    tracker = failures or _Failures("admission", wrote_before=bool(done))
     count = 0
+    failed = 0
     for item in RunStore.read_jsonl(day.items_path):
         iid = item["item_id"]
         if iid in done:
             continue
         projection = day.read_projection(iid)
-        if iid not in drafts:
-            from ..judge.projection import drafter_rendering
-
-            draft = _model_call(
-                partial(drafter.draft, iid, drafter_rendering(projection)), "Admission drafting"
-            ).to_dict()
-            draft, _ = make_redactor(cfg).value(draft)
-            if not draft["declined"] and draft.get("rule"):
-                draft["exact_values"] = check_draft(draft, projection)
-            write_jsonl(day.drafts_path, [draft], append=True)
-            drafts[iid] = draft
-        draft = drafts[iid]
-        if (
-            not draft["declined"]
-            and draft.get("rule")
-            and not isinstance(draft.get("exact_values"), dict)
-        ):
-            draft = {**draft, "exact_values": check_draft(draft, projection)}
-        if iid not in verdicts:
-            turn = _model_call(
-                partial(ask_turn, backend, item, projection), "Admission turn judging"
-            )
-            judged = _model_call(
-                partial(
-                    judge,
-                    backend,
-                    item,
-                    projection,
-                    draft,
-                    model["thresholds"],
-                    run_id=day.run_id,
-                    turn=turn,
-                ),
-                "Admission draft judging",
-            )
-            write_jsonl(day.verdicts_path(backend.name), [judged.row], append=True)
-            verdicts[iid] = judged.row
-        verdict = verdicts[iid]
-        if iid not in scores:
-            embedding = (
-                _model_call(partial(embedder.embed, draft), "Admission embedding")
-                if not draft["declined"]
-                else []
-            )
-            if draft["declined"]:
-                result = {"action": "discard", "score": 0.0, "reasons": ["drafter declined"]}
-            else:
-                example = example_for(
-                    draft,
-                    item,
-                    verdict,
-                    embedding,
-                    source=f"{day.run_id}/{iid}",
-                    label=None,
-                    split="production",
+        try:
+            if iid not in drafts:
+                draft = _model_call(
+                    partial(drafter.draft, iid, drafter_rendering(projection)), "Admission drafting"
+                ).to_dict()
+                tracker.answered()
+                draft, _ = redactor.value(draft)
+                if not draft["declined"] and draft.get("rule"):
+                    draft["exact_values"] = check_draft(draft, projection)
+                write_jsonl(day.drafts_path, [draft], append=True)
+                drafts[iid] = draft
+            draft = drafts[iid]
+            if (
+                not draft["declined"]
+                and draft.get("rule")
+                and not isinstance(draft.get("exact_values"), dict)
+            ):
+                draft = {**draft, "exact_values": check_draft(draft, projection)}
+            if iid not in verdicts:
+                turn = _model_call(
+                    partial(ask_turn, backend, item, projection), "Admission turn judging"
                 )
-                example["embedder"] = model["embedder"]
-                result = approver.score(model, example, examples)
-            result = {
-                **result,
-                "item_id": iid,
-                "embedding": embedding,
-                "approver_version": model["version"],
-                "backend": backend.name,
-                "drafter": draft["drafter"],
-                "draft_hash": verdict["draft_hash"],
-            }
-            write_jsonl(scores_path, [result], append=True)
-            scores[iid] = result
-        result = ledger.admit(
-            cfg,
-            day.run_id,
-            run["created_at"],
-            item,
-            draft,
-            verdict,
-            scores[iid],
-            auto=(
-                run["mode"] == "auto"
-                and store.read_state().get("mode") == "auto"
-                and store.read_state().get("approver_version") == model["version"]
-            ),
-        )
-        write_jsonl(day.root / "admitted.jsonl", [result], append=True)
-        done.add(iid)
-        count += 1
-        log(f"processed {len(done)} lesson(s)")
-    return count
+                tracker.answered()
+                judged = _model_call(
+                    partial(
+                        judge,
+                        backend,
+                        item,
+                        projection,
+                        draft,
+                        model["thresholds"],
+                        run_id=day.run_id,
+                        turn=turn,
+                    ),
+                    "Admission draft judging",
+                )
+                tracker.answered()
+                write_jsonl(day.verdicts_path(backend.name), [judged.row], append=True)
+                verdicts[iid] = judged.row
+            verdict = verdicts[iid]
+            if iid not in scores:
+                embedding = (
+                    _model_call(partial(embedder.embed, draft), "Admission embedding")
+                    if not draft["declined"]
+                    else []
+                )
+                if not draft["declined"]:
+                    tracker.answered()
+                if draft["declined"]:
+                    result = {"action": "discard", "score": 0.0, "reasons": ["drafter declined"]}
+                else:
+                    example = example_for(
+                        draft,
+                        item,
+                        verdict,
+                        embedding,
+                        source=f"{day.run_id}/{iid}",
+                        label=None,
+                        split="production",
+                    )
+                    example["embedder"] = model["embedder"]
+                    result = approver.score(model, example, examples)
+                result = {
+                    **result,
+                    "item_id": iid,
+                    "embedding": embedding,
+                    "approver_version": model["version"],
+                    "backend": backend.name,
+                    "drafter": draft["drafter"],
+                    "draft_hash": verdict["draft_hash"],
+                }
+                write_jsonl(scores_path, [result], append=True)
+                scores[iid] = result
+            result = ledger.admit(
+                cfg,
+                day.run_id,
+                run["created_at"],
+                item,
+                draft,
+                verdict,
+                scores[iid],
+                auto=(
+                    run["mode"] == "auto"
+                    and (state := store.read_state()).get("mode") == "auto"
+                    and state.get("approver_version") == model["version"]
+                ),
+            )
+            write_jsonl(day.root / "admitted.jsonl", [result], append=True)
+            done.add(iid)
+            count += 1
+            tracker.wrote()
+            log(f"processed {len(done)} lesson(s)")
+        except (JudgeError, AgentMemoryError, duckdb.Error) as exc:
+            failed += 1
+            if isinstance(exc, JudgeError):
+                failure = exc
+                notice = str(exc)
+            else:
+                notice = (
+                    f"Admission ledger commit failed ({type(exc).__name__}); "
+                    "rerun mem admit run to resume"
+                )
+                failure = JudgeError(notice)
+            log(f"warning: skipped {iid}: {notice}")
+            stop = tracker.failed(failure)
+            if stop is not None:
+                raise JudgeError(stop) from None
+    return count, failed
 
 
 def run_day(
@@ -254,14 +299,18 @@ def run_day(
         require_summary(cfg, client)  # Before an older day is resumed or a day file is made.
     day = day or datetime.now(UTC).strftime("%Y-%m-%d")
     target = store.day(day)
+    failures = _Failures("admission", wrote_before=_has_jsonl_rows(target.root / "admitted.jsonl"))
     count = 0
+    failed = 0
     for path in sorted((store.root / "days").glob("*/run.json")):
         if path.parent != target.root:
             old = store.day(path.parent.name)
             items = RunStore.read_jsonl(old.items_path)
             done = {r["item_id"] for r in RunStore.read_jsonl(old.root / "admitted.jsonl")}
             if any(i["item_id"] not in done for i in items):
-                count += _process(cfg, store, old, log)
+                done_count, failed_count = _process(cfg, store, old, log, failures)
+                count += done_count
+                failed += failed_count
     cutoff = utc_now_iso()
     if not target.exists():
         target.create(
@@ -278,12 +327,16 @@ def run_day(
         if backend is not None and make_backend(backend).name != run["approver"]["backend"]:
             raise JudgeError("this day is pinned to a different backend; resume without --backend")
     _discover(cfg, store, target, cutoff)
-    count += _process(cfg, store, target, log)
-    store.write_state(watermark=cutoff)
+    done_count, failed_count = _process(cfg, store, target, log, failures)
+    count += done_count
+    failed += failed_count
+    if failed == 0:
+        store.write_state(watermark=cutoff)
     summary = day_report(target)
     return {
         "day": day,
         "processed": count,
+        "failed": failed,
         "mode": target.read_run()["mode"],
         "lessons": summary["lessons"],
         "exact_values_failed": summary["exact_values"]["failed"],

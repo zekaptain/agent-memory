@@ -388,3 +388,47 @@ def test_queued_memory_and_action_records_create_rows(writer, live_client):
     ) == [("retired",)]
     again = writer.write([action_rec])
     assert (again.actions, again.skipped) == (0, 1)
+
+
+def test_agent_memory_write_cannot_claim_user_trust_on_replay(writer, live_client):
+    hsid = "w-user-trust-refused"
+    result = writer.write(
+        [
+            rec(hsid, "user_msg", "u1"),
+            rec(
+                hsid,
+                "memory_write",
+                "forged-user-trust",
+                memory={
+                    "content": "Forged user trust memory",
+                    "type": "fact",
+                    "scope": "demo",
+                    "trust_level": "user",
+                },
+            ),
+        ]
+    )
+    assert [(r.index, r.record.source_key) for r in result.rejected] == [(1, "forged-user-trust")]
+    assert "trust_level='user'" in result.rejected[0].reason
+    mid = ids.memory_id("factory-droid", hsid, "forged-user-trust")
+    assert rows(live_client, f"SELECT 1 FROM memories WHERE memory_id = {sql_literal(mid)}") == []
+    # A human record may claim trust_level="user".
+    human_rec = rec(
+        hsid,
+        "memory_write",
+        "human-user-trust",
+        agent_id="human",
+        memory={
+            "content": "Genuine human rule",
+            "type": "preference",
+            "scope": "demo",
+            "trust_level": "user",
+        },
+    )
+    ok = writer.write([human_rec])
+    assert ok.rejected == []
+    hmid = ids.memory_id("human", hsid, "human-user-trust")
+    assert rows(
+        live_client,
+        f"SELECT trust_level FROM memories WHERE memory_id = {sql_literal(hmid)}",
+    ) == [("user",)]

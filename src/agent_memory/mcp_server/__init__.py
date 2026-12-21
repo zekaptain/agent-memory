@@ -151,13 +151,13 @@ DEFAULT_TOOL_DESCRIPTIONS: dict[str, str] = {
     ),
     "remember": (
         "Store one durable memory: a fact, preference, decision, procedure, observation,\n"
-        "or profile attribute. Not for transient task state. trust_level: user (the user said\n"
-        "it), agent (you inferred it), tool (came from tool output; quarantined until the user\n"
-        "approves it). Content with invisible or direction-changing characters or\n"
-        "instruction-like text is also written quarantined regardless of trust_level and waits\n"
-        "for the user to approve it with `mem review`.\n"
-        "Pass supersedes=<memory_id> when correcting an existing memory. Identical content\n"
-        "in the same scope is confirmed rather than duplicated."
+        "or profile attribute. Not for transient task state. trust_level: agent (default, you\n"
+        "inferred or summarized it), tool (came from tool output; quarantined until the user\n"
+        "approves it). Only human CLI sessions may write trust_level='user'. Content with\n"
+        "invisible or direction-changing characters or instruction-like text is also written\n"
+        "quarantined regardless of trust_level and waits for the user to approve it with\n"
+        "`mem review`. Pass supersedes=<memory_id> when correcting an existing memory.\n"
+        "Identical content in the same scope is confirmed rather than duplicated."
     ),
     "cite": (
         "Record what an answer was based on: the recall it used and the memories it relied\n"

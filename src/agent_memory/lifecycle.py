@@ -47,6 +47,19 @@ def check_asker(agent_id: str, action: str) -> None:
         raise LifecycleError("only a human approves a memory; ask the user to run `mem review`")
 
 
+def check_trust_level(agent_id: str, trust_level: str) -> None:
+    """Refuse `user` trust from non-human callers.
+
+    Only `human` (or server-side explicit-user cue extraction) may record a memory with
+    `trust_level='user'` and `user_stated` provenance. Agents calling MCP, bridge, or
+    record-stream writes may claim `agent` or `tool` trust only.
+    """
+    if trust_level == "user" and agent_id != HUMAN_AGENT:
+        raise LifecycleError(
+            "only a human can write a memory with trust_level='user'; use 'agent' or 'tool'"
+        )
+
+
 def stable_id(seed: str, purpose: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"agent-memory:lifecycle:{seed}:{purpose}"))
 

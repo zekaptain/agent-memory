@@ -12,7 +12,7 @@ from ..capture.session import LedgerSession, Observed, event_row
 from ..config import Config
 from ..db import MemoryClient, retrying, sql_literal
 from ..judge.verdict import Verdict
-from ..lifecycle import HUMAN_AGENT, LifecyclePlan, stable_id
+from ..lifecycle import HUMAN_AGENT, TERMINAL, LifecyclePlan, stable_id
 
 ADMISSION_AGENT = "admission"
 OBSERVED = Observed("mem admit", "record", "mem_admit_v1")
@@ -140,7 +140,11 @@ def admit(
                 ],
             )
             if human_action is not None or (
-                auto and result["action"] == "write" and mid not in plan.content_quarantined
+                auto
+                and result["action"] == "write"
+                and not duplicate
+                and mid not in plan.content_quarantined
+                and (mid in plan.memories or not _has_quarantine_or_retire(client, mid))
             ):
                 action = human_action or {
                     "action_id": stable_id(eid, "approve"),
@@ -180,12 +184,16 @@ def review_memory(cfg: Config, memory_id: str, action: dict[str, Any]) -> str:
         return retrying(attempt)
 
 
+def _has_quarantine_or_retire(client: MemoryClient, memory_id: str) -> bool:
+    _, rows = client.query(
+        "SELECT 1 FROM memory_actions "
+        f"WHERE memory_id = {sql_literal(memory_id)} "
+        "AND action IN ('quarantine', 'retire') LIMIT 1"
+    )
+    return bool(rows)
+
+
 def terminal_memory(cfg: Config, memory_id: str) -> bool:
     with MemoryClient.from_config(cfg) as client:
         plan = LifecyclePlan(client)
-        return plan.memory(plan.resolve(memory_id)).get("status") in {
-            "retired",
-            "superseded",
-            "expired",
-            "deduplicated",
-        }
+        return plan.memory(plan.resolve(memory_id)).get("status") in TERMINAL

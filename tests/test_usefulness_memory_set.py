@@ -45,14 +45,14 @@ def _seed_source_home(tmp_path: Path) -> tuple[Config, datetime, datetime]:
                 content="Always format Python with Ruff at 100 chars.",
                 memory_type="preference",
                 scope="global",
-                trust_level="user",
+                trust_level="agent",
             )
             # 2. Active project decision expiring INSIDE [cutoff, last_day]
             tools.remember(
                 content="Staging endpoint is port 8081 until migration completes.",
                 memory_type="decision",
                 scope="alpha",
-                trust_level="user",
+                trust_level="agent",
                 expires_at=(now + timedelta(days=5)).isoformat(),
             )
             # 3. Pending procedure whose valid_from starts INSIDE [cutoff, last_day]
@@ -60,7 +60,7 @@ def _seed_source_home(tmp_path: Path) -> tuple[Config, datetime, datetime]:
                 content="New release checklist takes effect next week.",
                 memory_type="procedure",
                 scope="alpha",
-                trust_level="user",
+                trust_level="agent",
                 valid_from=(now + timedelta(days=3)).isoformat(),
             )
             # 4. Quarantined tool fact with valid_to INSIDE [cutoff, last_day]
@@ -77,7 +77,7 @@ def _seed_source_home(tmp_path: Path) -> tuple[Config, datetime, datetime]:
                 content="Deprecated flag --old-mode.",
                 memory_type="fact",
                 scope="alpha",
-                trust_level="user",
+                trust_level="agent",
                 expires_at=(now + timedelta(days=7)).isoformat(),
             )
             tools.review(
@@ -92,7 +92,7 @@ def _seed_source_home(tmp_path: Path) -> tuple[Config, datetime, datetime]:
                 content="Already expired note with later valid_to.",
                 memory_type="fact",
                 scope="beta",
-                trust_level="user",
+                trust_level="agent",
                 expires_at=(now - timedelta(hours=2)).isoformat(),
                 valid_to=(now + timedelta(days=6)).isoformat(),
             )
@@ -101,7 +101,7 @@ def _seed_source_home(tmp_path: Path) -> tuple[Config, datetime, datetime]:
                 content="Long-lived service architecture note.",
                 memory_type="fact",
                 scope="global",
-                trust_level="user",
+                trust_level="agent",
                 expires_at=(now + timedelta(days=60)).isoformat(),
             )
         finally:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import sys
 import textwrap
 from datetime import UTC, datetime
 from typing import Any
@@ -334,6 +335,11 @@ def review_day(
     plain: bool = False,
     again: bool = False,
 ) -> dict[str, int]:
+    if not sys.stdin.isatty():
+        raise JudgeError(
+            "reviewing admission lessons takes a human at a terminal; "
+            "run `mem admit review` yourself"
+        )
     controller = ReviewController(cfg, day, discards=discards, seed=seed, limit=limit, again=again)
     drive(controller, plain=plain)
     return {"reviewed": controller.saved, "skipped": controller.skipped}

@@ -35,7 +35,9 @@ from agent_memory.judge.label_controller import Action
 from agent_memory.judge.label_frontend import PlainFrontend
 from agent_memory.judge.lesson import Claim, Lesson
 from agent_memory.judge.questions import DEFAULT_THRESHOLDS
-from agent_memory.judge.store import JudgeError, RunStore
+from agent_memory.judge.store import JudgeError, RunStore, ServerUnreachable
+from agent_memory.mcp_server.tools import MemoryTools
+from tests.support import Terminal
 
 
 @pytest.fixture
@@ -304,6 +306,154 @@ def test_auto_adds_approval(admission_live, models, monkeypatch):
     assert "0.95" in reason
 
 
+def test_auto_mode_does_not_approve_quarantined_duplicate(admission_live, models, monkeypatch):
+    cfg = admission_live
+    store = install_model(cfg)
+    monkeypatch.setattr(run.approver, "can_auto", lambda model, min_writes=20: True)
+    store.write_state(mode="auto", approver_version="synthetic-v1")
+
+    # Pre-seed the canonical memory with the same rule and quarantine it as a human.
+    human = MemoryTools(cfg, "human", project="synthetic-project")
+    try:
+        canonical = human.remember(
+            "Use the synthetic project setup.",
+            "fact",
+            scope="synthetic-project",
+            trust_level="user",
+        )["memory_id"]
+        human.review("quarantine", canonical, "needs manual verification")
+    finally:
+        human.close()
+
+    assert query(cfg, "SELECT status FROM memory_status") == [("quarantined",)]
+    capture(cfg)
+    run.run_day(cfg, day="2026-11-10")
+    # Duplicate confirms the canonical memory without overriding human quarantine.
+    assert query(cfg, "SELECT status FROM memory_status") == [("quarantined",)]
+    actions = query(cfg, "SELECT action, actor FROM memory_actions ORDER BY created_at")
+    assert ("quarantine", "human") in actions
+    assert ("confirm", "admission") in actions
+    assert all(action != "approve" for action, _ in actions)
+
+
+def test_per_item_failure_continues_remaining_items_and_days(admission_live, models, monkeypatch):
+    cfg = admission_live
+    store = install_model(cfg)
+    capture(cfg, session="day1-sess", count=2)
+    calls: list[str] = []
+    fail_first = True
+
+    def make_draft(iid: str) -> Draft:
+        return Draft.from_lesson(
+            iid,
+            Lesson(
+                rule=f"Rule for {iid}.",
+                kind="project_fact",
+                claims=[Claim(text="The synthetic evidence is available.", cited=(2,))],
+            ),
+            drafter="ollama:synthetic",
+            model_snapshot="test",
+            latency_ms=1,
+        )
+
+    class FlakyDrafter:
+        def draft(self, iid, state):
+            calls.append(iid)
+            if fail_first and len(calls) == 1:
+                raise JudgeError("bad reply: PRIVATE_ITEM_SECRET")
+            return make_draft(iid)
+
+    monkeypatch.setattr(run, "make_drafter", lambda spec: FlakyDrafter())
+    first = run.run_day(cfg, day="2026-11-09")
+    assert first["processed"] == 1
+    assert first["failed"] == 1
+    assert store.read_state().get("watermark") is None
+    assert len(query(cfg, "SELECT * FROM memories")) == 1
+
+    # Add a turn on the next day while the older day still has one failing item.
+    capture(cfg, session="day2-sess", count=1)
+    failed_iid = calls[0]
+
+    class StillFailingFirstDrafter:
+        def draft(self, iid, state):
+            if iid == failed_iid:
+                raise JudgeError("still bad: PRIVATE_ITEM_SECRET")
+            return make_draft(iid)
+
+    monkeypatch.setattr(run, "make_drafter", lambda spec: StillFailingFirstDrafter())
+    second = run.run_day(cfg, day="2026-11-10")
+    # Failing item in the older day did not stop today's day from processing its turn.
+    assert second["processed"] == 1
+    assert second["failed"] == 1
+    assert store.read_state().get("watermark") is None
+    assert len(query(cfg, "SELECT * FROM memories")) == 2
+
+    # Once the flaky item succeeds, only that item runs and the watermark advances.
+    fail_first = False
+    monkeypatch.setattr(run, "make_drafter", lambda spec: FlakyDrafter())
+    third = run.run_day(cfg, day="2026-11-10")
+    assert third["processed"] == 1
+    assert third["failed"] == 0
+    assert store.read_state().get("watermark") is not None
+    assert len(query(cfg, "SELECT * FROM memories")) == 3
+
+
+def test_three_consecutive_unreachable_failures_stop_early(admission_live, models, monkeypatch):
+    cfg = admission_live
+    install_model(cfg)
+    capture(cfg, session="down-sess", count=4)
+    seen = 0
+
+    class DownDrafter:
+        def draft(self, iid, state):
+            nonlocal seen
+            seen += 1
+            raise ServerUnreachable("connection refused")
+
+    monkeypatch.setattr(run, "make_drafter", lambda spec: DownDrafter())
+    with pytest.raises(JudgeError, match="could not be reached 3 times in a row"):
+        run.run_day(cfg, day="2026-11-10")
+    assert seen == 3
+
+
+def test_embedder_unreachable_raises_server_unreachable(monkeypatch):
+    from agent_memory import endpoints
+    from agent_memory.admission import embed
+
+    def raise_unreachable(*args, **kwargs):
+        raise endpoints.Unreachable("connection refused")
+
+    monkeypatch.setattr(endpoints, "post_json", raise_unreachable)
+    embedder = embed.make_embedder("ollama:synthetic")
+    with pytest.raises(ServerUnreachable, match="could not be reached"):
+        embedder.embed({"rule": "Use pytest.", "kind": "project_fact", "claims": ["pytest works."]})
+
+
+def test_admit_review_refuses_piped_stdin(admission_live, models, monkeypatch, capsys):
+    cfg = admission_live
+    install_model(cfg)
+    capture(cfg)
+    run.run_day(cfg, day="2026-11-10")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("1\n2\n1\n"))
+    with pytest.raises(JudgeError, match="human at a terminal"):
+        review_day(cfg, "2026-11-10", plain=True)
+    args = [
+        "--home",
+        str(cfg.home),
+        "--port",
+        str(cfg.port),
+        "admit",
+        "review",
+        "--day",
+        "2026-11-10",
+        "--plain",
+    ]
+    assert main(args) == 1
+    assert "human at a terminal" in capsys.readouterr().err
+    assert query(cfg, "SELECT * FROM memory_actions") == []
+    assert query(cfg, "SELECT status FROM memory_status") == [("quarantined",)]
+
+
 def test_old_auto_day_cannot_borrow_new_approver_permission(
     admission_live,
     models,
@@ -428,7 +578,7 @@ def test_plain_review_blinded_actions_and_examples(
     store = install_model(cfg)
     capture(cfg)
     run.run_day(cfg, day="2026-11-10")
-    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{answer}\n2\n1\n"))
+    monkeypatch.setattr(sys, "stdin", Terminal(f"{answer}\n2\n1\n"))
     output = io.StringIO()
     monkeypatch.setattr(sys, "stdout", output)
     assert review_day(cfg, "2026-11-10", plain=True)["reviewed"] == 1
@@ -815,6 +965,7 @@ def test_go_review_session_drives_same_screens(admission_live, models, monkeypat
         def close(self):
             closed.append(True)
 
+    monkeypatch.setattr(sys, "stdin", Terminal(""))
     monkeypatch.setattr(label_frontend, "GoFrontend", Frontend)
     monkeypatch.setattr(label_frontend, "automatic_plain", lambda: False)
     monkeypatch.setattr(label_frontend, "frontend_binary", lambda **kwargs: Path("/helper"))

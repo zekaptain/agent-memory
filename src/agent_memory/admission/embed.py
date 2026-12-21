@@ -8,6 +8,7 @@ from typing import Any
 
 from .. import endpoints
 from ..capture.redact import Redactor
+from ..judge.store import ServerUnreachable
 from . import AdmissionError
 
 DEFAULT_EMBEDDER = "ollama:nomic-embed-text"
@@ -66,6 +67,8 @@ class Embedder:
             response, _ = endpoints.post_json(
                 self.url, {"model": self.model, "input": text, "truncate": False}
             )
+        except endpoints.Unreachable:
+            raise ServerUnreachable("admission embedding service could not be reached") from None
         except endpoints.EgressError:
             # HTTP errors can echo the request body. Do not expose lesson text in errors.
             raise AdmissionError("admission embedding request failed") from None

@@ -2673,3 +2673,48 @@ reuse the existing `MemoryTools.relate` and `MemoryTools.graph` methods, share t
 common memory-write argument parser with `remember`, preserve quarantine screening,
 spooling when the server is down, and recorded `graph_hop_v1` retrievals in the
 caller's session.
+
+### Enforcing `trust_level` on agent writes (2026-12-20)
+
+Added `lifecycle.check_trust_level(agent_id, trust_level)` and enforced it at
+both write entry points so non-`human` callers cannot bypass quarantine by
+claiming `trust_level='user'`:
+
+- **Tool and bridge writes (`mcp_server/tools.py`).** `MemoryTools._write_memory`
+  rejects `trust_level='user'` whenever `self.agent_id != "human"` (covering
+  `remember`, `relate`, `memory_write`, batch writes, `mem-mcp`, and
+  `mem bridge`). Automatic explicit-user-cue turn extraction
+  (`capture/extract.py`) calls an internal `_write_extracted_memory(...)`
+  helper when online and downgrades spooled offline
+  extractions to `trust_level='agent'` so spooled agent records cannot claim
+  user trust on replay.
+- **Spool and record-stream replay (`capture/writer.py`).** `_memory_row`
+  validates `check_trust_level(rec.agent_id, trust_level)`, rejecting any
+  non-human `memory_write` record that claims `trust_level='user'` to
+  `spool/failed/`.
+
+### Historical omp transcript import (2026-12-20)
+
+Added `OmpAdapter` (`src/agent_memory/adapters/omp_transcript.py`), registered
+in `src/agent_memory/adapters/__init__.py` under `omp` and `oh-my-pi`
+(`HARNESS_NAMES = ("droid", "omp")`) so `mem ingest --harness omp --transcript
+<path>` imports historical `~/.omp/agent/sessions/**/*.jsonl` transcripts:
+
+- **Format handling.** Accepts omp v3 session JSONL files (including leading
+  `title` entries before the `session` header) and rejects non-session files
+  such as `changes.jsonl` or Droid transcripts with `UnsupportedTranscript`.
+  Ignores non-conversation message roles (`fileMention`, `developer`,
+  `custom`) and metadata entries (`title`, `model_change`,
+  `thinking_level_change`, `session_init`, `model_usage`, `title_change`,
+  `credential_pin`, `custom`, `custom_message`, `branch_summary`, `label`) without
+  recording unsupported-entry warnings; thinking blocks remain opt-in via
+  `--include-thinking`.
+- **Live-capture idempotency.** Emits the same deterministic
+  `(kind, source_key)` pairs as `src/agent_memory/adapters/omp/mapper.ts`
+  (`session_start` -> `hsid`, `user_msg`/`assistant_msg` -> entry id,
+  `tool_call`/`tool_result` -> `toolCallId`, `compaction` -> entry id,
+  `outcome` -> `turn:<prompt_entry_id>` with canonical `outcome_status`, and
+  `session_end` -> `session_end:<session_exit_id>`), so importing a transcript
+  over a live-captured session inserts only missing events and never creates
+  duplicates. `from_hook` refuses shell-hook calls because live omp capture
+  runs through the TypeScript extension and `mem records`.

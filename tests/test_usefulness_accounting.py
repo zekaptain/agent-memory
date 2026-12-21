@@ -110,13 +110,13 @@ def _make_seeded_home_with_history(
                 "answer() must return 42 for demo-proj",
                 "fact",
                 scope=project,
-                trust_level="user",
+                trust_level="agent",
             )
             r2 = tools.remember(
                 "verify answer() returns 42 with pytest",
                 "procedure",
                 scope=project,
-                trust_level="user",
+                trust_level="agent",
             )
             mem1 = str(r1["memory_id"])
             mem2 = str(r2["memory_id"])

@@ -15,7 +15,7 @@ As of 2026-11-25.
 | Phase 0.5: trial of ai-memory | Not started | below |
 | Phase 1a: capture path | Done | [phase-1-spec.md](phase-1-spec.md) |
 | Phase 1b: in-session tools | Done | [phase-1-spec.md](phase-1-spec.md) |
-| Phase 2: harness adapters | Droid hooks and transcript import are built and checked against real payloads, and `mem hooks install` writes Droid's hooks. omp capture is built as a TypeScript extension (`src/agent_memory/adapters/omp/`) feeding `mem records`, managed by `mem extension install`. Vibe and Amp have no adapter; one for Vibe, written from its documentation, was removed on 2026-11-11. | below |
+| Phase 2: harness adapters | Droid hooks and transcript import are built and checked against real payloads, and `mem hooks install` writes Droid's hooks. omp live capture is built as a TypeScript extension (`src/agent_memory/adapters/omp/`) feeding `mem records`, managed by `mem extension install`, and `OmpAdapter` (`src/agent_memory/adapters/omp_transcript.py`) imports historical omp session transcripts via `mem ingest --harness omp --transcript`. Vibe and Amp have no adapter; one for Vibe, written from its documentation, was removed on 2026-11-11. | below |
 | Phase 3: audit tooling | Not started. `mem audit check` exists, but as a preflight for migrations, not as the commands below. | below |
 | Phase 4: memory quality | Partly built: the relation graph's first step and lesson admission (migration 0007). | below, [admission-spec.md](admission-spec.md) |
 | Phase 5: Markdown projection | Not started | below |
@@ -659,11 +659,6 @@ without session-start injection (MEM-7, MEM-8); re-measure once
 
 Verified against the code in the audit of 2026-11 and still open.
 
-- Admission in auto mode can approve the canonical memory of a duplicate
-  even when a human quarantined that memory (`admission/ledger.py`,
-  `lifecycle.py`). Auto mode is not in use.
-- One admission item that fails stops the items and the days after it
-  (`admission/run.py`).
 - A model server that accepts a connection and never answers is not told
   apart from a slow item. `mem judge draft` and `decide` then wait out
   the timeout twice for every remaining item and skip each one
@@ -672,17 +667,14 @@ Verified against the code in the audit of 2026-11 and still open.
   judged every calibration item. A judge that skipped items gets its
   thresholds from the ones it judged, and nothing says so
   (`judge/report.py`).
-- A caller chooses the `trust_level` of what it remembers and nothing
-  checks it. A memory an agent writes with `user` trust is recalled
-  without an approval (`mcp_server/tools.py`).
-- Only a human approves a memory, but the tools keep that rule and the
-  server does not. Every client holds the same token, so a process that
-  inserts into the ledger directly can record an approval as `human`.
-  `mem review approve` asks for a terminal, which a pseudo-terminal
-  satisfies. `mem admit review` makes no such check: when its input is
-  piped it falls back to the `--plain` prompts, reads the answers, and
-  records a Yes as an approval by `human` (`lifecycle.py`, `review.py`,
-  `admission/review.py`).
+- Only a human approves a memory or writes `trust_level='user'`, and
+  `mem review approve` and `mem admit review` both refuse piped stdin
+  (`lifecycle.py`, `mcp_server/tools.py`, `capture/writer.py`,
+  `review.py`, `admission/review.py`), though a pseudo-terminal still
+  satisfies `isatty()`. Those rules are still enforced by the tools and
+  writer rather than by `mem serve`: every client holds the same Quack
+  token, so a process that inserts into the ledger directly can still
+  record an approval as `human`.
 - A memory that admission wrote and a human approves or retires with
   `mem review` gives the fitted approver no example. Only
   `mem admit review` records one (`review.py`).
@@ -897,7 +889,20 @@ experiment.
   new strategy for the recall path.
 - Run the memory usefulness experiment.
 - Per-harness tokens, so that the server and not only the tools keeps
-  the rule that only a human approves a memory.
+  the rule that only a human approves a memory. Evaluated on 2026-12-20
+  against DuckDB 2.0.0 Quack: `quack_authentication_function(connection_id,
+  client_token, server_token)` and `quack_authorization_function(connection_id,
+  query)` share `connection_id`, and `quack_active_connections()` is
+  visible inside triggers. However, `MemoryClient.insert()` streams rows
+  via `INSERT INTO main.memory_actions SELECT * FROM
+  scan_data_from_quack_client(...)`, so SQL-only `mem_authorize` sees
+  only the target table name and not `actor`/`action` values; and Python
+  UDFs registered via `con.create_function` trigger nanobind refcount
+  leaks on exit in DuckDB 2.0.0. Server-side enforcement therefore needs
+  either table-level role separation (e.g. a non-human token denied
+  `INSERT INTO main.memory_actions` or restricted to a staged SQL view)
+  or a native SQL/trigger lookup against connection state without Python
+  UDFs.
 - Hybrid recall, once the usefulness experiment shows where text match
   fails.
 - A restore that is verified, blobs included.
@@ -1083,13 +1088,17 @@ Proposed on 2026-11-24, with the choice of omp. None is approved:
 - The judge and admission reading omp sessions: an author for each
   message, the outcome of a turn, and the evidence attribution needs.
 - An import of omp's transcripts, for the sessions from before the
-  extension was installed. MEM-37 captures from then on.
+  extension was installed. Built on 2026-12-20 (`OmpAdapter` in
+  `src/agent_memory/adapters/omp_transcript.py`, registered under `omp`
+  and `oh-my-pi` for `mem ingest --harness omp --transcript <path>`);
+  matches `adapters/omp/mapper.ts` `(kind, source_key)` identity so
+  historical imports are idempotent with live-captured sessions.
 
 ## Open decisions
 
-- Should `mem admit review` and `mem judge label` take their answers
-  from a terminal only, as `mem review approve` does? Both read piped
-  answers today.
+- Should `mem judge label` take its answers from a terminal only, as
+  `mem review approve` and (since 2026-12-20) `mem admit review` do?
+  `mem judge label` still reads piped answers today.
 - Should a refused approval leave a row in the ledger? Today one the
   tool refuses leaves none.
 - Should a Droid session captured from start to end be able to read as

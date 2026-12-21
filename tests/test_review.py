@@ -46,6 +46,7 @@ from agent_memory.review import (
     waiting,
 )
 from agent_memory.smoke import free_port
+from tests.support import Terminal
 from tests.test_cli import Mem
 
 
@@ -67,13 +68,6 @@ def agent(live_cfg, scope):
     tools = MemoryTools(live_cfg, "factory-droid", project=scope)
     yield tools
     tools.close()
-
-
-class Terminal(io.StringIO):
-    """Standard input while a human types at a terminal."""
-
-    def isatty(self) -> bool:
-        return True
 
 
 def typed(monkeypatch, text: str) -> None:
