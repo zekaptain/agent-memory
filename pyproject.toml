@@ -3,6 +3,8 @@ name = "agent-memory"
 version = "0.1.0"
 description = "Shared, auditable memory ledger for AI coding agents, backed by DuckDB 2.0 and served over Quack."
 readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "duckdb>=2.0.0",

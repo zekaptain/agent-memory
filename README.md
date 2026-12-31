@@ -830,3 +830,9 @@ Applied migrations are checksummed and must not be edited.
   attribution, preflight, and rollout policy.
 - [Usefulness experiment](docs/memory-utility-evaluation-spec.md): the
   design and the plan of its build. Nothing is built or run yet.
+
+## License
+
+agent-memory is licensed under the [GNU Affero General Public License](LICENSE),
+version 3 or any later version (`AGPL-3.0-or-later`). This license grants no
+rights to the memories or session data stored in your ledger.
