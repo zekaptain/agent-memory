@@ -100,7 +100,7 @@ jobs:
           from pathlib import Path
 
           version = os.environ["VERSION"]
-          expected_wheel = Path("dist") / f"agent_memory-{version}-py3-none-any.whl"
+          expected_wheel = Path("dist") / f"nucifraga-{version}-py3-none-any.whl"
           if not expected_wheel.is_file():
               raise SystemExit(f"Expected wheel not found: {expected_wheel}")
 
@@ -116,7 +116,7 @@ jobs:
               for n in names
               if not (
                   n.startswith("agent_memory/")
-                  or n.startswith(f"agent_memory-{version}.dist-info/")
+                  or n.startswith(f"nucifraga-{version}.dist-info/")
               )
           )
           if bad_prefix:
@@ -201,10 +201,10 @@ jobs:
             --python "$VENV/bin/python" \
             --constraint dist/constraints.txt \
             --only-binary=:all: \
-            "dist/agent_memory-${VERSION}-py3-none-any.whl"
+            "dist/nucifraga-${VERSION}-py3-none-any.whl"
           ACTUAL="$("$VENV/bin/mem" --version)"
           echo "$ACTUAL"
-          test "$ACTUAL" = "agent-memory ${VERSION}"
+          test "$ACTUAL" = "nucifraga ${VERSION}"
           test -x "$VENV/bin/mem-mcp"
           if "$VENV/bin/mem-mcp" >/dev/null 2>&1; then
             echo "Expected mem-mcp to refuse running without AGENT_MEMORY_AGENT"
@@ -219,8 +219,8 @@ jobs:
           python3 scripts/render_homebrew_formula.py \
             --version "$VERSION" \
             --checksums dist/SHA256SUMS.txt \
-            --output "$RUNNER_TEMP/agent-memory.rb"
-          cat "$RUNNER_TEMP/agent-memory.rb"
+            --output "$RUNNER_TEMP/nucifraga.rb"
+          cat "$RUNNER_TEMP/nucifraga.rb"
 
   publish-pypi:
     name: Publish wheel to PyPI

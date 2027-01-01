@@ -40,20 +40,21 @@ def test_render_homebrew_formula_template_placeholders() -> None:
     mod = _load_formula_module()
     formula = mod.render_formula("0.1.0")
 
-    assert "class AgentMemory < Formula" in formula
-    assert 'homepage "https://github.com/zekaptain/agent-memory"' in formula
+    assert "class Nucifraga < Formula" in formula
+    assert 'homepage "https://github.com/zekaptain/nucifraga"' in formula
     assert 'version "0.1.0"' in formula
     assert (
-        'url "https://github.com/zekaptain/agent-memory/releases/download/v0.1.0/'
-        'agent_memory-0.1.0-py3-none-any.whl", using: :nounzip'
+        'url "https://github.com/zekaptain/nucifraga/releases/download/v0.1.0/'
+        'nucifraga-0.1.0-py3-none-any.whl", using: :nounzip'
     ) in formula
+    assert 'wheel = buildpath/"nucifraga-#{version}-py3-none-any.whl"' in formula
     assert formula.count('sha256 "REPLACE_WITH_RELEASE_SHA256"') == 2
     assert 'license "AGPL-3.0-or-later"' in formula
     assert 'depends_on "python@3.12"' in formula
     assert 'depends_on "uv"' in formula
     assert 'resource "constraints" do' in formula
     assert (
-        'url "https://github.com/zekaptain/agent-memory/releases/download/v0.1.0/constraints.txt"'
+        'url "https://github.com/zekaptain/nucifraga/releases/download/v0.1.0/constraints.txt"'
     ) in formula
     assert 'venv = libexec/"venv"' in formula
     assert '"venv", "--python", python, venv' in formula
@@ -62,7 +63,7 @@ def test_render_homebrew_formula_template_placeholders() -> None:
     assert 'bin.install_symlink venv/"bin/mem"' in formula
     assert 'bin.install_symlink venv/"bin/mem-mcp"' in formula
     assert "test do" in formula
-    assert 'shell_output("#{bin}/mem --version")' in formula
+    assert 'assert_match "nucifraga #{version}", shell_output("#{bin}/mem --version")' in formula
 
 
 def test_render_homebrew_formula_cli_with_checksums(tmp_path: Path) -> None:
@@ -70,10 +71,10 @@ def test_render_homebrew_formula_cli_with_checksums(tmp_path: Path) -> None:
     constraints_sha = "b" * 64
     checksums = tmp_path / "SHA256SUMS.txt"
     checksums.write_text(
-        f"{wheel_sha}  agent_memory-1.2.3-py3-none-any.whl\n{constraints_sha} *./constraints.txt\n",
+        f"{wheel_sha}  nucifraga-1.2.3-py3-none-any.whl\n{constraints_sha} *./constraints.txt\n",
         encoding="utf-8",
     )
-    out = tmp_path / "Formula" / "agent-memory.rb"
+    out = tmp_path / "Formula" / "nucifraga.rb"
 
     result = subprocess.run(
         [
@@ -101,7 +102,7 @@ def test_render_homebrew_formula_cli_with_checksums(tmp_path: Path) -> None:
 
 def test_render_homebrew_formula_cli_rejects_missing_or_invalid_inputs(tmp_path: Path) -> None:
     incomplete = tmp_path / "SHA256SUMS.txt"
-    incomplete.write_text(f"{'a' * 64}  agent_memory-0.1.0-py3-none-any.whl\n", encoding="utf-8")
+    incomplete.write_text(f"{'a' * 64}  nucifraga-0.1.0-py3-none-any.whl\n", encoding="utf-8")
     missing = subprocess.run(
         [
             sys.executable,
@@ -162,13 +163,13 @@ def test_wheel_contents_include_runtime_artifacts_and_exclude_guides_and_ts_test
         text=True,
     )
     wheels = sorted(dist_dir.glob("*.whl"))
-    expected_name = f"agent_memory-{agent_memory.__version__}-py3-none-any.whl"
+    expected_name = f"nucifraga-{agent_memory.__version__}-py3-none-any.whl"
     assert [w.name for w in wheels] == [expected_name]
 
     with zipfile.ZipFile(wheels[0]) as zf:
         names = set(zf.namelist())
 
-    dist_info_prefix = f"agent_memory-{agent_memory.__version__}.dist-info/"
+    dist_info_prefix = f"nucifraga-{agent_memory.__version__}.dist-info/"
     assert all(n.startswith("agent_memory/") or n.startswith(dist_info_prefix) for n in names)
     assert not any(Path(n).name == "AGENTS.md" for n in names)
     assert not any(n.endswith(".test.ts") for n in names)

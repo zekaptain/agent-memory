@@ -1,6 +1,6 @@
-# Agent Memory
+# nucifraga
 
-A local memory ledger shared by the AI coding agents on one machine. It exists so that for anything an agent said, you can ask what it was shown, where that came from, and what it used.
+A local memory ledger shared by the AI coding agents on one machine (formerly `agent-memory`; internal package `agent_memory` and default home `~/.agent-memory` keep their names). It exists so that for anything an agent said, you can ask what it was shown, where that came from, and what it used.
 
 ## Language
 

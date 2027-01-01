@@ -1,7 +1,13 @@
-# agent-memory
+# nucifraga
 
 A local memory database shared by your AI coding agents. It uses DuckDB 2.0
 and serves local clients over Quack.
+
+*Formerly published as `agent-memory`. CLI commands (`mem`, `mem-mcp`), the
+Python import path (`agent_memory`), the default home (`~/.agent-memory`),
+environment variables (`AGENT_MEMORY_*`), OS service labels
+(`com.agent-memory.serve`, `agent-memory.service`), and the default MCP server
+name (`agent-memory`) keep their existing names.*
 
 The ledger keeps a history instead of overwriting records. Use it to find:
 
@@ -28,6 +34,18 @@ For experiments, use the [judge how-to](docs/judge-how-to.md).
   `fts` and `quack` extensions
 
 ## Quick start
+
+### Install from PyPI or Homebrew
+
+```sh
+uv tool install nucifraga
+# or
+brew install zekaptain/tap/nucifraga
+```
+
+Then run `mem init` and `mem serve` (or `mem service install`).
+
+### Run from a checkout
 
 Run these commands from the repository root.
 
@@ -77,7 +95,7 @@ and held to the dependency versions in `uv.lock`:
 uv export --no-dev --no-emit-project --no-hashes --frozen --quiet \
     --output-file /tmp/agent-memory-constraints.txt
 uv tool install --reinstall --python "$(cat .python-version)" \
-    --constraints /tmp/agent-memory-constraints.txt --from . agent-memory
+    --constraints /tmp/agent-memory-constraints.txt --from . nucifraga
 ```
 
 Without the constraints, `uv tool install` resolves the dependencies
@@ -255,7 +273,7 @@ supported (including for migrating away from a legacy install):
   `.omp/extensions`. `--mem PATH` names the `mem` command the extension
   runs.
 - `mem extension status` exits 0 when the installed extension matches
-  this version of `agent-memory` and the active home, port, and `mem`
+  this version of `nucifraga` and the active home, port, and `mem`
   path, and 1 otherwise. `mem extension uninstall` removes it again.
 
 The extension keeps one `mem records` child process running for the omp
@@ -710,7 +728,7 @@ deterministic scoped label (`com.agent-memory.serve.<hash>` on macOS,
 collide with the default service. `mem service` never touches unrelated units
 such as `com.agent-memory.admit.plist`.
 
-Use `mem service upgrade` after updating `agent-memory` to run the safe
+Use `mem service upgrade` after updating `nucifraga` to run the safe
 migration workflow:
 
 ```sh
@@ -874,6 +892,6 @@ Applied migrations are checksummed and must not be edited.
 
 ## License
 
-agent-memory is licensed under the [GNU Affero General Public License](LICENSE),
+nucifraga is licensed under the [GNU Affero General Public License](LICENSE),
 version 3 or any later version (`AGPL-3.0-or-later`). This license grants no
 rights to the memories or session data stored in your ledger.
