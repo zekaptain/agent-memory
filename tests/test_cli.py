@@ -34,7 +34,7 @@ def mem(tmp_path, monkeypatch, capsys) -> Mem:
 
 def test_version_and_help(mem):
     code, out, _ = mem("--version")
-    assert (code, out.strip()) == (0, "nucifraga 0.1.0")
+    assert (code, out.strip()) == (0, "nucifraga 0.1.1")
     code, out, _ = mem("--help")
     assert code == 0
     for command in ("init", "migrate", "serve", "sql", "export", "smoke", "context", "recheck"):
