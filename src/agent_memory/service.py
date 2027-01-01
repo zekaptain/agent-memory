@@ -30,6 +30,7 @@ import typer
 from . import audit, smoke
 from .config import DEFAULT_HOME, DEFAULT_PORT, Config, ConfigError, command_config
 from .db import AgentMemoryError, MemoryClient, migrate, open_direct
+from .log_rotation import DEFAULT_LOG_BACKUP_COUNT, DEFAULT_LOG_MAX_BYTES, backup_log_path
 
 service_app = typer.Typer(
     help="Install, control, inspect, and safely upgrade the `mem serve` OS service.",
@@ -164,6 +165,11 @@ def _log_path(home: Path) -> Path:
     return _resolve_home(home) / "serve.log"
 
 
+def _err_log_path(log_path: Path) -> Path:
+    resolved = log_path.expanduser().resolve()
+    return resolved.with_name(f"{resolved.stem}.err{resolved.suffix}")
+
+
 def _validate_unit_value(name: str, value: str) -> None:
     if any(ch in value for ch in ("\n", "\r", "\x00")):
         raise ServiceError(f"{name} contains a newline or NUL character and cannot be written.")
@@ -179,9 +185,12 @@ def render_launchd_plist(
     home: Path,
     port: int,
     log_path: Path,
+    log_max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+    log_backups: int = DEFAULT_LOG_BACKUP_COUNT,
 ) -> bytes:
     resolved_home = _resolve_home(home)
     resolved_log = log_path.expanduser().resolve()
+    err_log = _err_log_path(resolved_log)
     payload: dict[str, Any] = {
         "Label": label,
         "ProgramArguments": [
@@ -191,6 +200,12 @@ def render_launchd_plist(
             "--port",
             str(port),
             "serve",
+            "--log-file",
+            str(resolved_log),
+            "--log-max-bytes",
+            str(log_max_bytes),
+            "--log-backups",
+            str(log_backups),
         ],
         "EnvironmentVariables": {
             "AGENT_MEMORY_HOME": str(resolved_home),
@@ -200,8 +215,9 @@ def render_launchd_plist(
         "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": THROTTLE_SECONDS,
         "ExitTimeOut": EXIT_TIMEOUT_SECONDS,
-        "StandardOutPath": str(resolved_log),
-        "StandardErrorPath": str(resolved_log),
+        # `mem serve --log-file` owns serve.log so launchd never holds an open fd across rotation.
+        "StandardOutPath": "/dev/null",
+        "StandardErrorPath": str(err_log),
     }
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False)
 
@@ -230,13 +246,17 @@ def render_systemd_unit(
     home: Path,
     port: int,
     log_path: Path,
+    log_max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+    log_backups: int = DEFAULT_LOG_BACKUP_COUNT,
 ) -> bytes:
     resolved_home = _resolve_home(home)
     resolved_log = log_path.expanduser().resolve()
+    err_log = _err_log_path(resolved_log)
     for field_name, field_value in (
         ("mem path", str(mem_path)),
         ("home path", str(resolved_home)),
         ("log path", str(resolved_log)),
+        ("error log path", str(err_log)),
     ):
         _validate_unit_value(field_name, field_value)
 
@@ -250,9 +270,15 @@ def render_systemd_unit(
             "--port",
             str(port),
             "serve",
+            "--log-file",
+            _systemd_quote(str(resolved_log)),
+            "--log-max-bytes",
+            str(log_max_bytes),
+            "--log-backups",
+            str(log_backups),
         ]
     )
-    log_target = _systemd_escape_specifiers(str(resolved_log))
+    err_target = _systemd_escape_specifiers(str(err_log))
     text = (
         "[Unit]\n"
         "Description=agent-memory Quack server\n"
@@ -266,8 +292,8 @@ def render_systemd_unit(
         "Restart=on-failure\n"
         f"RestartSec={THROTTLE_SECONDS}\n"
         f"TimeoutStopSec={EXIT_TIMEOUT_SECONDS}\n"
-        f"StandardOutput=append:{log_target}\n"
-        f"StandardError=append:{log_target}\n"
+        "StandardOutput=null\n"
+        f"StandardError=append:{err_target}\n"
         "\n"
         "[Install]\n"
         "WantedBy=default.target\n"
@@ -470,7 +496,13 @@ def _warn_if_uninitialized(cfg: Config) -> None:
         )
 
 
-def _install_service(cfg: Config, mem_override: Path | None) -> tuple[ServiceStatus, bool]:
+def _install_service(
+    cfg: Config,
+    mem_override: Path | None,
+    *,
+    log_max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+    log_backups: int = DEFAULT_LOG_BACKUP_COUNT,
+) -> tuple[ServiceStatus, bool]:
     plat, _ = _require_platform()
     label = service_label(cfg.home, cfg.port, platform=plat)
     assert label is not None
@@ -486,6 +518,8 @@ def _install_service(cfg: Config, mem_override: Path | None) -> tuple[ServiceSta
             home=cfg.home,
             port=cfg.port,
             log_path=log_path,
+            log_max_bytes=log_max_bytes,
+            log_backups=log_backups,
         )
         changed = _write_atomic(unit_path, data)
         state = _macos_query(label)
@@ -500,6 +534,8 @@ def _install_service(cfg: Config, mem_override: Path | None) -> tuple[ServiceSta
             home=cfg.home,
             port=cfg.port,
             log_path=log_path,
+            log_max_bytes=log_max_bytes,
+            log_backups=log_backups,
         )
         changed = _write_atomic(unit_path, data)
         state = _linux_query(label)
@@ -665,8 +701,24 @@ def _print_status(status: ServiceStatus) -> None:
 def _read_last_lines(path: Path, lines: int) -> list[str]:
     if lines <= 0:
         return []
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
-        return list(deque(fh, maxlen=lines))
+    collected: list[str] = []
+    # Walk from newest file to rotated backups only when the active log is shorter than `lines`.
+    candidates: list[Path] = [path]
+    idx = 1
+    while True:
+        backup = backup_log_path(path, idx)
+        if not backup.is_file():
+            break
+        candidates.append(backup)
+        idx += 1
+    for candidate in candidates:
+        remaining = lines - len(collected)
+        if remaining <= 0:
+            break
+        with candidate.open("r", encoding="utf-8", errors="replace") as fh:
+            chunk = list(deque(fh, maxlen=remaining))
+        collected = chunk + collected
+    return collected
 
 
 def _follow_log(path: Path, lines: int) -> None:
@@ -674,17 +726,20 @@ def _follow_log(path: Path, lines: int) -> None:
     if initial:
         sys.stdout.write("".join(initial))
         sys.stdout.flush()
-    pos = path.stat().st_size
+    stat = path.stat()
+    inode = stat.st_ino
+    pos = stat.st_size
     try:
         while True:
             try:
-                size = path.stat().st_size
+                stat = path.stat()
             except FileNotFoundError:
                 time.sleep(_LOG_POLL_SECONDS)
                 continue
-            if size < pos:
+            if stat.st_ino != inode or stat.st_size < pos:
+                inode = stat.st_ino
                 pos = 0
-            if size > pos:
+            if stat.st_size > pos:
                 with path.open("r", encoding="utf-8", errors="replace") as fh:
                     fh.seek(pos)
                     chunk = fh.read()
@@ -771,10 +826,31 @@ MEM = Annotated[
 
 
 @service_app.command()
-def install(ctx: typer.Context, mem: MEM = None) -> None:
+def install(
+    ctx: typer.Context,
+    mem: MEM = None,
+    log_max_bytes: Annotated[
+        int,
+        typer.Option(
+            "--log-max-bytes",
+            min=0,
+            help="Rotate serve.log after this many bytes; 0 disables rotation.",
+        ),
+    ] = DEFAULT_LOG_MAX_BYTES,
+    log_backups: Annotated[
+        int,
+        typer.Option(
+            "--log-backups",
+            min=0,
+            help="Rotated serve.log backup files to keep (serve.log.1 .. serve.log.N).",
+        ),
+    ] = DEFAULT_LOG_BACKUP_COUNT,
+) -> None:
     """Render and install the user service unit for `mem serve`."""
     cfg = command_config(ctx)
-    status, changed = _install_service(cfg, mem)
+    status, changed = _install_service(
+        cfg, mem, log_max_bytes=log_max_bytes, log_backups=log_backups
+    )
     verb = "installed" if changed else "already up to date"
     print(f"{verb} {status.label} ({status.unit_path})")
     print(f"  mem   {status.mem}")
@@ -841,7 +917,9 @@ def logs(
     cfg = command_config(ctx)
     log_path = _log_path(cfg.home)
     if not log_path.is_file():
-        raise ServiceError(f"No log file at {log_path}.")
+        err_log = _err_log_path(log_path)
+        hint = f" Startup errors (if any) are in {err_log}." if err_log.is_file() else ""
+        raise ServiceError(f"No log file at {log_path}.{hint}")
     if follow:
         _follow_log(log_path, lines)
         return

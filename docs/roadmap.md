@@ -841,8 +841,18 @@ Verified against the code in the audit of 2026-11 and still open.
   check` 1.3 and 8.5 GiB. The server's limit is not theirs: each client
   has a DuckDB of its own with DuckDB's default limit (`db.py`,
   `audit.py`).
-- Nothing removes the logs a home gathers beside the database: launchd
-  appends to `serve.log` and `admit.log` without end (`scripts/`).
+- ~~Nothing removes the logs a home gathers beside the database: launchd
+  appends to `serve.log` and `admit.log` without end (`scripts/`).~~
+  Partially fixed 2027-01-01: `mem serve --log-file` now rotates
+  `serve.log` in-process (default 10 MiB per file, 3 backups
+  `serve.log.1`..`serve.log.3`, private mode `0o600`), and `mem service
+  install` plus `scripts/com.agent-memory.serve.plist` point OS
+  stdout/stderr away from `serve.log` (`/dev/null` and `serve.err.log`)
+  to avoid split-inode writes across rotation (`log_rotation.py`,
+  `cli.py`, `service.py`). `mem service logs` reads across rotated
+  backups when tailing and detects inode replacement when following.
+  `admit.log` (configured via `scripts/com.agent-memory.admit.plist`)
+  remains unbounded.
 - A hook whose write is still going at its deadline puts its records in
   the spool, and the server may commit the same write a moment later.
   Nothing is stored twice, because replay finds the records present,

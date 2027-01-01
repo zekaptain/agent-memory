@@ -694,6 +694,16 @@ mem service stop
 mem service uninstall       # removes only the service unit; keeps ledger and token
 ```
 
+Managed services pass `--log-file <home>/serve.log` to `mem serve`, which
+rotates `serve.log` in-process (default 10 MiB per file, 3 backups:
+`serve.log.1`..`serve.log.3`, ~40 MiB ceiling). `launchd` and `systemd` send
+stdout to `/dev/null` and pre-Python startup errors to `<home>/serve.err.log`
+so they never hold an open file descriptor to `serve.log` across rotation.
+Pass `--log-max-bytes` and `--log-backups` to `mem service install` (or
+`mem serve`) to change the limits; `mem serve` without `--log-file` still
+writes to the terminal. Re-run `mem service install` to update an existing
+service unit to use rotation.
+
 Passing a non-default `--home` or `--port` before `service` derives a
 deterministic scoped label (`com.agent-memory.serve.<hash>` on macOS,
 `agent-memory-<hash>.service` on Linux) so test and alternate homes never
