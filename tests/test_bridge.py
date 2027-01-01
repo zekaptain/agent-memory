@@ -1359,6 +1359,7 @@ def test_bridge_supported_ops_matches_mcp_tools():
         "prompt_context",
         "memory_inspect",
         "memory_write",
+        "memory_atlas",
         "extract_turn",
         "checkpoint_compact",
     }
@@ -1984,3 +1985,226 @@ def test_run_context_hook_fails_open_when_unreachable_or_slow(down_cfg, tmp_path
     finally:
         release.set()
         srv.close()
+
+
+def test_bridge_memory_atlas_scopes_grouping_audit_and_wildcard(live_cfg, live_client, tmp_path):
+    ws = tmp_path / "atlas-proj"
+    ws.mkdir()
+    (ws / "pyproject.toml").write_text('[project]\nname = "atlas-proj"\n')
+
+    server = BridgeServer(live_cfg, "oh-my-pi")
+    try:
+
+        def send(req_id: str, op: str, args: dict[str, Any]) -> dict[str, Any]:
+            resp = server.handle_line(
+                json.dumps(
+                    {
+                        "id": req_id,
+                        "op": op,
+                        "harness_session_id": "bridge-atlas-s1",
+                        "cwd": str(ws),
+                        "project": "atlas-proj",
+                        "args": args,
+                    }
+                )
+            )
+            assert resp is not None
+            return resp
+
+        # Seed project, detected stack, global, other stack, and other project memories + relations.
+        proj_dec = send(
+            "seed-proj-dec",
+            "remember",
+            {
+                "content": "Use DuckDB over Quack for local storage",
+                "type": "decision",
+                "scope": "atlas-proj",
+                "importance": 0.9,
+            },
+        )
+        assert proj_dec["ok"] is True
+
+        proj_rel = send(
+            "seed-proj-rel",
+            "relate",
+            {
+                "subject": "corvus",
+                "predicate": "queries",
+                "object": "mem-bridge",
+                "subject_type": "SERVICE",
+                "object_type": "COMPONENT",
+                "scope": "atlas-proj",
+                "importance": 0.85,
+            },
+        )
+        assert proj_rel["ok"] is True
+
+        py_mem = send(
+            "seed-py",
+            "remember",
+            {
+                "content": "Run uv run pytest before pushing",
+                "type": "procedure",
+                "scope": "stack:python",
+                "importance": 0.8,
+            },
+        )
+        assert py_mem["ok"] is True
+
+        global_mem = send(
+            "seed-global",
+            "remember",
+            {
+                "content": "Keep diffs focused and minimal",
+                "type": "preference",
+                "scope": "global",
+                "importance": 0.7,
+            },
+        )
+        assert global_mem["ok"] is True
+
+        rust_mem = send(
+            "seed-rust",
+            "remember",
+            {
+                "content": "Run cargo clippy --all-targets",
+                "type": "procedure",
+                "scope": "stack:rust",
+                "importance": 0.6,
+            },
+        )
+        assert rust_mem["ok"] is True
+
+        other_proj = send(
+            "seed-other",
+            "remember",
+            {
+                "content": "Other project secret architecture note",
+                "type": "fact",
+                "scope": "other-repo",
+                "importance": 0.95,
+            },
+        )
+        assert other_proj["ok"] is True
+
+        # Quarantined memory must not appear in active atlas.
+        quarantined = send(
+            "seed-q",
+            "remember",
+            {
+                "content": "Untrusted tool note",
+                "type": "fact",
+                "scope": "atlas-proj",
+                "trust_level": "tool",
+            },
+        )
+        assert quarantined["ok"] is True
+        assert quarantined["result"]["status"] == "quarantined"
+
+        # Default scopes: project + global + stack:* (excludes other-repo).
+        default_resp = send("atlas-default", "memory_atlas", {})
+        assert default_resp["ok"] is True
+        atlas = default_resp["result"]
+        assert atlas["degraded"] is False
+        assert atlas["strategy"] == ranking.MEMORY_ATLAS_STRATEGY
+        assert atlas["project"] == "atlas-proj"
+        assert atlas["detected_stacks"] == ["stack:python"]
+        assert atlas["retrieval_id"] is not None
+
+        cluster_scopes = [c["scope"] for c in atlas["clusters"]]
+        assert cluster_scopes == ["atlas-proj", "stack:python", "global", "stack:rust"]
+        by_scope = {c["scope"]: c for c in atlas["clusters"]}
+        assert by_scope["atlas-proj"] == {
+            "scope": "atlas-proj",
+            "kind": "project",
+            "detected": False,
+            "memory_count": 2,
+            "relation_count": 1,
+            "entity_count": 2,
+        }
+        assert by_scope["stack:python"]["kind"] == "stack"
+        assert by_scope["stack:python"]["detected"] is True
+        assert by_scope["global"]["kind"] == "global"
+        assert by_scope["global"]["detected"] is False
+        assert by_scope["stack:rust"]["kind"] == "stack"
+        assert by_scope["stack:rust"]["detected"] is False
+
+        mem_ids = {m["memory_id"] for m in atlas["memories"]}
+        assert proj_dec["result"]["memory_id"] in mem_ids
+        assert proj_rel["result"]["memory_id"] in mem_ids
+        assert py_mem["result"]["memory_id"] in mem_ids
+        assert global_mem["result"]["memory_id"] in mem_ids
+        assert rust_mem["result"]["memory_id"] in mem_ids
+        assert other_proj["result"]["memory_id"] not in mem_ids
+        assert quarantined["result"]["memory_id"] not in mem_ids
+
+        assert len(atlas["relations"]) == 1
+        rel = atlas["relations"][0]
+        assert rel["memory_id"] == proj_rel["result"]["memory_id"]
+        assert rel["subject"] == "corvus"
+        assert rel["subject_norm"] == "corvus"
+        assert rel["object"] == "mem-bridge"
+        assert rel["object_norm"] == "mem-bridge"
+        assert rel["predicate"] == "queries"
+        assert rel["triple"] == "(corvus) --[queries]--> (mem-bridge)"
+
+        # Verify full retrieval audit trail with injected=False and returned=0.
+        expected_count = len(atlas["memories"])
+        assert expected_count >= 5
+        ret_id = atlas["retrieval_id"]
+        ret_rows = q(
+            live_client,
+            "SELECT strategy, candidates, returned FROM retrievals "
+            f"WHERE retrieval_id = {sql_literal(ret_id)}",
+        )
+        assert ret_rows == [(ranking.MEMORY_ATLAS_STRATEGY, expected_count, 0)]
+        ri_rows = q(
+            live_client,
+            "SELECT count(*), bool_or(injected) FROM retrieval_items "
+            f"WHERE retrieval_id = {sql_literal(ret_id)}",
+        )
+        assert ri_rows == [(expected_count, False)]
+
+        # Wildcard scopes=["*"] includes other-repo as kind="other" after project/stacks/global.
+        all_resp = send("atlas-all", "memory_atlas", {"scopes": ["*"]})
+        assert all_resp["ok"] is True
+        all_atlas = all_resp["result"]
+        all_scopes = [c["scope"] for c in all_atlas["clusters"]]
+        assert all_scopes[:4] == ["atlas-proj", "stack:python", "global", "stack:rust"]
+        assert "other-repo" in all_scopes[4:]
+        other_cluster = next(c for c in all_atlas["clusters"] if c["scope"] == "other-repo")
+        assert other_cluster["kind"] == "other"
+        assert other_proj["result"]["memory_id"] in {m["memory_id"] for m in all_atlas["memories"]}
+
+        # Unknown args are rejected cleanly.
+        bad_key = send("atlas-bad", "memory_atlas", {"unknown_flag": True})
+        assert bad_key["ok"] is False
+        assert bad_key["error"]["code"] == "invalid_args"
+    finally:
+        server.close()
+
+
+def test_bridge_memory_atlas_degraded_when_unreachable(down_cfg):
+    server = BridgeServer(down_cfg, "oh-my-pi")
+    try:
+        resp = server.handle_line(
+            json.dumps(
+                {
+                    "id": "atlas-down",
+                    "op": "memory_atlas",
+                    "harness_session_id": "bridge-atlas-down",
+                    "project": "atlas-down-proj",
+                    "args": {},
+                }
+            )
+        )
+        assert resp is not None
+        assert resp["ok"] is True
+        res = resp["result"]
+        assert res["degraded"] is True
+        assert res["reason"]
+        assert res["clusters"] == []
+        assert res["memories"] == []
+        assert res["relations"] == []
+    finally:
+        server.close()

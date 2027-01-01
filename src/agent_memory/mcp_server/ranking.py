@@ -30,7 +30,12 @@ EVENT_NEIGHBORS_STRATEGY = "event_neighbors_v1"
 SESSION_EDGES_STRATEGY = "session_edges_v1"
 OMNI_RECALL_STRATEGY = "omni_recall_v1"
 PROMPT_AUTO_STRATEGY = "prompt_auto_v1"
+MEMORY_ATLAS_STRATEGY = "memory_atlas_v1"
 CANDIDATE_CAP = 50
+
+ATLAS_DEFAULT_LIMIT = 250
+ATLAS_MIN_LIMIT = 1
+ATLAS_MAX_LIMIT = 500
 
 OMNI_DEFAULT_LIMIT = 8
 OMNI_MIN_LIMIT = 1
@@ -2135,6 +2140,150 @@ class PromptAutoRecall:
             combined, max_items=self.max_items, max_chars=self.max_chars
         )
         return tagged
+
+
+def clamp_atlas_limit(value: int) -> int:
+    return max(ATLAS_MIN_LIMIT, min(value, ATLAS_MAX_LIMIT))
+
+
+def memory_atlas_sql(
+    scopes: Sequence[str],
+    types: Sequence[str] | None = None,
+    *,
+    limit: int = ATLAS_DEFAULT_LIMIT,
+    project: str | None = None,
+    detected_stacks: Sequence[str] = (),
+) -> str:
+    """Read active memories + merged graph aliases ordered by scope tier for the 3D memory atlas."""
+    clamped_limit = clamp_atlas_limit(limit)
+    type_filter = f" AND m.type IN ({sql_in_list(types)})" if types else ""
+    tier_whens: list[str] = []
+    if project:
+        tier_whens.append(f"WHEN m.scope = {sql_literal(project)} THEN 0")
+    if detected_stacks:
+        tier_whens.append(f"WHEN m.scope IN ({sql_in_list(detected_stacks)}) THEN 1")
+    tier_whens.append("WHEN m.scope = 'global' THEN 2")
+    tier_whens.append(f"WHEN {stack_scope_like_sql('m')} THEN 3")
+    tier_case = f"CASE {' '.join(tier_whens)} ELSE 4 END"
+    return (
+        "SELECT m.memory_id::VARCHAR, m.type, m.key, m.content, m.scope, "
+        "m.confidence, m.importance, m.trust_level, "
+        "m.created_at::VARCHAR, m.expires_at::VARCHAR, ms.status, "
+        f"{_GRAPH_METADATA_SQL} AS metadata "
+        "FROM active_memories m "
+        "JOIN memory_status ms USING (memory_id) "
+        f"WHERE {scope_where_sql(scopes, 'm')}{type_filter} "
+        f"ORDER BY {tier_case} ASC, m.importance DESC, m.created_at DESC, m.memory_id ASC "
+        f"LIMIT {clamped_limit}"
+    )
+
+
+@dataclass(frozen=True)
+class MemoryAtlas:
+    """Audited read-only snapshot of active memories and graph relations for UI browsing.
+
+    Every item carries `injected=False` so `run_recall` records the full retrieval audit trail
+    without misclassifying interactive human browsing as LLM-injected context.
+    """
+
+    scopes: Sequence[str]
+    types: Sequence[str] | None = None
+    limit: int = ATLAS_DEFAULT_LIMIT
+    project: str | None = None
+    detected_stacks: tuple[str, ...] = ()
+
+    @property
+    def name(self) -> str:
+        return MEMORY_ATLAS_STRATEGY
+
+    @property
+    def query_text(self) -> None:
+        return None
+
+    @property
+    def sql(self) -> str:
+        return memory_atlas_sql(
+            self.scopes,
+            self.types,
+            limit=self.limit,
+            project=self.project,
+            detected_stacks=self.detected_stacks,
+        )
+
+    @property
+    def params(self) -> dict[str, Any]:
+        return {
+            "types": list(self.types) if self.types else None,
+            "limit": clamp_atlas_limit(self.limit),
+            "project": self.project,
+            "detected_stacks": list(self.detected_stacks),
+        }
+
+    @property
+    def request(self) -> dict[str, Any]:
+        return {
+            "scopes": list(self.scopes),
+            **self.params,
+        }
+
+    def items(self, rows: Sequence[tuple]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            (
+                memory_id,
+                mtype,
+                key,
+                content,
+                scope,
+                confidence,
+                importance,
+                trust_level,
+                created_at,
+                expires_at,
+                status,
+                raw_metadata,
+            ) = row
+            imp = float(importance if importance is not None else 0.5)
+            conf = float(confidence if confidence is not None else 0.5)
+            relation: Relation | None = None
+            if raw_metadata:
+                try:
+                    parsed_meta = json.loads(raw_metadata)
+                except (ValueError, TypeError):
+                    parsed_meta = None
+                relation = Relation.from_metadata(parsed_meta)
+
+            item: dict[str, Any] = {
+                "memory_id": str(memory_id),
+                "type": str(mtype),
+                "key": key,
+                "content": str(content),
+                "scope": str(scope),
+                "confidence": conf,
+                "importance": imp,
+                "trust_level": str(trust_level),
+                "created_at": created_at,
+                "expires_at": expires_at,
+                "status": str(status),
+                "score": round(imp, 6),
+                "score_components": {"importance": imp, "confidence": conf},
+                "injected": False,
+                "is_relation": relation is not None,
+            }
+            if relation is not None:
+                item["relation"] = {
+                    "subject": relation.subject,
+                    "subject_norm": relation.subject_norm,
+                    "subject_type": relation.subject_type,
+                    "predicate": relation.predicate,
+                    "object": relation.object,
+                    "object_norm": relation.object_norm,
+                    "object_type": relation.object_type,
+                    "aliases": list(relation.aliases),
+                    "triple": relation.triple,
+                }
+            out.append(item)
+        return out
 
 
 def for_query(

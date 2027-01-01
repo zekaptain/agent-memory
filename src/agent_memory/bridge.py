@@ -37,6 +37,7 @@ BRIDGE_ONLY_OPS = frozenset(
         "prompt_context",
         "memory_inspect",
         "memory_write",
+        "memory_atlas",
         "extract_turn",
         "checkpoint_compact",
     }
@@ -166,6 +167,7 @@ _MEMORY_WRITE_ITEM_KEYS = _MEMORY_WRITE_COMMON_KEYS | frozenset(
     {"content", "type", "key", "supersedes", "relation"}
 )
 _MEMORY_WRITE_KEYS = _MEMORY_WRITE_ITEM_KEYS | frozenset({"items"})
+_MEMORY_ATLAS_KEYS = frozenset({"scopes", "types", "limit"})
 _EXTRACT_TURN_KEYS = frozenset({"user_text", "assistant_text", "source_key", "scope", "force"})
 _CHECKPOINT_COMPACT_KEYS = frozenset({"summary", "source_key", "scope", "force"})
 
@@ -446,6 +448,13 @@ def _dispatch(tools: MemoryTools, op: str, args: Mapping[str, Any]) -> dict[str,
             types=_opt_str_list(args, "types"),
             max_events=_opt_int(args, "max_events", ranking.SOURCES_DEFAULT_MAX_EVENTS),
             max_chars=_opt_int(args, "max_chars", ranking.EVENT_CONTEXT_DEFAULT_MAX_CHARS),
+        )
+    if op == "memory_atlas":
+        _check_allowed_keys(args, _MEMORY_ATLAS_KEYS, op)
+        return tools.memory_atlas(
+            scopes=_opt_str_list(args, "scopes"),
+            types=_opt_str_list(args, "types"),
+            limit=_opt_int(args, "limit", ranking.ATLAS_DEFAULT_LIMIT),
         )
     if op == "memory_write":
         _check_allowed_keys(args, _MEMORY_WRITE_KEYS, op)
