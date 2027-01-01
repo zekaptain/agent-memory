@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from ..adapters.omp_transcript import _format_model as _format_omp_model
+from ..capture.attribution import indexed_executed_tool_commands, tool_command_call_id
 from ..config import Config, ConfigError
 from ..db import MemoryClient, MemoryServer, initialize_home
 from ..endpoints import REMOTE_ENV, Unreachable, is_loopback, remote_allowed, require_egress
@@ -1464,12 +1465,7 @@ def parse_omp_stream_events(lines: Sequence[str]) -> _ParsedOmpStream:
             if isinstance(raw_result, Mapping):
                 details = raw_result.get("details")
                 if isinstance(details, Mapping) and isinstance(details.get("toolCommands"), list):
-                    for cmd_idx, cmd in enumerate(details["toolCommands"]):
-                        if not isinstance(cmd, Mapping):
-                            continue
-                        mode = cmd.get("mode")
-                        if mode is not None and mode != "execute":
-                            continue
+                    for cmd_idx, cmd in indexed_executed_tool_commands(details):
                         cmd_tool = cmd.get("tool")
                         if not isinstance(cmd_tool, str) or not cmd_tool:
                             continue
@@ -1488,7 +1484,7 @@ def parse_omp_stream_events(lines: Sequence[str]) -> _ParsedOmpStream:
                         parsed.tool_calls.append(
                             ToolCallRecord(
                                 sequence=len(parsed.tool_calls) + 1,
-                                call_id=f"{call_id}#cmd:{cmd_idx}" if call_id is not None else None,
+                                call_id=tool_command_call_id(call_id, cmd_idx),
                                 name=cmd_tool,
                                 arguments=dict(cmd_args) if isinstance(cmd_args, Mapping) else None,
                                 is_error=cmd_err,

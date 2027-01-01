@@ -53,10 +53,21 @@ def has_tool_commands(payload: Mapping[str, Any] | None) -> bool:
     )
 
 
-def executed_tool_commands(payload: Mapping[str, Any] | None) -> list[dict[str, Any]]:
-    """Return executed entries from an omp bash ``tool_commands`` payload.
+def tool_command_call_id(call_id: str | None, cmd_index: int) -> str | None:
+    """Format a deterministic ``call_id`` for an omp ``toolCommands[cmd_index]`` entry."""
+    if call_id is None:
+        return None
+    return f"{call_id}#cmd:{cmd_index}"
 
-    Skips non-execution invocations (for example ``mode == "help"``).
+
+def indexed_executed_tool_commands(
+    payload: Mapping[str, Any] | None,
+) -> list[tuple[int, dict[str, Any]]]:
+    """Return ``(index, entry)`` for executed entries in an omp ``tool_commands`` payload.
+
+    Skips non-execution invocations (for example ``mode == "help"``) while preserving
+    each entry's index in the full list so ``call_id#cmd:<idx>`` stays aligned across
+    ``parse_omp_stream_events`` and recall accounting.
     """
     if not isinstance(payload, Mapping):
         return []
@@ -65,15 +76,50 @@ def executed_tool_commands(payload: Mapping[str, Any] | None) -> list[dict[str, 
         raw = payload.get("toolCommands")
     if not isinstance(raw, list):
         return []
-    executed: list[dict[str, Any]] = []
-    for entry in raw:
+    executed: list[tuple[int, dict[str, Any]]] = []
+    for idx, entry in enumerate(raw):
         if not isinstance(entry, Mapping):
             continue
         mode = entry.get("mode")
         if mode is not None and mode != "execute":
             continue
-        executed.append(dict(entry))
+        executed.append((idx, dict(entry)))
     return executed
+
+
+def executed_tool_commands(payload: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Return executed entries from an omp bash ``tool_commands`` payload.
+
+    Skips non-execution invocations (for example ``mode == "help"``).
+    """
+    return [entry for _, entry in indexed_executed_tool_commands(payload)]
+
+
+def is_pre_dispatch_tool_command_error(cmd: Mapping[str, Any]) -> bool:
+    """Return True when omp rejected CLI arguments before dispatching to MCP.
+
+    ``omp 19.9.1`` records a non-zero ``exitCode`` with no ``inner`` object when its
+    CLI wrapper rejects invalid arguments before contacting the MCP server. Entries
+    extracted by ``omp_transcript.py`` record ``has_inner`` explicitly; legacy stored
+    entries that omit ``has_inner`` return ``False`` so conservative
+    ``missing_record`` accounting is preserved.
+    """
+    exit_code = cmd.get("exit_code")
+    if exit_code is None:
+        exit_code = cmd.get("exitCode")
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool) or exit_code == 0:
+        return False
+    if cmd.get("has_inner") is not False:
+        return False
+    return (
+        not isinstance(cmd.get("inner"), Mapping)
+        and cmd.get("mcp_server") is None
+        and cmd.get("mcp_tool_name") is None
+        and cmd.get("structured_content") is None
+        and cmd.get("structuredContent") is None
+        and cmd.get("raw_content") is None
+        and cmd.get("rawContent") is None
+    )
 
 
 def tool_command_matches(cmd: Mapping[str, Any], operation: str, server: str) -> bool:
@@ -200,6 +246,8 @@ def evidence_from_records(records: Sequence[Record]) -> list[dict[str, Any]]:
             if not turn:
                 continue
             for cmd in executed_tool_commands(rec.payload):
+                if is_pre_dispatch_tool_command_error(cmd):
+                    continue
                 if any(tool_command_matches(cmd, op, server) for op in _RECALL_EVIDENCE_OPS) and (
                     retrieval_id := _result_id(tool_command_result(cmd), "retrieval_id")
                 ):
@@ -243,6 +291,8 @@ def evidence_from_records(records: Sequence[Record]) -> list[dict[str, Any]]:
         ]
         if has_tool_commands(rec.payload):
             for cmd in executed_tool_commands(rec.payload):
+                if is_pre_dispatch_tool_command_error(cmd):
+                    continue
                 if not tool_command_matches(cmd, "cite", server):
                     continue
                 placeholder = _result_id(tool_command_result(cmd), "answer_event_id")
@@ -468,7 +518,8 @@ def _reconcile_session(client: MemoryClient, sid: str) -> int:
                     res_payload.get("mcp_server") == server
                     and res_payload.get("mcp_tool_name") == "cite"
                 ) or any(
-                    tool_command_matches(cmd, "cite", server)
+                    not is_pre_dispatch_tool_command_error(cmd)
+                    and tool_command_matches(cmd, "cite", server)
                     for cmd in executed_tool_commands(res_payload)
                 ):
                     cite_results.add(str(mid))

@@ -29,9 +29,11 @@ import duckdb
 
 from ..adapters import HARNESS_NAMES, get_adapter
 from ..capture.attribution import (
-    executed_tool_commands,
     has_tool_commands,
+    indexed_executed_tool_commands,
+    is_pre_dispatch_tool_command_error,
     memory_tool_name_matches,
+    tool_command_call_id,
     tool_command_matches,
     tool_command_result,
 )
@@ -780,12 +782,10 @@ def _account_from_source(
 
     for call_id, payload, has_result, result_content, result_payload, is_error in tool_entries:
         if has_result and has_tool_commands(result_payload):
-            cmds = executed_tool_commands(result_payload)
-            multi = len(cmds) > 1
-            for cmd_idx, cmd in enumerate(cmds):
-                cmd_call_id = (
-                    f"{call_id}#cmd:{cmd_idx}" if (multi and call_id is not None) else call_id
-                )
+            for cmd_idx, cmd in indexed_executed_tool_commands(result_payload):
+                if is_pre_dispatch_tool_command_error(cmd):
+                    continue
+                cmd_call_id = tool_command_call_id(call_id, cmd_idx)
                 cmd_content = tool_command_result(cmd)
                 inner = cmd.get("inner")
                 inner_map = inner if isinstance(inner, Mapping) else {}

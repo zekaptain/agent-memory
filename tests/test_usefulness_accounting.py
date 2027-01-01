@@ -1622,7 +1622,7 @@ def test_omp_tool_commands_recall_and_citation_accounting(tmp_path):
     assert ra.transcript_import.harness == "omp"
     assert ra.total_recalls == 1
     assert ra.recalls[0].source == "transcript_and_ledger"
-    assert ra.recalls[0].call_id == "bash_rec"
+    assert ra.recalls[0].call_id == "bash_rec#cmd:1"
     assert ra.citations.cite_calls_in_transcript == 1
     assert ra.citations.placeholder_count == 1
     assert ra.citations.bound_placeholder_count == 1
@@ -1779,7 +1779,315 @@ def test_omp_single_underscore_and_multi_command_bash_accounting(tmp_path):
         assert ra.total_recalls == 2
         assert {r.retrieval_id for r in ra.recalls} == {r1["retrieval_id"], r2["retrieval_id"]}
         assert all(r.source == "transcript_and_ledger" for r in ra.recalls)
+        assert [r.call_id for r in ra.recalls] == ["bash_all#cmd:0", "bash_all#cmd:1"]
         assert ra.citations.cite_calls_in_transcript == 1
+    finally:
+        if not stopped:
+            srv.stop()
+
+
+def test_omp_pre_dispatch_arg_errors_do_not_inflate_missing_record(tmp_path):
+    """Exclude pre-dispatch omp CLI arg errors while keeping conservative missing_record."""
+    from datetime import UTC, datetime
+
+    from agent_memory.adapters.omp_transcript import OmpAdapter
+    from agent_memory.capture.record import Record
+
+    home = tmp_path / "acct-predispatch"
+    cfg = Config(home=home, port=free_port())
+    initialize_home(cfg)
+    srv = MemoryServer(cfg)
+    srv.start()
+    stopped = False
+    try:
+        tools = MemoryTools(cfg, "oh-my-pi", project="p1", harness_session_id="s-pre")
+        try:
+            real_recall = tools.recall("valid query")
+        finally:
+            tools.close()
+        srv.stop()
+        stopped = True
+
+        # 1. Exact live omp 19.9.1 shape: exitCode=2, args={}, no inner key.
+        sid_pre = "00000000-0000-4000-8000-000000000601"
+        transcript_pre = tmp_path / f"{sid_pre}.jsonl"
+        entries_pre = [
+            {"type": "session", "version": 3, "id": sid_pre, "timestamp": "2027-01-01T06:00:00Z"},
+            {
+                "type": "message",
+                "id": "u1",
+                "timestamp": "2027-01-01T06:00:01Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "go"}]},
+            },
+            {
+                "type": "message",
+                "id": "a1",
+                "timestamp": "2027-01-01T06:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "toolUse",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "bash_pre",
+                            "name": "bash",
+                            "arguments": {"command": "mcp__agent_memory_recall"},
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "id": "tr1",
+                "timestamp": "2027-01-01T06:00:03Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "bash_pre",
+                    "toolName": "bash",
+                    "isError": True,
+                    "content": [{"type": "text", "text": "missing query"}],
+                    "details": {
+                        "toolCommands": [
+                            {
+                                "tool": "mcp__agent_memory_recall",
+                                "mode": "execute",
+                                "exitCode": 2,
+                                "args": {},
+                            },
+                            {
+                                "tool": "mcp__agent_memory_cite",
+                                "mode": "execute",
+                                "exitCode": 2,
+                                "args": {},
+                            },
+                        ]
+                    },
+                },
+            },
+        ]
+        transcript_pre.write_text(
+            "\n".join(json.dumps(e) for e in entries_pre) + "\n", encoding="utf-8"
+        )
+        # Exclude the real recall via baseline so only transcript-derived entries are counted.
+        con = open_direct(home / "memory.duckdb", read_only=True)
+        try:
+            baseline_with_real = capture_trial_baseline(con)
+        finally:
+            con.close()
+
+        ra_pre = account_trial_recall(
+            home,
+            transcript_records=OmpAdapter().from_transcript(transcript_pre),
+            harness="omp",
+            baseline=baseline_with_real,
+        )
+        assert ra_pre.made_no_recall is True
+        assert ra_pre.total_recalls == 0
+        assert ra_pre.missing_record_count == 0
+        assert ra_pre.citations.cite_calls_in_transcript == 0
+        assert ra_pre.citations.degraded_cite_calls == 0
+
+        # 2. Dispatched call with inner present and no ledger row STILL counts as missing_record.
+        sid_disp = "00000000-0000-4000-8000-000000000602"
+        transcript_disp = tmp_path / f"{sid_disp}.jsonl"
+        entries_disp = [
+            {"type": "session", "version": 3, "id": sid_disp, "timestamp": "2027-01-01T06:01:00Z"},
+            {
+                "type": "message",
+                "id": "u1",
+                "timestamp": "2027-01-01T06:01:01Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "go"}]},
+            },
+            {
+                "type": "message",
+                "id": "a1",
+                "timestamp": "2027-01-01T06:01:02Z",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "toolUse",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "bash_err",
+                            "name": "bash",
+                            "arguments": {"command": "mcp__agent_memory_recall ..."},
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "id": "tr1",
+                "timestamp": "2027-01-01T06:01:03Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "bash_err",
+                    "toolName": "bash",
+                    "isError": True,
+                    "content": [{"type": "text", "text": "server error"}],
+                    "details": {
+                        "toolCommands": [
+                            {
+                                "tool": "mcp__agent_memory_recall",
+                                "mode": "execute",
+                                "exitCode": 1,
+                                "args": {"query": "boom"},
+                                "inner": {
+                                    "serverName": "agent-memory",
+                                    "mcpToolName": "recall",
+                                    "isError": True,
+                                },
+                            }
+                        ]
+                    },
+                },
+            },
+        ]
+        transcript_disp.write_text(
+            "\n".join(json.dumps(e) for e in entries_disp) + "\n", encoding="utf-8"
+        )
+        ra_disp = account_trial_recall(
+            home,
+            transcript_records=OmpAdapter().from_transcript(transcript_disp),
+            harness="omp",
+            baseline=baseline_with_real,
+        )
+        assert ra_disp.total_recalls == 1
+        assert ra_disp.missing_record_count == 1
+        assert ra_disp.recalls[0].source == "transcript_only"
+        assert ra_disp.recalls[0].outcome == "missing_record"
+        assert ra_disp.recalls[0].detail == "tool_error"
+        assert ra_disp.recalls[0].call_id == "bash_err#cmd:0"
+
+        # 3. Legacy stored tool_commands omitting has_inner keeps conservative missing_record.
+        ts = datetime(2027, 1, 1, 6, 2, tzinfo=UTC)
+        legacy_records = [
+            Record(
+                agent_id="oh-my-pi",
+                harness_session_id="s-legacy",
+                kind="tool_call",
+                source_key="bash_legacy",
+                role="assistant",
+                ts=ts,
+                seq=1,
+                payload={"tool_name": "bash"},
+            ),
+            Record(
+                agent_id="oh-my-pi",
+                harness_session_id="s-legacy",
+                kind="tool_result",
+                source_key="res_legacy",
+                parent_key="bash_legacy",
+                parent_kind="tool_call",
+                role="tool",
+                ts=ts,
+                seq=2,
+                payload={
+                    "tool_name": "bash",
+                    "is_error": True,
+                    "tool_commands": [
+                        {
+                            "tool": "mcp__agent_memory_recall",
+                            "mode": "execute",
+                            "exit_code": 2,
+                            "args": {},
+                        }
+                    ],
+                },
+            ),
+        ]
+        ra_legacy = account_trial_recall(
+            home,
+            transcript_records=legacy_records,
+            harness="omp",
+            baseline=baseline_with_real,
+        )
+        assert ra_legacy.total_recalls == 1
+        assert ra_legacy.missing_record_count == 1
+        assert ra_legacy.recalls[0].source == "transcript_only"
+        assert ra_legacy.recalls[0].detail == "tool_error"
+        assert ra_legacy.recalls[0].call_id == "bash_legacy#cmd:0"
+
+        # 4. Mixed bash call: pre-dispatch error + real ledger recall keeps call_id aligned.
+        sid_mix = "00000000-0000-4000-8000-000000000603"
+        transcript_mix = tmp_path / f"{sid_mix}.jsonl"
+        entries_mix = [
+            {"type": "session", "version": 3, "id": sid_mix, "timestamp": "2027-01-01T06:03:00Z"},
+            {
+                "type": "message",
+                "id": "u1",
+                "timestamp": "2027-01-01T06:03:01Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "go"}]},
+            },
+            {
+                "type": "message",
+                "id": "a1",
+                "timestamp": "2027-01-01T06:03:02Z",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "toolUse",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "bash_mix",
+                            "name": "bash",
+                            "arguments": {"command": "recall; recall valid"},
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "id": "tr1",
+                "timestamp": "2027-01-01T06:03:03Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "bash_mix",
+                    "toolName": "bash",
+                    "isError": False,
+                    "content": [{"type": "text", "text": "ok"}],
+                    "details": {
+                        "toolCommands": [
+                            {
+                                "tool": "mcp__agent_memory_recall",
+                                "mode": "execute",
+                                "exitCode": 2,
+                                "args": {},
+                            },
+                            {
+                                "tool": "mcp__agent_memory_recall",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "args": {"query": "valid query"},
+                                "inner": {
+                                    "serverName": "agent-memory",
+                                    "mcpToolName": "recall",
+                                    "isError": False,
+                                    "structuredContent": {
+                                        "degraded": False,
+                                        "retrieval_id": real_recall["retrieval_id"],
+                                    },
+                                },
+                            },
+                        ]
+                    },
+                },
+            },
+        ]
+        transcript_mix.write_text(
+            "\n".join(json.dumps(e) for e in entries_mix) + "\n", encoding="utf-8"
+        )
+        ra_mix = account_trial_recall(
+            home,
+            transcript_records=OmpAdapter().from_transcript(transcript_mix),
+            harness="omp",
+            baseline=TrialLedgerBaseline.empty(),
+        )
+        assert ra_mix.total_recalls == 1
+        assert ra_mix.missing_record_count == 0
+        assert ra_mix.recalls[0].source == "transcript_and_ledger"
+        assert ra_mix.recalls[0].retrieval_id == real_recall["retrieval_id"]
+        assert ra_mix.recalls[0].call_id == "bash_mix#cmd:1"
     finally:
         if not stopped:
             srv.stop()

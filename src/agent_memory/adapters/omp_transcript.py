@@ -104,7 +104,8 @@ def _extract_tool_commands(details: Any) -> list[dict[str, Any]] | None:
         if not isinstance(item, Mapping):
             continue
         inner = item.get("inner")
-        inner_map = inner if isinstance(inner, Mapping) else {}
+        has_inner = isinstance(inner, Mapping)
+        inner_map = inner if has_inner else {}
         exit_code = item.get("exitCode")
         args = item.get("args")
         entry = _compact(
@@ -116,6 +117,7 @@ def _extract_tool_commands(details: Any) -> list[dict[str, Any]] | None:
                     if isinstance(exit_code, int) and not isinstance(exit_code, bool)
                     else None
                 ),
+                "has_inner": has_inner,
                 "args": dict(args) if isinstance(args, Mapping) else args,
                 "mcp_server": (
                     inner_map.get("serverName")
