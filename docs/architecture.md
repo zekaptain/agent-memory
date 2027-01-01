@@ -299,11 +299,14 @@ schema was written. The tests pin the ones the design depends on.
 
 ## Operations
 
-- Install the service with `scripts/com.agent-memory.serve.plist` (see the
-  [README](../README.md)). launchd sends SIGTERM on unload; the server stops
-  Quack, checkpoints, and closes the file.
-- Migrations: stop the service, run `mem migrate`, start it again. Applied
-  migrations are checksummed and immutable; edits require a new migration.
+- Install the user service with `mem service install` (`launchd` on macOS,
+  `systemd --user` on Linux; see the [README](../README.md)). `scripts/com.agent-memory.serve.plist`
+  is kept as a reference template. On stop or unload, the service manager sends
+  `SIGTERM`; the server stops Quack, checkpoints, and closes the file.
+- Migrations: run `mem service upgrade` (read-only `mem audit check`, stop,
+  `migrate`, restart, `mem smoke --live`), or stop the service, run
+  `mem migrate`, and start it again. Applied migrations are checksummed and
+  immutable; edits require a new migration.
 - Backups: the daily Parquet snapshot in `export/<timestamp>/`, with
   `export/latest` pointing at the newest. A snapshot is two things: what
   is read without the server, and a second copy of the tables. Both need

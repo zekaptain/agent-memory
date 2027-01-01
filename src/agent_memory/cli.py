@@ -52,6 +52,7 @@ from .judge.cli import judge_app
 from .mcp_server.tools import ToolError
 from .recheck import register as register_recheck
 from .review import review_app
+from .service import service_app
 from .usefulness.cli import usefulness_app
 
 app = typer.Typer(
@@ -772,6 +773,7 @@ app.add_typer(admit_app, name="admit")
 app.add_typer(review_app, name="review")
 app.add_typer(hooks_app, name="hooks")
 app.add_typer(extension_app, name="extension")
+app.add_typer(service_app, name="service")
 app.add_typer(usefulness_app, name="usefulness")
 register_recheck(app)
 
