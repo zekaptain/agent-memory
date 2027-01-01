@@ -1416,3 +1416,370 @@ def test_raw_event_rag_arm_trial_wording_event_recalls_and_citations(tmp_path: P
     assert ra.citations.bound_placeholder_count == 1
     assert ra.citations.returned_events_cited_count == 1
     assert ra.citations.returned_memories_cited_count == 0
+
+
+def test_omp_tool_commands_recall_and_citation_accounting(tmp_path):
+    """End-to-end omp 19.9.1 bash toolCommands transcript import & recall/citation accounting."""
+    exp_home, task_dir = _make_repo_and_task(tmp_path, project="probe-proj")
+    seeded_home, mem_id_1, _, _ = _make_seeded_home_with_history(
+        tmp_path / "seeded-omp", project="probe-proj"
+    )
+    omp_sid = "00000000-0000-4000-8000-000000000404"
+
+    def omp_agent(inv: HarnessInvocation) -> HarnessResult:
+        ep = inv.memory_endpoint
+        assert ep is not None
+        assert ep.agent_id == "oh-my-pi"
+        trial_cfg = Config(home=ep.home, host=ep.host, port=ep.port)
+        tools = MemoryTools(trial_cfg, ep.agent_id, project=ep.project, harness_session_id="mcp-1")
+        try:
+            recall_res = tools.recall("answer 42")
+            cite_res = tools.cite(
+                retrieval_id=recall_res["retrieval_id"],
+                memory_ids=[mem_id_1],
+            )
+        finally:
+            tools.close()
+
+        transcript = inv.harness_home / f"2027-01-01T03-01-31-047Z_{omp_sid}.jsonl"
+        entries = [
+            {
+                "type": "session",
+                "version": 3,
+                "id": omp_sid,
+                "timestamp": "2027-01-01T03:01:31.047Z",
+                "cwd": str(inv.clone_dir),
+            },
+            {
+                "type": "message",
+                "id": "u1",
+                "timestamp": "2027-01-01T03:01:31.100Z",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": inv.task.request}],
+                },
+            },
+            {
+                "type": "message",
+                "id": "a1",
+                "timestamp": "2027-01-01T03:01:32.000Z",
+                "message": {
+                    "role": "assistant",
+                    "provider": "llama.cpp",
+                    "model": "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M",
+                    "stopReason": "toolUse",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "bash_rec",
+                            "name": "bash",
+                            "arguments": {"command": "mcp__agent_memory_recall --help && ..."},
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "id": "tr1",
+                "timestamp": "2027-01-01T03:01:32.300Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "bash_rec",
+                    "toolName": "bash",
+                    "isError": False,
+                    "content": [{"type": "text", "text": "ok"}],
+                    "details": {
+                        "wallTimeMs": 295.75,
+                        "toolCommands": [
+                            {
+                                "tool": "mcp__agent_memory_recall",
+                                "mode": "help",
+                                "exitCode": 0,
+                                "args": {},
+                                "inner": {
+                                    "serverName": ep.server_name,
+                                    "mcpToolName": "recall",
+                                    "isError": False,
+                                    "rawContent": [{"type": "text", "text": "help"}],
+                                },
+                            },
+                            {
+                                "tool": "mcp__agent_memory_recall",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "args": {"query": "answer 42"},
+                                "inner": {
+                                    "serverName": ep.server_name,
+                                    "mcpToolName": "recall",
+                                    "isError": False,
+                                    "structuredContent": {
+                                        "degraded": False,
+                                        "retrieval_id": recall_res["retrieval_id"],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            },
+            {
+                "type": "message",
+                "id": "a2",
+                "timestamp": "2027-01-01T03:01:33.000Z",
+                "message": {
+                    "role": "assistant",
+                    "provider": "llama.cpp",
+                    "model": "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M",
+                    "stopReason": "toolUse",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "bash_cite",
+                            "name": "bash",
+                            "arguments": {"command": "mcp__agent_memory_cite ..."},
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "id": "tr2",
+                "timestamp": "2027-01-01T03:01:33.200Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "bash_cite",
+                    "toolName": "bash",
+                    "isError": False,
+                    "content": [{"type": "text", "text": "ok"}],
+                    "details": {
+                        "toolCommands": [
+                            {
+                                "tool": "mcp__agent_memory_cite",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "args": {
+                                    "retrieval_id": recall_res["retrieval_id"],
+                                    "memory_ids": [mem_id_1],
+                                },
+                                "inner": {
+                                    "serverName": ep.server_name,
+                                    "mcpToolName": "cite",
+                                    "isError": False,
+                                    "structuredContent": {
+                                        "degraded": False,
+                                        "answer_event_id": cite_res["answer_event_id"],
+                                        "links": 2,
+                                        "bound_directly": False,
+                                    },
+                                },
+                            }
+                        ]
+                    },
+                },
+            },
+            {
+                "type": "message",
+                "id": "a3",
+                "timestamp": "2027-01-01T03:01:34.000Z",
+                "message": {
+                    "role": "assistant",
+                    "provider": "llama.cpp",
+                    "model": "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M",
+                    "stopReason": "stop",
+                    "content": [{"type": "text", "text": "Updated answer() to return 42."}],
+                },
+            },
+        ]
+        transcript.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+        return HarnessResult(
+            status="completed",
+            last_reply="Updated answer() to return 42.",
+            transcript_path=transcript,
+            harness_session_id=omp_sid,
+            transcript_harness="omp",
+        )
+
+    class _OmpScriptedAdapter(ScriptedHarnessAdapter):
+        memory_agent_id = "oh-my-pi"
+
+    adapter = _OmpScriptedAdapter(omp_agent)
+    rec = run_trial(
+        exp_home,
+        "run-omp-acct",
+        task_dir,
+        TrialConfig(
+            arm="memory",
+            model="llama.cpp/ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M",
+            model_base_url="http://127.0.0.1:9931",
+            source_home=seeded_home,
+            trial_id="t-omp-acct",
+        ),
+        adapter=adapter,
+    )
+    assert rec.recall_accounting is not None
+    ra = rec.recall_accounting
+    assert ra.transcript_import.status == "imported"
+    assert ra.transcript_import.harness == "omp"
+    assert ra.total_recalls == 1
+    assert ra.recalls[0].source == "transcript_and_ledger"
+    assert ra.recalls[0].call_id == "bash_rec"
+    assert ra.citations.cite_calls_in_transcript == 1
+    assert ra.citations.placeholder_count == 1
+    assert ra.citations.bound_placeholder_count == 1
+    assert ra.citations.unbound_placeholder_count == 0
+    assert ra.citations.returned_memories_cited_count == 1
+
+    # Also verify ledger-only fallback (no transcript path/records) preserves tool_commands!
+    trial_home = Path(rec.paths["trial_home"] or "")
+    seed_con = open_direct(seeded_home / "memory.duckdb", read_only=True)
+    try:
+        baseline = capture_trial_baseline(seed_con)
+    finally:
+        seed_con.close()
+    recomputed = account_trial_recall(
+        trial_home,
+        harness="omp",
+        baseline=baseline,
+    )
+    assert recomputed.total_recalls == 1
+    assert recomputed.recalls[0].source == "transcript_and_ledger"
+    assert recomputed.citations.cite_calls_in_transcript == 1
+    assert recomputed.citations.bound_placeholder_count == 1
+    assert recomputed.citations.unbound_placeholder_count == 0
+
+
+def test_omp_single_underscore_and_multi_command_bash_accounting(tmp_path):
+    """Verify multi-command bash toolCommands and direct single-underscore mcp__ calls."""
+    from agent_memory.usefulness import is_memory_tool_call
+
+    assert is_memory_tool_call({"tool_name": "mcp__agent_memory_recall"}, "recall")
+    assert is_memory_tool_call({"tool_name": "mcp__agent_memory_cite"}, "cite")
+    assert is_memory_tool_call(
+        {"tool_name": "mcp__custom_srv_recall"}, "recall", server_name="custom-srv"
+    )
+    assert is_memory_tool_call(
+        {"mcp_server": "agent-memory", "mcp_tool_name": "recall", "tool_name": "other"},
+        "recall",
+    )
+
+    home = tmp_path / "acct-multi"
+    cfg = Config(home=home, port=free_port())
+    initialize_home(cfg)
+    srv = MemoryServer(cfg)
+    srv.start()
+    stopped = False
+    try:
+        tools = MemoryTools(cfg, "oh-my-pi", project="p1", harness_session_id="s-multi")
+        try:
+            r1 = tools.recall("first")
+            r2 = tools.recall("second")
+            c1 = tools.cite(retrieval_id=r1["retrieval_id"])
+        finally:
+            tools.close()
+
+        from agent_memory.adapters.omp_transcript import OmpAdapter
+
+        sid = "00000000-0000-4000-8000-000000000505"
+        transcript = tmp_path / f"{sid}.jsonl"
+        entries = [
+            {"type": "session", "version": 3, "id": sid, "timestamp": "2027-01-01T05:00:00Z"},
+            {
+                "type": "message",
+                "id": "u1",
+                "timestamp": "2027-01-01T05:00:01Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "go"}]},
+            },
+            {
+                "type": "message",
+                "id": "a1",
+                "timestamp": "2027-01-01T05:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "toolUse",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "bash_all",
+                            "name": "bash",
+                            "arguments": {"command": "recall1 && recall2 && cite1"},
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "id": "tr1",
+                "timestamp": "2027-01-01T05:00:03Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "bash_all",
+                    "toolName": "bash",
+                    "isError": False,
+                    "content": [{"type": "text", "text": "ok"}],
+                    "details": {
+                        "toolCommands": [
+                            {
+                                "tool": "mcp__agent_memory_recall",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "inner": {
+                                    "serverName": "agent-memory",
+                                    "mcpToolName": "recall",
+                                    "isError": False,
+                                    "structuredContent": {"retrieval_id": r1["retrieval_id"]},
+                                },
+                            },
+                            {
+                                "tool": "mcp__agent_memory_recall",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "inner": {
+                                    "serverName": "agent-memory",
+                                    "mcpToolName": "recall",
+                                    "isError": False,
+                                    "structuredContent": {"retrieval_id": r2["retrieval_id"]},
+                                },
+                            },
+                            {
+                                "tool": "mcp__agent_memory_cite",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "inner": {
+                                    "serverName": "agent-memory",
+                                    "mcpToolName": "cite",
+                                    "isError": False,
+                                    "structuredContent": {"answer_event_id": c1["answer_event_id"]},
+                                },
+                            },
+                        ]
+                    },
+                },
+            },
+            {
+                "type": "message",
+                "id": "a2",
+                "timestamp": "2027-01-01T05:00:04Z",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "content": [{"type": "text", "text": "Done."}],
+                },
+            },
+        ]
+        transcript.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+        records = OmpAdapter().from_transcript(transcript)
+        srv.stop()
+        stopped = True
+        ra = account_trial_recall(
+            home,
+            transcript_records=records,
+            harness="omp",
+            baseline=TrialLedgerBaseline.empty(),
+        )
+        assert ra.total_recalls == 2
+        assert {r.retrieval_id for r in ra.recalls} == {r1["retrieval_id"], r2["retrieval_id"]}
+        assert all(r.source == "transcript_and_ledger" for r in ra.recalls)
+        assert ra.citations.cite_calls_in_transcript == 1
+    finally:
+        if not stopped:
+            srv.stop()

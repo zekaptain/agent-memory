@@ -28,10 +28,13 @@ from .registration import (
 from .report import build_report
 from .runner import (
     DEFAULT_AUTO_LEVEL,
+    DEFAULT_BASE_TOOLS,
     DEFAULT_DROID_MODEL,
+    DEFAULT_OMP_BASE_TOOLS,
     DEFAULT_WALL_TIME_LIMIT_S,
-    DroidHarnessAdapter,
+    VALID_HARNESSES,
     TrialConfig,
+    make_harness_adapter,
     run_trial,
 )
 from .schedule import (
@@ -239,10 +242,28 @@ def run_trial_command(
             help="Optional JSON file with registered MCP instructions and tool descriptions.",
         ),
     ] = None,
+    harness: Annotated[
+        str,
+        typer.Option(
+            "--harness",
+            help="Headless harness adapter to run ('droid' or 'omp').",
+        ),
+    ] = "droid",
     droid_bin: Annotated[
         str,
         typer.Option("--droid-bin", help="Droid executable path or name."),
     ] = "droid",
+    omp_bin: Annotated[
+        str,
+        typer.Option("--omp-bin", help="omp executable path or name."),
+    ] = "omp",
+    include_server_instructions: Annotated[
+        bool,
+        typer.Option(
+            "--include-server-instructions/--no-server-instructions",
+            help="Include MCP server instructions in omp mcp.json (omp only; default: include).",
+        ),
+    ] = True,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Print the full trial record as JSON."),
@@ -252,18 +273,25 @@ def run_trial_command(
     validate_arm_name(arm)
     cfg = command_config(ctx)
     task_dir = _resolve_task_arg(cfg.home, task)
+    adapter = make_harness_adapter(
+        harness,
+        droid_bin=droid_bin,
+        omp_bin=omp_bin,
+        include_server_instructions=include_server_instructions,
+    )
+    base_tools = DEFAULT_OMP_BASE_TOOLS if harness == "omp" else DEFAULT_BASE_TOOLS
     trial_cfg = TrialConfig(
         arm=arm,
         model=model,
         reasoning_effort=reasoning_effort,
         wall_time_limit_s=wall_time_limit,
+        base_tools=base_tools,
         auto_level=auto_level,
         model_base_url=model_base_url,
         source_home=source_home,
         trial_id=trial_id,
         memory_tool_wording_file=wording_file,
     )
-    adapter = DroidHarnessAdapter(droid_bin=droid_bin)
     record = run_trial(cfg, run_id, task_dir, trial_cfg, adapter=adapter)
 
     if as_json:
@@ -605,10 +633,28 @@ def run_schedule_command(
             help="Optional JSON file overriding MCP instructions and tool descriptions.",
         ),
     ] = None,
+    harness: Annotated[
+        str,
+        typer.Option(
+            "--harness",
+            help="Headless harness adapter to run ('droid' or 'omp').",
+        ),
+    ] = "droid",
     droid_bin: Annotated[
         str,
         typer.Option("--droid-bin", help="Droid executable path or name."),
     ] = "droid",
+    omp_bin: Annotated[
+        str,
+        typer.Option("--omp-bin", help="omp executable path or name."),
+    ] = "omp",
+    include_server_instructions: Annotated[
+        bool,
+        typer.Option(
+            "--include-server-instructions/--no-server-instructions",
+            help="Include MCP server instructions in omp mcp.json (omp only; default: include).",
+        ),
+    ] = True,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Print the run summary as JSON."),
@@ -616,16 +662,23 @@ def run_schedule_command(
 ) -> None:
     """Execute or resume a run's scheduled pairs in seeded order."""
     cfg = command_config(ctx)
+    adapter = make_harness_adapter(
+        harness,
+        droid_bin=droid_bin,
+        omp_bin=omp_bin,
+        include_server_instructions=include_server_instructions,
+    )
+    base_tools = DEFAULT_OMP_BASE_TOOLS if harness == "omp" else DEFAULT_BASE_TOOLS
     run_cfg = ScheduleRunConfig(
         model=model,
         reasoning_effort=reasoning_effort,
         wall_time_limit_s=wall_time_limit,
         auto_level=auto_level,
+        base_tools=base_tools,
         model_base_url=model_base_url,
         source_home=source_home,
         memory_tool_wording_file=wording_file,
     )
-    adapter = DroidHarnessAdapter(droid_bin=droid_bin)
     result = run_schedule(
         cfg,
         run_id,
@@ -666,6 +719,13 @@ def freeze_command(
             dir_okay=False,
         ),
     ],
+    harness: Annotated[
+        str | None,
+        typer.Option(
+            "--harness",
+            help="Optional harness check ('droid' or 'omp'); must match spec environment_manifest.",
+        ),
+    ] = None,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Print the frozen registration and its SHA-256 as JSON."),
@@ -674,6 +734,18 @@ def freeze_command(
     """Validate and write the run's write-once registration.json at the freeze."""
     cfg = command_config(ctx)
     spec_data = read_json_file(spec)
+    if harness is not None:
+        if harness not in VALID_HARNESSES:
+            raise UsefulnessError(
+                f"unsupported harness {harness!r}: expected one of {VALID_HARNESSES}"
+            )
+        spec_env = spec_data.get("environment_manifest")
+        spec_harness = spec_env.get("harness") if isinstance(spec_env, dict) else None
+        if spec_harness != harness:
+            raise UsefulnessError(
+                f"--harness {harness!r} does not match spec environment_manifest.harness "
+                f"{spec_harness!r}"
+            )
     result = freeze_registration(cfg, run_id, spec_data)
     if as_json:
         print(

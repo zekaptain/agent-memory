@@ -1128,9 +1128,15 @@ Proposed on 2026-11-24, with the choice of omp. None is approved:
   wanted?
 - May a run be relabeled after a freeze? Should `--freeze` also ask for
   every judge's verdicts on the calibration items?
-- Does the usefulness experiment run in Droid, in omp, or in both? The
-  plan of its build starts with Droid run with no interface, and omp
-  is now the harness capture is to serve best.
+- Does the usefulness experiment run in Droid, in omp, or in both? Both
+  are supported as of 2027-01-01 (`DroidHarnessAdapter` and
+  `OmpHarnessAdapter`, selectable via `--harness droid|omp`; default
+  `droid`). Note that `omp 19.9.1` injects MCP server `instructions` by
+  default whereas `droid 1.21.0` did not; registrations pin
+  `include_server_instructions` for `omp`. Live `omp` extension capture
+  (`src/agent_memory/adapters/omp/mapper.ts`) does not yet extract
+  `toolResult.details.toolCommands` (historical and usefulness-trial
+  imports through `omp_transcript.py` do).
 - Do Phases 0.5, 3, and 5 stay on this roadmap?
 - What happens to `example-memory-db-schema.sql` and the prototype branch?
 - What would Phase 5 be for? Anthropic reports that a wiki beside a

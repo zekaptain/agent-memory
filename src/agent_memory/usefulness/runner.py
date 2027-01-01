@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import secrets
@@ -29,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from ..adapters.omp_transcript import _format_model as _format_omp_model
 from ..config import Config, ConfigError
 from ..db import MemoryClient, MemoryServer, initialize_home
 from ..endpoints import REMOTE_ENV, Unreachable, is_loopback, remote_allowed, require_egress
@@ -68,10 +70,18 @@ from .tasks import TaskSpec, assert_hidden_tests_absent, load_task, load_verifie
 TRIAL_RECORD_SCHEMA_VERSION = 1
 
 VALID_AUTO_LEVELS: tuple[str, ...] = ("low", "medium", "high")
+VALID_HARNESSES: tuple[str, ...] = ("droid", "omp")
 
 DEFAULT_MEMORY_SERVER_NAME = "agent-memory"
 DEFAULT_MEMORY_AGENT_ID = "factory-droid"
+DEFAULT_OMP_MEMORY_AGENT_ID = "oh-my-pi"
 DEFAULT_BASE_TOOLS: tuple[str, ...] = ("Read", "LS", "Glob", "Grep", "Edit", "Create", "Execute")
+# Keep bash enabled so omp 19.9.1 MCP Tool Commands work in server-backed arms and
+# stay symmetric in no_memory. Built-in omp memory tools are explicitly excluded.
+DEFAULT_OMP_BASE_TOOLS: tuple[str, ...] = ("read", "edit", "write", "bash", "grep", "glob")
+_OMP_BUILTIN_MEMORY_TOOLS: frozenset[str] = frozenset(
+    {"retain", "recall", "reflect", "memory_edit", "learn"}
+)
 DEFAULT_AUTO_LEVEL = "high"
 DEFAULT_WALL_TIME_LIMIT_S = 600.0
 DEFAULT_DROID_MODEL = "claude-sonnet-4-6"
@@ -88,7 +98,13 @@ FAILURE_CATEGORIES: tuple[str, ...] = (
 )
 
 # Relative paths inside a task repository where harness MCP servers may be configured.
-_REPO_MCP_CONFIG_PATHS: tuple[str, ...] = (".factory/mcp.json", ".mcp.json")
+_REPO_MCP_CONFIG_PATHS: tuple[str, ...] = (
+    ".factory/mcp.json",
+    ".mcp.json",
+    "mcp.json",
+    ".omp/mcp.json",
+    ".omp/.mcp.json",
+)
 
 # Auth files symlinked into isolated FACTORY_HOME_OVERRIDE/.factory/ on macOS/Linux
 # when FACTORY_API_KEY is not set. Hooks, settings, MCP configs, skills, and droids
@@ -947,6 +963,8 @@ class DroidHarnessAdapter:
     """Runs headless ``droid exec`` isolated per the MEM-17 findings."""
 
     name = "droid"
+    capture_harness = "droid"
+    memory_agent_id = DEFAULT_MEMORY_AGENT_ID
 
     def __init__(
         self,
@@ -1249,6 +1267,666 @@ class DroidHarnessAdapter:
 
 
 # ---------------------------------------------------------------------------
+# Headless omp adapter (built from live omp 19.9.1 probe findings)
+# ---------------------------------------------------------------------------
+
+_STRIPPED_OMP_ENV: tuple[str, ...] = (
+    *_STRIPPED_HARNESS_ENV,
+    "PI_CODING_AGENT_DIR",
+    "OMP_PROFILE",
+)
+
+
+def _classify_omp_failure(
+    exit_code: int | None,
+    error_text: str | None,
+    stderr_text: str,
+) -> tuple[str, str | None]:
+    if exit_code == 3:
+        return "harness_error", "max-cost limit exceeded"
+    if exit_code == 4:
+        return "harness_error", "output-schema validation failed"
+    combined = f"{error_text or ''}\n{stderr_text}".lower()
+    if any(
+        tok in combined
+        for tok in (
+            "max-time",
+            "max time",
+            "time limit",
+            "timed out",
+            "timeout",
+        )
+    ):
+        return "timeout", None
+    return _classify_droid_failure(exit_code, error_text, stderr_text), None
+
+
+@dataclass
+class _ParsedOmpStream:
+    session_id: str | None = None
+    model: str | None = None
+    last_reply: str | None = None
+    num_turns: int | None = None
+    duration_ms: float | None = None
+    tokens: TokenUsage = field(default_factory=TokenUsage)
+    tool_calls: list[ToolCallRecord] = field(default_factory=list)
+    error_text: str | None = None
+    terminal_is_error: bool = False
+    saw_completion: bool = False
+
+
+def parse_omp_stream_events(lines: Sequence[str]) -> _ParsedOmpStream:
+    """Parse NDJSON lines from ``omp --print --mode json``.
+
+    Follows the observed ``omp 19.9.1`` event schema:
+    - ``session`` carries the session UUID
+    - ``tool_execution_start`` / ``tool_execution_end`` carry outer tool calls
+      (typically ``bash``) and nested ``result.details.toolCommands`` for executed
+      MCP Tool Commands (non-``execute`` modes such as ``help`` are ignored)
+    - ``turn_end`` carries each assistant message with per-message ``usage`` and
+      ``duration``; ``agent_end`` is used as a fallback only when no ``turn_end``
+      assistant message was emitted so usage is never double-counted
+    - Missing ``thinking_tokens`` / ``reasoning_tokens`` / ``ttft_ms`` stay ``None``
+    """
+    parsed = _ParsedOmpStream()
+    pending_index_by_id: dict[str, int] = {}
+    turn_end_count = 0
+    saw_turn_end_assistant = False
+    agent_end_messages: list[Mapping[str, Any]] = []
+
+    has_in = False
+    has_out = False
+    has_cache_r = False
+    has_cache_w = False
+    has_tok = False
+    has_thinking = False
+    has_duration = False
+    total_in = 0
+    total_out = 0
+    total_cache_r = 0
+    total_cache_w = 0
+    total_tok = 0
+    total_thinking = 0
+    total_duration_ms = 0.0
+
+    def _ingest_assistant_message(msg: Mapping[str, Any]) -> None:
+        nonlocal has_in, has_out, has_cache_r, has_cache_w, has_tok, has_thinking, has_duration
+        nonlocal total_in, total_out, total_cache_r, total_cache_w, total_tok, total_thinking
+        nonlocal total_duration_ms
+        if parsed.model is None:
+            formatted = _format_omp_model(msg.get("provider"), msg.get("model"))
+            if formatted is not None:
+                parsed.model = formatted
+
+        text = _extract_message_text(msg)
+        if text is not None:
+            parsed.last_reply = text
+
+        stop_reason = msg.get("stopReason")
+        err_msg = msg.get("errorMessage")
+        if isinstance(err_msg, str) and err_msg.strip():
+            parsed.error_text = err_msg.strip()
+        if stop_reason == "error":
+            parsed.terminal_is_error = True
+
+        dur = _opt_float(msg.get("duration"))
+        if dur is not None:
+            has_duration = True
+            total_duration_ms += dur
+
+        usage = msg.get("usage")
+        if isinstance(usage, Mapping):
+            val_in = _opt_int(usage.get("input"))
+            val_out = _opt_int(usage.get("output"))
+            val_cr = _opt_int(usage.get("cacheRead"))
+            val_cw = _opt_int(usage.get("cacheWrite"))
+            val_tot = _opt_int(usage.get("totalTokens"))
+            val_think = _opt_int(usage.get("thinking_tokens"))
+            if val_think is None:
+                val_think = _opt_int(usage.get("reasoning_tokens"))
+            if val_think is None:
+                val_think = _opt_int(usage.get("reasoningTokens"))
+            if val_in is not None:
+                has_in = True
+                total_in += val_in
+            if val_out is not None:
+                has_out = True
+                total_out += val_out
+            if val_cr is not None:
+                has_cache_r = True
+                total_cache_r += val_cr
+            if val_cw is not None:
+                has_cache_w = True
+                total_cache_w += val_cw
+            if val_tot is not None:
+                has_tok = True
+                total_tok += val_tot
+            if val_think is not None:
+                has_thinking = True
+                total_thinking += val_think
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+
+        ev_type = event.get("type")
+        if ev_type == "session":
+            sid = event.get("id")
+            if isinstance(sid, str) and sid:
+                parsed.session_id = sid
+
+        elif ev_type == "tool_execution_start":
+            name = event.get("toolName") or event.get("name")
+            if isinstance(name, str) and name:
+                call_id_raw = event.get("toolCallId") or event.get("id") or event.get("callId")
+                call_id = str(call_id_raw) if call_id_raw is not None else None
+                raw_args = event.get("args")
+                if raw_args is None:
+                    raw_args = event.get("arguments")
+                args_dict = dict(raw_args) if isinstance(raw_args, Mapping) else None
+                rec = ToolCallRecord(
+                    sequence=len(parsed.tool_calls) + 1,
+                    call_id=call_id,
+                    name=name,
+                    arguments=args_dict,
+                    is_error=None,
+                )
+                idx = len(parsed.tool_calls)
+                parsed.tool_calls.append(rec)
+                if call_id is not None:
+                    pending_index_by_id[call_id] = idx
+
+        elif ev_type == "tool_execution_end":
+            call_id_raw = event.get("toolCallId") or event.get("id") or event.get("callId")
+            call_id = str(call_id_raw) if call_id_raw is not None else None
+            is_err_raw = event.get("isError")
+            if is_err_raw is None:
+                is_err_raw = event.get("is_error")
+            is_err = is_err_raw if isinstance(is_err_raw, bool) else None
+            idx = pending_index_by_id.get(call_id) if call_id is not None else None
+            if idx is not None and is_err is not None:
+                old = parsed.tool_calls[idx]
+                parsed.tool_calls[idx] = ToolCallRecord(
+                    sequence=old.sequence,
+                    call_id=old.call_id,
+                    name=old.name,
+                    arguments=old.arguments,
+                    is_error=is_err,
+                )
+            raw_result = event.get("result")
+            if isinstance(raw_result, Mapping):
+                details = raw_result.get("details")
+                if isinstance(details, Mapping) and isinstance(details.get("toolCommands"), list):
+                    for cmd_idx, cmd in enumerate(details["toolCommands"]):
+                        if not isinstance(cmd, Mapping):
+                            continue
+                        mode = cmd.get("mode")
+                        if mode is not None and mode != "execute":
+                            continue
+                        cmd_tool = cmd.get("tool")
+                        if not isinstance(cmd_tool, str) or not cmd_tool:
+                            continue
+                        inner = cmd.get("inner")
+                        inner_map = inner if isinstance(inner, Mapping) else {}
+                        cmd_err: bool | None
+                        if isinstance(inner_map.get("isError"), bool):
+                            cmd_err = inner_map["isError"]
+                        elif isinstance(cmd.get("exitCode"), int) and not isinstance(
+                            cmd.get("exitCode"), bool
+                        ):
+                            cmd_err = cmd["exitCode"] != 0
+                        else:
+                            cmd_err = is_err
+                        cmd_args = cmd.get("args")
+                        parsed.tool_calls.append(
+                            ToolCallRecord(
+                                sequence=len(parsed.tool_calls) + 1,
+                                call_id=f"{call_id}#cmd:{cmd_idx}" if call_id is not None else None,
+                                name=cmd_tool,
+                                arguments=dict(cmd_args) if isinstance(cmd_args, Mapping) else None,
+                                is_error=cmd_err,
+                            )
+                        )
+
+        elif ev_type == "turn_end":
+            turn_end_count += 1
+            msg = event.get("message")
+            if isinstance(msg, Mapping) and msg.get("role") == "assistant":
+                saw_turn_end_assistant = True
+                _ingest_assistant_message(msg)
+
+        elif ev_type == "agent_end":
+            parsed.saw_completion = True
+            msgs = event.get("messages")
+            if isinstance(msgs, list):
+                agent_end_messages = [m for m in msgs if isinstance(m, Mapping)]
+
+        elif ev_type == "notice":
+            level = event.get("level")
+            msg = event.get("message") or event.get("text")
+            if level == "error" and isinstance(msg, str) and msg.strip():
+                parsed.error_text = msg.strip()
+
+        elif ev_type == "error":
+            parsed.terminal_is_error = True
+            msg = event.get("message") or event.get("error") or event.get("detail")
+            if isinstance(msg, str) and msg.strip():
+                parsed.error_text = msg.strip()
+
+    if not saw_turn_end_assistant and agent_end_messages:
+        assistant_msgs = [m for m in agent_end_messages if m.get("role") == "assistant"]
+        for msg in assistant_msgs:
+            _ingest_assistant_message(msg)
+        if turn_end_count == 0 and assistant_msgs:
+            turn_end_count = len(assistant_msgs)
+
+    parsed.num_turns = turn_end_count if turn_end_count > 0 else None
+    parsed.duration_ms = round(total_duration_ms, 6) if has_duration else None
+    parsed.tokens = TokenUsage(
+        input_tokens=total_in if has_in else None,
+        output_tokens=total_out if has_out else None,
+        cache_read_input_tokens=total_cache_r if has_cache_r else None,
+        cache_creation_input_tokens=total_cache_w if has_cache_w else None,
+        thinking_tokens=total_thinking if has_thinking else None,
+        total_tokens=total_tok if has_tok else None,
+        factory_credits=None,
+        ttft_ms=None,
+    )
+    return parsed
+
+
+def _locate_omp_transcript(session_dir: Path, session_id: str | None) -> Path | None:
+    if not session_id or not session_dir.is_dir():
+        return None
+    direct = session_dir / f"{session_id}.jsonl"
+    if direct.is_file():
+        return direct
+    for match in sorted(session_dir.glob(f"*_{session_id}.jsonl")):
+        if match.is_file():
+            return match
+    for match in sorted(session_dir.rglob(f"*{session_id}*.jsonl")):
+        if match.is_file():
+            return match
+    return None
+
+
+class OmpHarnessAdapter:
+    """Runs headless ``omp`` isolated per the live ``omp 19.9.1`` probe findings.
+
+    Local model URL routing:
+    - ``ollama/*`` sets ``OLLAMA_BASE_URL`` (clearing ``OLLAMA_HOST``)
+    - ``lm-studio/*`` sets ``LM_STUDIO_BASE_URL``
+    - ``llama.cpp/*`` probes ``http://127.0.0.1:8080`` and ``http://127.0.0.1:9931``
+      directly in ``omp 19.9.1`` (no documented base-URL override env var)
+    """
+
+    name = "omp"
+    capture_harness = "omp"
+    memory_agent_id = DEFAULT_OMP_MEMORY_AGENT_ID
+
+    def __init__(
+        self,
+        *,
+        omp_bin: str = "omp",
+        mcp_command: Sequence[str] | None = None,
+        include_server_instructions: bool = True,
+    ) -> None:
+        self.omp_bin = omp_bin
+        self.include_server_instructions = include_server_instructions
+        self.mcp_command = (
+            tuple(mcp_command)
+            if mcp_command is not None
+            else (sys.executable, "-m", "agent_memory.mcp_server")
+        )
+
+    def version(self) -> str | None:
+        return self._detect_version()
+
+    def _detect_version(self) -> str | None:
+        try:
+            proc = subprocess.run(
+                [self.omp_bin, "--version"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10.0,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0:
+            return None
+        out = proc.stdout.strip()
+        return out.splitlines()[0].strip() if out else None
+
+    def _omp_base_tools(self, invocation: HarnessInvocation) -> tuple[str, ...]:
+        tools = [
+            t
+            for t in invocation.allowed_tools
+            if t and t != "ToolSearch" and not t.startswith("MCP:")
+        ]
+        forbidden = [t for t in tools if t in _OMP_BUILTIN_MEMORY_TOOLS]
+        if forbidden:
+            raise UsefulnessError(
+                f"omp built-in memory tools are forbidden in usefulness trials: {forbidden}"
+            )
+        if not tools:
+            return DEFAULT_OMP_BASE_TOOLS
+        return tuple(tools)
+
+    def _prepare_omp_home(
+        self,
+        invocation: HarnessInvocation,
+    ) -> tuple[Path | None, Path, Path]:
+        private_dir(invocation.harness_home)
+        session_dir = invocation.harness_home / "sessions"
+        private_dir(session_dir)
+
+        mcp_config_path: Path | None = None
+        if invocation.memory_endpoint is not None:
+            ep = invocation.memory_endpoint
+            mcp_env: dict[str, str] = {
+                "AGENT_MEMORY_HOME": str(ep.home),
+                "AGENT_MEMORY_PORT": str(ep.port),
+                "AGENT_MEMORY_HOST": ep.host,
+                "AGENT_MEMORY_AGENT": ep.agent_id,
+                "AGENT_MEMORY_PROJECT": ep.project,
+            }
+            if ep.wording_path is not None:
+                mcp_env[MCP_WORDING_ENV] = str(ep.wording_path)
+            mcp_servers = {
+                ep.server_name: {
+                    "command": self.mcp_command[0],
+                    "args": list(self.mcp_command[1:]),
+                    "env": mcp_env,
+                    "instructions": self.include_server_instructions,
+                }
+            }
+            mcp_config_path = invocation.harness_home / "mcp.json"
+            mcp_config_path.write_text(
+                json.dumps({"mcpServers": mcp_servers}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+        prompt_path = invocation.harness_home / "prompt.md"
+        prompt_path.write_text(invocation.task.request, encoding="utf-8")
+        return mcp_config_path, session_dir, prompt_path
+
+    def _build_env(self, invocation: HarnessInvocation) -> dict[str, str]:
+        env = os.environ.copy()
+        for key in list(env):
+            if key in _STRIPPED_OMP_ENV or key.startswith("AGENT_MEMORY_"):
+                env.pop(key, None)
+        env["PI_CODING_AGENT_DIR"] = str(invocation.harness_home)
+
+        base_url = invocation.config.model_base_url
+        if base_url:
+            if invocation.config.model.startswith("ollama/"):
+                env.pop("OLLAMA_HOST", None)
+                env["OLLAMA_BASE_URL"] = base_url
+            elif invocation.config.model.startswith("lm-studio/"):
+                env["LM_STUDIO_BASE_URL"] = base_url
+        return env
+
+    def _build_command(
+        self,
+        invocation: HarnessInvocation,
+        *,
+        session_dir: Path,
+        session_id: str,
+    ) -> list[str]:
+        tools = self._omp_base_tools(invocation)
+        cmd = [
+            self.omp_bin,
+            "--untrusted-project",
+            "--no-extensions",
+            "--no-skills",
+            "--no-rules",
+            "--no-context-files",
+            "--no-lsp",
+            "--no-pty",
+            "--no-judge",
+            "--no-spotlight",
+            "--offline",
+            "--no-title",
+            "--cwd",
+            str(invocation.clone_dir),
+            "--model",
+            invocation.config.model,
+        ]
+        if invocation.config.reasoning_effort is not None:
+            cmd.extend(["--thinking", invocation.config.reasoning_effort])
+        if invocation.memory_endpoint is not None:
+            cmd.extend(
+                [
+                    "--tools",
+                    ",".join(tools),
+                    "--only-mcp",
+                    invocation.memory_endpoint.server_name,
+                ]
+            )
+        else:
+            cmd.extend(
+                [
+                    "--no-tools",
+                    "--tools",
+                    ",".join(tools),
+                ]
+            )
+        max_time = max(1, math.ceil(invocation.config.wall_time_limit_s))
+        cmd.extend(
+            [
+                "--auto-approve",
+                "--max-time",
+                str(max_time),
+                "--session-dir",
+                str(session_dir),
+                "--session-id",
+                session_id,
+                "--print",
+                "--mode",
+                "json",
+                invocation.task.request,
+            ]
+        )
+        return cmd
+
+    def run(self, invocation: HarnessInvocation) -> HarnessResult:
+        mcp_config_path, session_dir, _ = self._prepare_omp_home(invocation)
+        version = self._detect_version()
+        session_id = str(uuid.uuid4())
+        cmd = self._build_command(invocation, session_dir=session_dir, session_id=session_id)
+        env = self._build_env(invocation)
+        raw_events_path = invocation.harness_home / "stream.ndjson"
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(invocation.clone_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return HarnessResult(
+                status="failed",
+                last_reply=None,
+                failure_category="environment_error",
+                failure_detail=f"failed to launch {self.omp_bin!r}: {exc}",
+                mcp_config_path=mcp_config_path,
+                harness_version=version,
+                transcript_harness=self.capture_harness,
+            )
+
+        stdout_lines: list[str] = []
+        stderr_chunks: list[str] = []
+        stdout_pipe = proc.stdout
+        stderr_pipe = proc.stderr
+
+        def _drain_stdout() -> None:
+            if stdout_pipe is None:
+                return
+            with raw_events_path.open("w", encoding="utf-8") as raw_fh:
+                for line in stdout_pipe:
+                    raw_fh.write(line)
+                    raw_fh.flush()
+                    stdout_lines.append(line)
+
+        def _drain_stderr() -> None:
+            if stderr_pipe is None:
+                return
+            for chunk in iter(lambda: stderr_pipe.read(4096), ""):
+                if len(stderr_chunks) < 64:
+                    stderr_chunks.append(chunk)
+
+        t_out = threading.Thread(target=_drain_stdout, daemon=True)
+        t_err = threading.Thread(target=_drain_stderr, daemon=True)
+        t_out.start()
+        t_err.start()
+
+        timed_out = False
+        interrupted = False
+        try:
+            proc.wait(timeout=invocation.config.wall_time_limit_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _terminate_process_group(proc, invocation.config.kill_grace_s)
+        except KeyboardInterrupt:
+            interrupted = True
+            _terminate_process_group(proc, invocation.config.kill_grace_s)
+
+        t_out.join(timeout=5.0)
+        t_err.join(timeout=5.0)
+
+        stderr_text = "".join(stderr_chunks).strip()
+        parsed = parse_omp_stream_events(stdout_lines)
+        resolved_session_id = parsed.session_id or session_id
+        transcript_path = _locate_omp_transcript(session_dir, resolved_session_id)
+
+        if timed_out:
+            return HarnessResult(
+                status="failed",
+                last_reply=parsed.last_reply,
+                tool_calls=tuple(parsed.tool_calls),
+                tokens=parsed.tokens,
+                num_turns=parsed.num_turns,
+                failure_category="timeout",
+                failure_detail=(
+                    f"wall-time limit exceeded ({invocation.config.wall_time_limit_s:.1f}s)"
+                ),
+                exit_code=proc.returncode,
+                harness_session_id=resolved_session_id,
+                harness_reported_duration_ms=parsed.duration_ms,
+                transcript_path=transcript_path,
+                mcp_config_path=mcp_config_path,
+                harness_version=version,
+                resolved_model=parsed.model,
+                raw_events_path=raw_events_path,
+                transcript_harness=self.capture_harness,
+            )
+
+        if interrupted:
+            return HarnessResult(
+                status="failed",
+                last_reply=parsed.last_reply,
+                tool_calls=tuple(parsed.tool_calls),
+                tokens=parsed.tokens,
+                num_turns=parsed.num_turns,
+                failure_category="interrupted",
+                failure_detail="trial interrupted by signal",
+                exit_code=proc.returncode,
+                harness_session_id=resolved_session_id,
+                harness_reported_duration_ms=parsed.duration_ms,
+                transcript_path=transcript_path,
+                mcp_config_path=mcp_config_path,
+                harness_version=version,
+                resolved_model=parsed.model,
+                raw_events_path=raw_events_path,
+                transcript_harness=self.capture_harness,
+            )
+
+        succeeded = proc.returncode == 0 and not parsed.terminal_is_error
+        if succeeded:
+            return HarnessResult(
+                status="completed",
+                last_reply=parsed.last_reply,
+                tool_calls=tuple(parsed.tool_calls),
+                tokens=parsed.tokens,
+                num_turns=parsed.num_turns,
+                failure_category=None,
+                failure_detail=None,
+                exit_code=proc.returncode,
+                harness_session_id=resolved_session_id,
+                harness_reported_duration_ms=parsed.duration_ms,
+                transcript_path=transcript_path,
+                mcp_config_path=mcp_config_path,
+                harness_version=version,
+                resolved_model=parsed.model,
+                raw_events_path=raw_events_path,
+                transcript_harness=self.capture_harness,
+            )
+
+        category, category_detail = _classify_omp_failure(
+            proc.returncode, parsed.error_text, stderr_text
+        )
+        detail = (
+            parsed.error_text
+            or stderr_text
+            or category_detail
+            or f"omp exited with code {proc.returncode}"
+        )
+        return HarnessResult(
+            status="failed",
+            last_reply=parsed.last_reply,
+            tool_calls=tuple(parsed.tool_calls),
+            tokens=parsed.tokens,
+            num_turns=parsed.num_turns,
+            failure_category=category,
+            failure_detail=detail[:1000],
+            exit_code=proc.returncode,
+            harness_session_id=resolved_session_id,
+            harness_reported_duration_ms=parsed.duration_ms,
+            transcript_path=transcript_path,
+            mcp_config_path=mcp_config_path,
+            harness_version=version,
+            resolved_model=parsed.model,
+            raw_events_path=raw_events_path,
+            transcript_harness=self.capture_harness,
+        )
+
+
+def make_harness_adapter(
+    harness: str,
+    *,
+    droid_bin: str = "droid",
+    omp_bin: str = "omp",
+    include_server_instructions: bool = True,
+) -> HarnessAdapter:
+    """Build the headless harness adapter named by ``harness``."""
+    if harness == "droid":
+        return DroidHarnessAdapter(droid_bin=droid_bin)
+    if harness == "omp":
+        return OmpHarnessAdapter(
+            omp_bin=omp_bin,
+            include_server_instructions=include_server_instructions,
+        )
+    raise UsefulnessError(f"unsupported harness {harness!r}: expected one of {VALID_HARNESSES}")
+
+
+# ---------------------------------------------------------------------------
 # Scripted stand-in adapter for tests (never calls a model)
 # ---------------------------------------------------------------------------
 
@@ -1293,6 +1971,7 @@ class ScriptedHarnessAdapter:
                 resolved_model=result.resolved_model,
                 resolved_reasoning_effort=result.resolved_reasoning_effort,
                 raw_events_path=result.raw_events_path,
+                transcript_harness=result.transcript_harness,
             )
         return result
 
@@ -1306,12 +1985,13 @@ def _allowed_tools_for_arm(
     config: TrialConfig,
     *,
     uses_memory_server: bool | None = None,
+    harness: str = "droid",
 ) -> tuple[str, ...]:
     base = tuple(tool for tool in config.base_tools if tool)
     server_backed = (
         uses_memory_server if uses_memory_server is not None else arm_uses_memory_server(config.arm)
     )
-    if server_backed:
+    if server_backed and harness != "omp":
         extras = [t for t in ("ToolSearch", f"MCP:{config.memory_server_name}") if t not in base]
         return (*base, *extras)
     return base
@@ -1481,7 +2161,13 @@ def resolve_trial_registration(
             hardware_class=live_hardware_class,
             allowed_base_tools=config.base_tools,
             memory_server_name=config.memory_server_name,
-            config_overrides=default_trial_config_overrides(config.auto_level),
+            config_overrides=default_trial_config_overrides(
+                config.auto_level,
+                harness=adapter.name,
+                include_server_instructions=bool(
+                    getattr(adapter, "include_server_instructions", True)
+                ),
+            ),
             model=config.model,
             reasoning_effort=config.reasoning_effort,
             wall_time_limit_s=config.wall_time_limit_s,
@@ -1551,7 +2237,11 @@ def run_trial(
         config,
         active_adapter,
     )
-    allowed_tools = _allowed_tools_for_arm(config, uses_memory_server=uses_memory_server)
+    allowed_tools = _allowed_tools_for_arm(
+        config,
+        uses_memory_server=uses_memory_server,
+        harness=active_adapter.name,
+    )
 
     # Validate source_home early (including refusing DEFAULT_HOME) before creating trial dirs.
     if effective_source_home is not None:
@@ -1629,7 +2319,7 @@ def run_trial(
                 host=trial_cfg.host,
                 port=trial_cfg.port,
                 project=task.project,
-                agent_id=DEFAULT_MEMORY_AGENT_ID,
+                agent_id=str(getattr(active_adapter, "memory_agent_id", DEFAULT_MEMORY_AGENT_ID)),
                 server_name=config.memory_server_name,
                 wording_path=wording_path,
                 wording_sha256=wording_sha256,

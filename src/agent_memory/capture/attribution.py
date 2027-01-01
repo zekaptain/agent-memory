@@ -6,7 +6,7 @@ import json
 import os
 import uuid
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 import duckdb
@@ -16,6 +16,103 @@ from . import identity, ids
 from .record import Record
 
 METHOD = "captured_cite_turn_v1"
+_RECALL_EVIDENCE_OPS = (
+    "recall",
+    "graph",
+    "sources",
+    "recall_events",
+    "event_context",
+    "memory_search",
+    "memory_inspect",
+)
+
+
+def memory_tool_name_matches(name: Any, operation: str, server: str) -> bool:
+    """Match direct MCP tool names, including omp's single-underscore sanitized format."""
+    if not isinstance(name, str) or not name:
+        return False
+    sanitized = server.replace("-", "_")
+    return name in {
+        f"{server}.{operation}",
+        f"{server}__{operation}",
+        f"{server}___{operation}",
+        f"mcp__{server}__{operation}",
+        f"mcp__{server}_{operation}",
+        f"mcp__{sanitized}__{operation}",
+        f"mcp__{sanitized}_{operation}",
+        f"tools.{server}.{operation}",
+    }
+
+
+def has_tool_commands(payload: Mapping[str, Any] | None) -> bool:
+    """Return True if a tool_result payload carries an omp ``tool_commands`` list."""
+    if not isinstance(payload, Mapping):
+        return False
+    return isinstance(payload.get("tool_commands"), list) or isinstance(
+        payload.get("toolCommands"), list
+    )
+
+
+def executed_tool_commands(payload: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Return executed entries from an omp bash ``tool_commands`` payload.
+
+    Skips non-execution invocations (for example ``mode == "help"``).
+    """
+    if not isinstance(payload, Mapping):
+        return []
+    raw = payload.get("tool_commands")
+    if raw is None:
+        raw = payload.get("toolCommands")
+    if not isinstance(raw, list):
+        return []
+    executed: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        mode = entry.get("mode")
+        if mode is not None and mode != "execute":
+            continue
+        executed.append(dict(entry))
+    return executed
+
+
+def tool_command_matches(cmd: Mapping[str, Any], operation: str, server: str) -> bool:
+    """Return True if an executed omp tool command invoked ``operation`` on ``server``."""
+    mode = cmd.get("mode")
+    if mode is not None and mode != "execute":
+        return False
+    inner = cmd.get("inner")
+    inner_map = inner if isinstance(inner, Mapping) else {}
+    cmd_server = cmd.get("mcp_server")
+    if cmd_server is None:
+        cmd_server = inner_map.get("serverName")
+    cmd_op = cmd.get("mcp_tool_name")
+    if cmd_op is None:
+        cmd_op = inner_map.get("mcpToolName")
+    if isinstance(cmd_server, str) and isinstance(cmd_op, str):
+        return cmd_server == server and cmd_op == operation
+    if cmd_server is not None:
+        return False
+    return memory_tool_name_matches(cmd.get("tool"), operation, server)
+
+
+def tool_command_result(cmd: Mapping[str, Any]) -> Any:
+    """Extract structured (preferred) or raw content from an omp tool command entry."""
+    inner = cmd.get("inner")
+    inner_map = inner if isinstance(inner, Mapping) else {}
+    for candidate in (
+        cmd.get("structured_content"),
+        cmd.get("structuredContent"),
+        inner_map.get("structuredContent"),
+        inner_map.get("structured_content"),
+        cmd.get("raw_content"),
+        cmd.get("rawContent"),
+        inner_map.get("rawContent"),
+        inner_map.get("raw_content"),
+    ):
+        if candidate is not None:
+            return candidate
+    return None
 
 
 def _memory_tool(payload: dict[str, Any], operation: str) -> bool:
@@ -26,13 +123,21 @@ def _memory_tool(payload: dict[str, Any], operation: str) -> bool:
     name = payload.get("tool_name")
     if payload.get("mcp_server") == server and name == operation:
         return True
-    return name in {
-        f"{server}.{operation}",
-        f"{server}__{operation}",
-        f"{server}___{operation}",
-        f"mcp__{server}__{operation}",
-        f"tools.{server}.{operation}",
-    }
+    return memory_tool_name_matches(name, operation, server)
+
+
+def _result_matches_op(
+    call_payload: Mapping[str, Any] | None,
+    result_payload: Mapping[str, Any] | None,
+    operation: str,
+    server: str,
+) -> bool:
+    if isinstance(call_payload, dict) and _memory_tool(call_payload, operation):
+        return True
+    return isinstance(result_payload, Mapping) and (
+        result_payload.get("mcp_server") == server
+        and result_payload.get("mcp_tool_name") == operation
+    )
 
 
 def _uuid(value: Any) -> str | None:
@@ -82,41 +187,86 @@ def evidence_from_records(records: Sequence[Record]) -> list[dict[str, Any]]:
         ):
             replies[str(turn)].append(rec)
     evidence = []
+    server = os.environ.get("AGENT_MEMORY_MCP_SERVER_NAME", "agent-memory")
     captured_retrievals: dict[str, list[dict[str, str]]] = defaultdict(list)
     for rec in records:
         if rec.kind != "tool_result" or not (call := calls.get(rec.parent_key or "")):
             continue
         turn = str((call.attribution or {}).get("turn_id") or "")
+        result_event_id = ids.event_id(
+            rec.agent_id, rec.harness_session_id, rec.kind, rec.source_key
+        )
+        if has_tool_commands(rec.payload):
+            if not turn:
+                continue
+            for cmd in executed_tool_commands(rec.payload):
+                if any(tool_command_matches(cmd, op, server) for op in _RECALL_EVIDENCE_OPS) and (
+                    retrieval_id := _result_id(tool_command_result(cmd), "retrieval_id")
+                ):
+                    captured_retrievals[turn].append(
+                        {
+                            "retrieval_id": retrieval_id,
+                            "result_event_id": result_event_id,
+                        }
+                    )
+            continue
         if (
             turn
-            and (
-                _memory_tool(call.payload or {}, "recall")
-                or _memory_tool(call.payload or {}, "graph")
-                or _memory_tool(call.payload or {}, "sources")
-                or _memory_tool(call.payload or {}, "recall_events")
-                or _memory_tool(call.payload or {}, "event_context")
-                or _memory_tool(call.payload or {}, "memory_search")
-                or _memory_tool(call.payload or {}, "memory_inspect")
+            and any(
+                _result_matches_op(call.payload, rec.payload, op, server)
+                for op in _RECALL_EVIDENCE_OPS
             )
             and (retrieval_id := _result_id(rec.content, "retrieval_id"))
         ):
             captured_retrievals[turn].append(
                 {
                     "retrieval_id": retrieval_id,
-                    "result_event_id": ids.event_id(
-                        rec.agent_id, rec.harness_session_id, rec.kind, rec.source_key
-                    ),
+                    "result_event_id": result_event_id,
                 }
             )
     for rec in records:
         if rec.kind != "tool_result" or not (call := calls.get(rec.parent_key or "")):
             continue
-        if not _memory_tool(call.payload or {}, "cite"):
-            continue
-        placeholder = _result_id(rec.content, "answer_event_id")
         attr = call.attribution or {}
         turn = str(attr.get("turn_id") or "")
-        if not placeholder or not turn or turn not in complete_turns:
+        if not turn or turn not in complete_turns:
+            continue
+        call_event_id = ids.event_id(
+            call.agent_id, call.harness_session_id, call.kind, call.source_key
+        )
+        result_event_id = ids.event_id(
+            rec.agent_id, rec.harness_session_id, rec.kind, rec.source_key
+        )
+        reply_event_ids = [
+            ids.event_id(r.agent_id, r.harness_session_id, r.kind, r.source_key)
+            for r in replies.get(turn, [])
+        ]
+        if has_tool_commands(rec.payload):
+            for cmd in executed_tool_commands(rec.payload):
+                if not tool_command_matches(cmd, "cite", server):
+                    continue
+                placeholder = _result_id(tool_command_result(cmd), "answer_event_id")
+                if not placeholder:
+                    continue
+                supplied = cmd.get("args")
+                if isinstance(supplied, dict) and supplied.get("answer_event_id"):
+                    continue
+                evidence.append(
+                    {
+                        "placeholder_event_id": placeholder,
+                        "call_event_id": call_event_id,
+                        "result_event_id": result_event_id,
+                        "reply_event_ids": reply_event_ids,
+                        "turn_id": turn,
+                        "method": METHOD,
+                        "captured_retrievals": captured_retrievals.get(turn, []),
+                    }
+                )
+            continue
+        if not _result_matches_op(call.payload, rec.payload, "cite", server):
+            continue
+        placeholder = _result_id(rec.content, "answer_event_id")
+        if not placeholder:
             continue
         # A reply the agent named itself is already linked by cite. Do not reinterpret it.
         supplied = (call.payload or {}).get("tool_input") or {}
@@ -125,16 +275,9 @@ def evidence_from_records(records: Sequence[Record]) -> list[dict[str, Any]]:
         evidence.append(
             {
                 "placeholder_event_id": placeholder,
-                "call_event_id": ids.event_id(
-                    call.agent_id, call.harness_session_id, call.kind, call.source_key
-                ),
-                "result_event_id": ids.event_id(
-                    rec.agent_id, rec.harness_session_id, rec.kind, rec.source_key
-                ),
-                "reply_event_ids": [
-                    ids.event_id(r.agent_id, r.harness_session_id, r.kind, r.source_key)
-                    for r in replies.get(turn, [])
-                ],
+                "call_event_id": call_event_id,
+                "result_event_id": result_event_id,
+                "reply_event_ids": reply_event_ids,
                 "turn_id": turn,
                 "method": METHOD,
                 "captured_retrievals": captured_retrievals.get(turn, []),
@@ -293,6 +436,8 @@ def _reconcile_session(client: MemoryClient, sid: str) -> int:
     events: dict[str, tuple[str, bool]] = {}
     placeholder_sessions: dict[str, str] = {}
     cite_calls: set[str] = set()
+    cite_results: set[str] = set()
+    server = os.environ.get("AGENT_MEMORY_MCP_SERVER_NAME", "agent-memory")
     ordered = sorted(wanted)
     for start in range(0, len(ordered), 500):
         literals = ", ".join(sql_literal(mid) for mid in ordered[start : start + 500])
@@ -317,6 +462,16 @@ def _reconcile_session(client: MemoryClient, sid: str) -> int:
                 placeholder_sessions[str(mid)] = str(event_sid)
             if kind == "tool_call" and _memory_tool(json.loads(raw or "{}"), "cite"):
                 cite_calls.add(str(mid))
+            elif kind == "tool_result":
+                res_payload = json.loads(raw or "{}")
+                if (
+                    res_payload.get("mcp_server") == server
+                    and res_payload.get("mcp_tool_name") == "cite"
+                ) or any(
+                    tool_command_matches(cmd, "cite", server)
+                    for cmd in executed_tool_commands(res_payload)
+                ):
+                    cite_results.add(str(mid))
     inserts = []
     for placeholder, items in evidence.items():
         if events.get(placeholder) != ("assistant_msg", True):
@@ -325,8 +480,12 @@ def _reconcile_session(client: MemoryClient, sid: str) -> int:
         usable: list[dict[str, Any]] = []
         for item in items:
             if (
-                item["call_event_id"] not in cite_calls
+                events.get(item["call_event_id"], (None,))[0] != "tool_call"
                 or events.get(item["result_event_id"], (None,))[0] != "tool_result"
+                or (
+                    item["call_event_id"] not in cite_calls
+                    and item["result_event_id"] not in cite_results
+                )
             ):
                 continue
             # Missing imported candidates cannot turn an ambiguous turn into a unique one.

@@ -1040,3 +1040,532 @@ print(
     assert out["tokens"]["input_tokens"] == 10
     assert out["tokens"]["output_tokens"] == 5
     assert out["tokens"]["thinking_tokens"] is None
+
+
+def test_parse_omp_stream_events_matches_live_schema():
+    """Verify omp 19.9.1 --mode json parsing, no double-count, and None for missing tokens."""
+    from agent_memory.usefulness import parse_omp_stream_events
+
+    lines = [
+        json.dumps(
+            {
+                "type": "session",
+                "version": 3,
+                "id": "00000000-0000-4000-8000-000000000101",
+                "timestamp": "2027-01-01T03:01:31.047Z",
+                "cwd": "/tmp/probe-repo",
+            }
+        ),
+        json.dumps({"type": "advisor_cost_changed", "cost": 0}),
+        json.dumps(
+            {
+                "type": "tool_execution_start",
+                "toolCallId": "call_1",
+                "toolName": "bash",
+                "args": {"command": "mcp__agent_memory_recall ..."},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "tool_execution_end",
+                "toolCallId": "call_1",
+                "toolName": "bash",
+                "isError": False,
+                "result": {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "details": {
+                        "wallTimeMs": 295.75,
+                        "toolCommands": [
+                            {
+                                "tool": "mcp__agent_memory_recall",
+                                "mode": "help",
+                                "exitCode": 0,
+                                "args": {},
+                            },
+                            {
+                                "tool": "mcp__agent_memory_recall",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "args": {"query": "canary"},
+                                "inner": {
+                                    "serverName": "agent-memory",
+                                    "mcpToolName": "recall",
+                                    "isError": False,
+                                },
+                            },
+                        ],
+                    },
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "turn_end",
+                "message": {
+                    "role": "assistant",
+                    "provider": "llama.cpp",
+                    "model": "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M",
+                    "stopReason": "toolUse",
+                    "duration": 1000.5,
+                    "content": [],
+                    "usage": {
+                        "input": 5000,
+                        "output": 200,
+                        "cacheRead": 100,
+                        "cacheWrite": 50,
+                        "totalTokens": 5350,
+                        "cost": {
+                            "input": 0,
+                            "output": 0,
+                            "cacheRead": 0,
+                            "cacheWrite": 0,
+                            "total": 0,
+                        },
+                    },
+                },
+                "toolResults": [],
+            }
+        ),
+        json.dumps(
+            {
+                "type": "turn_end",
+                "message": {
+                    "role": "assistant",
+                    "provider": "llama.cpp",
+                    "model": "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M",
+                    "stopReason": "stop",
+                    "duration": 2500.25,
+                    "content": [{"type": "text", "text": "UNKNOWN"}],
+                    "usage": {
+                        "input": 5282,
+                        "output": 382,
+                        "cacheRead": 0,
+                        "cacheWrite": 0,
+                        "totalTokens": 5664,
+                        "cost": {
+                            "input": 0,
+                            "output": 0,
+                            "cacheRead": 0,
+                            "cacheWrite": 0,
+                            "total": 0,
+                        },
+                    },
+                },
+                "toolResults": [],
+            }
+        ),
+        # agent_end repeats the full conversation; must NOT double-count turn_end usage.
+        json.dumps(
+            {
+                "type": "agent_end",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "provider": "llama.cpp",
+                        "model": "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M",
+                        "stopReason": "stop",
+                        "content": [{"type": "text", "text": "UNKNOWN"}],
+                        "usage": {
+                            "input": 99999,
+                            "output": 99999,
+                            "totalTokens": 199998,
+                        },
+                    }
+                ],
+            }
+        ),
+    ]
+    parsed = parse_omp_stream_events(lines)
+    assert parsed.session_id == "00000000-0000-4000-8000-000000000101"
+    assert parsed.model == "llama.cpp/ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M"
+    assert parsed.last_reply == "UNKNOWN"
+    assert parsed.num_turns == 2
+    assert parsed.saw_completion is True
+    assert parsed.terminal_is_error is False
+    assert parsed.duration_ms == 3500.75
+    assert parsed.tokens.input_tokens == 10282
+    assert parsed.tokens.output_tokens == 582
+    assert parsed.tokens.cache_read_input_tokens == 100
+    assert parsed.tokens.cache_creation_input_tokens == 50
+    assert parsed.tokens.total_tokens == 11014
+    assert parsed.tokens.thinking_tokens is None
+    assert parsed.tokens.ttft_ms is None
+    assert parsed.tokens.factory_credits is None
+    # Outer bash + 1 executed toolCommand (mode="help" ignored).
+    assert [(tc.name, tc.call_id, tc.is_error) for tc in parsed.tool_calls] == [
+        ("bash", "call_1", False),
+        ("mcp__agent_memory_recall", "call_1#cmd:1", False),
+    ]
+
+
+def _write_fake_omp(path: Path, capture_file: Path, *, mode: str = "ok") -> Path:
+    script = f"""#!{sys.executable}
+import json, os, pathlib, sys, time
+
+argv = sys.argv[1:]
+if argv == ["--version"]:
+    print("19.9.1")
+    sys.exit(0)
+
+if {mode!r} == "sleep":
+    time.sleep(30)
+    sys.exit(0)
+
+if {mode!r} == "max_cost":
+    print(json.dumps({{"type": "session", "version": 3, "id": "cost-sid"}}))
+    sys.exit(3)
+
+def opt_val(flag):
+    if flag in argv:
+        i = argv.index(flag)
+        if i + 1 < len(argv):
+            return argv[i + 1]
+    return None
+
+agent_dir = os.environ.get("PI_CODING_AGENT_DIR", "")
+mcp_path = pathlib.Path(agent_dir) / "mcp.json" if agent_dir else None
+mcp_data = json.loads(mcp_path.read_text()) if mcp_path and mcp_path.is_file() else None
+
+repo_cwd = pathlib.Path(opt_val("--cwd") or ".")
+repo_mcps = {{}}
+for rel in (".factory/mcp.json", ".mcp.json", "mcp.json", ".omp/mcp.json", ".omp/.mcp.json"):
+    p = repo_cwd / rel
+    if p.is_file():
+        repo_mcps[rel] = json.loads(p.read_text())
+
+info = {{
+    "argv": argv,
+    "cwd": os.getcwd(),
+    "pi_dir": agent_dir,
+    "mcp_json": mcp_data,
+    "repo_mcps": repo_mcps,
+    "stripped": {{
+        k: os.environ.get(k)
+        for k in (
+            "FACTORY_SESSION_ID",
+            "AGENT_MEMORY_HOME",
+            "AGENT_MEMORY_PORT",
+            "OLLAMA_BASE_URL",
+            "OLLAMA_HOST",
+            "LM_STUDIO_BASE_URL",
+        )
+    }},
+}}
+pathlib.Path({str(capture_file)!r}).write_text(json.dumps(info))
+
+session_dir = pathlib.Path(opt_val("--session-dir") or ".")
+session_id = opt_val("--session-id") or "fake-omp-sid"
+model_arg = opt_val("--model") or "llama.cpp/ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M"
+provider, model_id = (model_arg.split("/", 1) if "/" in model_arg else ("llama.cpp", model_arg))
+
+session_dir.mkdir(parents=True, exist_ok=True)
+transcript = session_dir / f"2027-01-01T03-01-31-047Z_{{session_id}}.jsonl"
+sess_ev = {{
+    "type": "session",
+    "version": 3,
+    "id": session_id,
+    "timestamp": "2027-01-01T03:01:31.047Z",
+    "cwd": str(repo_cwd),
+}}
+user_ev = {{
+    "type": "message",
+    "id": "u1",
+    "timestamp": "2027-01-01T03:01:31.100Z",
+    "message": {{"role": "user", "content": [{{"type": "text", "text": argv[-1]}}]}},
+}}
+asst_ev = {{
+    "type": "message",
+    "id": "a1",
+    "timestamp": "2027-01-01T03:01:32.000Z",
+    "message": {{
+        "role": "assistant",
+        "provider": provider,
+        "model": model_id,
+        "stopReason": "stop",
+        "content": [{{"type": "text", "text": "OMP fake ok"}}],
+    }},
+}}
+transcript.write_text("\\n".join(json.dumps(e) for e in (sess_ev, user_ev, asst_ev)) + "\\n")
+
+print(json.dumps(sess_ev))
+print(json.dumps({{
+    "type": "turn_end",
+    "message": {{
+        "role": "assistant",
+        "provider": provider,
+        "model": model_id,
+        "stopReason": "stop",
+        "duration": 125.5,
+        "content": [{{"type": "text", "text": "OMP fake ok"}}],
+        "usage": {{"input": 40, "output": 10, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 50}},
+    }},
+    "toolResults": [],
+}}))
+print(json.dumps({{"type": "agent_end", "messages": []}}))
+"""
+    path.write_text(script, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def test_omp_harness_adapter_isolation_and_arms(tmp_path, monkeypatch):
+    from agent_memory.usefulness import DEFAULT_OMP_BASE_TOOLS, OmpHarnessAdapter
+
+    repo, _base_sha, _ = _make_git_repo(tmp_path, with_repo_mcp=True)
+    # Also add omp-discoverable root mcp.json and .omp/mcp.json poison servers.
+    (repo / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"agent-memory": {"command": "mem-mcp"}}}), encoding="utf-8"
+    )
+    (repo / ".omp").mkdir()
+    (repo / ".omp" / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"agent-memory-2": {"command": "mem-mcp"}}}), encoding="utf-8"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add omp repo mcp poison")
+    commit = _git(repo, "rev-parse", "HEAD")
+
+    exp_home = tmp_path / "exp"
+    task_dir = _write_task(exp_home / "tasks", "t-omp", repo=repo, commit=commit)
+
+    monkeypatch.setenv("FACTORY_SESSION_ID", "outer-droid-sid")
+    monkeypatch.setenv("AGENT_MEMORY_HOME", "/outer/prod")
+    monkeypatch.setenv("AGENT_MEMORY_PORT", "9494")
+    monkeypatch.setenv("OLLAMA_HOST", "http://should-be-cleared")
+
+    mem_cap = tmp_path / "capture-mem.json"
+    fake_omp = _write_fake_omp(tmp_path / "fake-omp", mem_cap)
+
+    wording_file = tmp_path / "wording.json"
+    wording_file.write_text(
+        json.dumps(
+            {
+                "instructions": "OMP custom instructions",
+                "descriptions": {"recall": "OMP recall desc", "cite": "OMP cite desc"},
+                "enabled_tools": ["recall", "cite"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rec_mem = run_trial(
+        exp_home,
+        "run-omp",
+        task_dir,
+        TrialConfig(
+            arm="memory",
+            model="ollama/gemma4:26b",
+            reasoning_effort="low",
+            base_tools=DEFAULT_OMP_BASE_TOOLS,
+            model_base_url="http://127.0.0.1:11434",
+            memory_tool_wording_file=wording_file,
+            trial_id="t-omp-mem",
+        ),
+        adapter=OmpHarnessAdapter(omp_bin=str(fake_omp), include_server_instructions=True),
+    )
+    assert rec_mem.status == "completed"
+    assert rec_mem.harness == "omp"
+    assert rec_mem.harness_version == "19.9.1"
+    assert rec_mem.last_reply == "OMP fake ok"
+    assert rec_mem.tokens.input_tokens == 40
+    assert rec_mem.tokens.output_tokens == 10
+    assert rec_mem.tokens.total_tokens == 50
+    assert rec_mem.tokens.thinking_tokens is None
+    assert rec_mem.tokens.ttft_ms is None
+    assert rec_mem.tokens.factory_credits is None
+    assert rec_mem.environment["allowed_tools"] == list(DEFAULT_OMP_BASE_TOOLS)
+    assert rec_mem.recall_accounting is not None
+    assert rec_mem.recall_accounting.transcript_import.harness == "omp"
+    assert rec_mem.recall_accounting.transcript_import.status == "imported"
+
+    info = json.loads(mem_cap.read_text())
+    argv = info["argv"]
+    for flag in (
+        "--untrusted-project",
+        "--no-extensions",
+        "--no-skills",
+        "--no-rules",
+        "--no-context-files",
+        "--no-lsp",
+        "--no-pty",
+        "--no-judge",
+        "--no-spotlight",
+        "--offline",
+        "--no-title",
+        "--auto-approve",
+        "--print",
+        "--mode",
+        "--only-mcp",
+        "--thinking",
+    ):
+        assert flag in argv
+    assert "--no-tools" not in argv
+    assert argv[argv.index("--only-mcp") + 1] == "agent-memory"
+    assert argv[argv.index("--tools") + 1] == "read,edit,write,bash,grep,glob"
+    assert argv[argv.index("--thinking") + 1] == "low"
+    assert info["stripped"]["FACTORY_SESSION_ID"] is None
+    assert info["stripped"]["AGENT_MEMORY_HOME"] is None
+    assert info["stripped"]["AGENT_MEMORY_PORT"] is None
+    assert info["stripped"]["OLLAMA_HOST"] is None
+    assert info["stripped"]["OLLAMA_BASE_URL"] == "http://127.0.0.1:11434"
+    # Repo memory MCP servers stripped from all config locations.
+    assert "agent-memory" not in info["repo_mcps"][".factory/mcp.json"]["mcpServers"]
+    assert "lint-server" in info["repo_mcps"][".factory/mcp.json"]["mcpServers"]
+    assert info["repo_mcps"]["mcp.json"]["mcpServers"] == {}
+    assert info["repo_mcps"][".omp/mcp.json"]["mcpServers"] == {}
+    # Isolated mcp.json holds oh-my-pi agent, wording file, and instructions: true.
+    srv_cfg = info["mcp_json"]["mcpServers"]["agent-memory"]
+    assert srv_cfg["instructions"] is True
+    assert srv_cfg["env"]["AGENT_MEMORY_AGENT"] == "oh-my-pi"
+    assert srv_cfg["env"]["AGENT_MEMORY_MCP_WORDING_FILE"]
+
+    # no_memory arm: no mcp.json, --no-tools + --tools, no --only-mcp.
+    nomem_cap = tmp_path / "capture-nomem.json"
+    fake_omp_nomem = _write_fake_omp(tmp_path / "fake-omp-nomem", nomem_cap)
+    rec_nomem = run_trial(
+        exp_home,
+        "run-omp",
+        task_dir,
+        TrialConfig(
+            arm="no_memory",
+            model="lm-studio/qwen/qwen3.8-27b",
+            base_tools=DEFAULT_OMP_BASE_TOOLS,
+            model_base_url="http://127.0.0.1:1234/v1",
+            trial_id="t-omp-nomem",
+        ),
+        adapter=OmpHarnessAdapter(omp_bin=str(fake_omp_nomem)),
+    )
+    assert rec_nomem.status == "completed"
+    assert rec_nomem.paths["mcp_config_path"] is None
+    ninfo = json.loads(nomem_cap.read_text())
+    assert ninfo["mcp_json"] is None
+    assert "--no-tools" in ninfo["argv"]
+    assert "--only-mcp" not in ninfo["argv"]
+    assert ninfo["argv"][ninfo["argv"].index("--tools") + 1] == "read,edit,write,bash,grep,glob"
+    assert ninfo["stripped"]["LM_STUDIO_BASE_URL"] == "http://127.0.0.1:1234/v1"
+
+
+def test_omp_harness_adapter_timeout_exit3_and_forbidden_tools(tmp_path):
+    from agent_memory.usefulness import OmpHarnessAdapter
+
+    repo, base_sha, _ = _make_git_repo(tmp_path, with_repo_mcp=False)
+    exp_home = tmp_path / "exp"
+    task_dir = _write_task(exp_home / "tasks", "t-omp-err", repo=repo, commit=base_sha)
+
+    sleep_omp = _write_fake_omp(tmp_path / "fake-omp-sleep", tmp_path / "cap-s.json", mode="sleep")
+    rec_to = run_trial(
+        exp_home,
+        "run-omp-err",
+        task_dir,
+        TrialConfig(
+            arm="no_memory",
+            model="llama.cpp/ggml-org/gpt-oss-20b-GGUF:MXFP4",
+            base_tools=("read", "bash"),
+            model_base_url="http://127.0.0.1:9931",
+            wall_time_limit_s=0.4,
+            kill_grace_s=0.2,
+            trial_id="t-omp-timeout",
+        ),
+        adapter=OmpHarnessAdapter(omp_bin=str(sleep_omp)),
+    )
+    assert rec_to.status == "failed"
+    assert rec_to.failure_category == "timeout"
+
+    cost_omp = _write_fake_omp(tmp_path / "fake-omp-cost", tmp_path / "cap-c.json", mode="max_cost")
+    rec_cost = run_trial(
+        exp_home,
+        "run-omp-err",
+        task_dir,
+        TrialConfig(
+            arm="no_memory",
+            model="llama.cpp/ggml-org/gpt-oss-20b-GGUF:MXFP4",
+            base_tools=("read", "bash"),
+            model_base_url="http://127.0.0.1:9931",
+            trial_id="t-omp-cost",
+        ),
+        adapter=OmpHarnessAdapter(omp_bin=str(cost_omp)),
+    )
+    assert rec_cost.status == "failed"
+    assert rec_cost.exit_code == 3
+    assert rec_cost.failure_category == "harness_error"
+    assert "max-cost" in (rec_cost.failure_detail or "")
+
+    # Built-in omp memory tools must be rejected.
+    ok_omp = _write_fake_omp(tmp_path / "fake-omp-ok", tmp_path / "cap-o.json")
+    rec_bad = run_trial(
+        exp_home,
+        "run-omp-err",
+        task_dir,
+        TrialConfig(
+            arm="no_memory",
+            model="llama.cpp/ggml-org/gpt-oss-20b-GGUF:MXFP4",
+            base_tools=("read", "retain"),
+            model_base_url="http://127.0.0.1:9931",
+            trial_id="t-omp-badtool",
+        ),
+        adapter=OmpHarnessAdapter(omp_bin=str(ok_omp)),
+    )
+    assert rec_bad.status == "failed"
+    assert rec_bad.failure_category == "environment_error"
+    assert "retain" in (rec_bad.failure_detail or "")
+
+
+def test_cli_run_trial_harness_omp(tmp_path, capsys):
+    repo, base_sha, _ = _make_git_repo(tmp_path, with_repo_mcp=False)
+    exp_home = tmp_path / "exp"
+    _write_task(exp_home / "tasks", "t-omp-cli", repo=repo, commit=base_sha)
+    fake_omp = _write_fake_omp(tmp_path / "fake-omp-cli", tmp_path / "cli-cap.json")
+
+    bad_rc = cli_main(
+        [
+            "--home",
+            str(exp_home),
+            "usefulness",
+            "run-trial",
+            "--run-id",
+            "r-omp",
+            "--task",
+            "t-omp-cli",
+            "--arm",
+            "no_memory",
+            "--harness",
+            "bogus",
+            "--model-base-url",
+            "http://127.0.0.1:9931",
+        ]
+    )
+    assert bad_rc == 1
+    assert "unsupported harness" in capsys.readouterr().err
+
+    rc = cli_main(
+        [
+            "--home",
+            str(exp_home),
+            "usefulness",
+            "run-trial",
+            "--run-id",
+            "r-omp",
+            "--task",
+            "t-omp-cli",
+            "--arm",
+            "no_memory",
+            "--harness",
+            "omp",
+            "--omp-bin",
+            str(fake_omp),
+            "--no-server-instructions",
+            "--model",
+            "llama.cpp/ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M",
+            "--model-base-url",
+            "http://127.0.0.1:9931",
+            "--trial-id",
+            "omp-cli-1",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["harness"] == "omp"
+    assert out["status"] == "completed"
+    assert out["last_reply"] == "OMP fake ok"
+    assert out["environment"]["allowed_tools"] == ["read", "edit", "write", "bash", "grep", "glob"]
+    assert out["tokens"]["thinking_tokens"] is None
