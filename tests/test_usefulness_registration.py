@@ -1376,3 +1376,167 @@ def test_multi_arm_registration_freeze_verification_and_wording_enforcement(
     )
     assert rec_none.registration_sha256 == frozen.registration_sha256
     assert rec_none.recall_accounting is None
+
+
+def test_registration_enforces_omp_harness_and_instructions_override(tmp_path, capsys):
+    from agent_memory.usefulness import DEFAULT_OMP_BASE_TOOLS, OmpHarnessAdapter
+
+    fx = _setup_run_fixtures(tmp_path, run_id="run-omp-reg")
+    omp_version = "19.9.1"
+    spec = copy.deepcopy(fx["spec"])
+    spec["environment_manifest"] = {
+        "harness": "omp",
+        "harness_version": omp_version,
+        "repo_commit": fx["repo_commit"],
+        "allowed_base_tools": list(DEFAULT_OMP_BASE_TOOLS),
+        "memory_server_name": "agent-memory",
+        "hardware_class": fx["hardware_class"],
+        "config_overrides": default_trial_config_overrides(
+            "high",
+            harness="omp",
+            include_server_instructions=True,
+        ),
+    }
+
+    spec_path = tmp_path / "omp-spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    # --harness droid must refuse an omp spec.
+    bad_rc = cli_main(
+        [
+            "--home",
+            str(fx["exp_home"]),
+            "usefulness",
+            "freeze",
+            "--run-id",
+            fx["run_id"],
+            "--spec",
+            str(spec_path),
+            "--harness",
+            "droid",
+        ]
+    )
+    assert bad_rc == 1
+    assert "does not match" in capsys.readouterr().err
+
+    # --harness omp matches and freezes registration.json.
+    ok_rc = cli_main(
+        [
+            "--home",
+            str(fx["exp_home"]),
+            "usefulness",
+            "freeze",
+            "--run-id",
+            fx["run_id"],
+            "--spec",
+            str(spec_path),
+            "--harness",
+            "omp",
+            "--json",
+        ]
+    )
+    assert ok_rc == 0
+    frozen = json.loads(capsys.readouterr().out)
+
+    # Matching omp harness verifies cleanly.
+    verified = verify_registration_for_trial(
+        fx["exp_home"],
+        fx["run_id"],
+        harness="omp",
+        harness_version=omp_version,
+        repo_commit=fx["repo_commit"],
+        hardware_class=fx["hardware_class"],
+        allowed_base_tools=DEFAULT_OMP_BASE_TOOLS,
+        memory_server_name="agent-memory",
+        config_overrides=default_trial_config_overrides(
+            "high", harness="omp", include_server_instructions=True
+        ),
+        model=spec["models"]["models"][0]["model"],
+        reasoning_effort=spec["models"]["models"][0].get("reasoning_effort"),
+        wall_time_limit_s=spec["limits"]["wall_time_s"],
+        arm="no_memory",
+    )
+    assert verified.registration_sha256 == frozen["registration_sha256"]
+
+    # Switching include_server_instructions fails verification.
+    with pytest.raises(UsefulnessError, match="config_overrides"):
+        verify_registration_for_trial(
+            fx["exp_home"],
+            fx["run_id"],
+            harness="omp",
+            harness_version=omp_version,
+            repo_commit=fx["repo_commit"],
+            hardware_class=fx["hardware_class"],
+            allowed_base_tools=DEFAULT_OMP_BASE_TOOLS,
+            memory_server_name="agent-memory",
+            config_overrides=default_trial_config_overrides(
+                "high", harness="omp", include_server_instructions=False
+            ),
+            model=spec["models"]["models"][0]["model"],
+            reasoning_effort=spec["models"]["models"][0].get("reasoning_effort"),
+            wall_time_limit_s=spec["limits"]["wall_time_s"],
+            arm="no_memory",
+        )
+
+    # Running with DroidHarnessAdapter against an omp registration is refused.
+    with pytest.raises(UsefulnessError, match="harness"):
+        run_trial(
+            fx["exp_home"],
+            fx["run_id"],
+            fx["held_dir"],
+            TrialConfig(
+                arm="no_memory",
+                model=spec["models"]["models"][0]["model"],
+                reasoning_effort=spec["models"]["models"][0].get("reasoning_effort"),
+                wall_time_limit_s=spec["limits"]["wall_time_s"],
+                base_tools=DEFAULT_OMP_BASE_TOOLS,
+                model_base_url="http://127.0.0.1:9931",
+                repo_commit=fx["repo_commit"],
+                hardware_class=fx["hardware_class"],
+                harness_version=omp_version,
+            ),
+            adapter=DroidHarnessAdapter(droid_bin="nonexistent-droid"),
+        )
+
+    # Running with OmpHarnessAdapter (fake binary) succeeds and records registration_sha256.
+    fake_omp = tmp_path / "fake-omp-reg"
+    fake_omp.write_text(
+        f"""#!{sys.executable}
+import json, pathlib, sys
+argv = sys.argv[1:]
+if argv == ["--version"]:
+    print({omp_version!r})
+    sys.exit(0)
+sid = argv[argv.index("--session-id") + 1]
+sdir = pathlib.Path(argv[argv.index("--session-dir") + 1])
+sdir.mkdir(parents=True, exist_ok=True)
+(sdir / f"{{sid}}.jsonl").write_text(
+    json.dumps({{"type": "session", "version": 3, "id": sid}}) + "\\n"
+)
+print(json.dumps({{"type": "session", "version": 3, "id": sid}}))
+msg = {{"role": "assistant", "stopReason": "stop", "content": [{{"type": "text", "text": "ok"}}]}}
+print(json.dumps({{"type": "turn_end", "message": msg, "toolResults": []}}))
+print(json.dumps({{"type": "agent_end", "messages": []}}))
+""",
+        encoding="utf-8",
+    )
+    fake_omp.chmod(fake_omp.stat().st_mode | stat.S_IXUSR)
+    rec = run_trial(
+        fx["exp_home"],
+        fx["run_id"],
+        fx["held_dir"],
+        TrialConfig(
+            arm="no_memory",
+            model=spec["models"]["models"][0]["model"],
+            reasoning_effort=spec["models"]["models"][0].get("reasoning_effort"),
+            wall_time_limit_s=spec["limits"]["wall_time_s"],
+            base_tools=DEFAULT_OMP_BASE_TOOLS,
+            model_base_url="http://127.0.0.1:9931",
+            repo_commit=fx["repo_commit"],
+            hardware_class=fx["hardware_class"],
+            harness_version=omp_version,
+        ),
+        adapter=OmpHarnessAdapter(omp_bin=str(fake_omp), include_server_instructions=True),
+    )
+    assert rec.status == "completed"
+    assert rec.registration_sha256 == frozen["registration_sha256"]

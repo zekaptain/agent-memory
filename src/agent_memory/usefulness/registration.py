@@ -176,8 +176,29 @@ def detect_hardware_class() -> str:
     return f"{system}-{machine}-{cpus}cpu"
 
 
-def default_trial_config_overrides(auto_level: str) -> dict[str, Any]:
+def default_trial_config_overrides(
+    auto_level: str,
+    *,
+    harness: str = "droid",
+    include_server_instructions: bool = True,
+) -> dict[str, Any]:
     """Canonical description of what an isolated trial reads instead of user config."""
+    if harness == "omp":
+        return {
+            "auto_approve": True,
+            "untrusted_project": True,
+            "extensions_disabled": True,
+            "skills_disabled": True,
+            "rules_disabled": True,
+            "context_files_disabled": True,
+            "lsp_disabled": True,
+            "pty_disabled": True,
+            "judge_disabled": True,
+            "spotlight_disabled": True,
+            "offline": True,
+            "isolated_omp_home": True,
+            "include_server_instructions": include_server_instructions,
+        }
     return {
         "auto_level": auto_level,
         "hooks_disabled": True,

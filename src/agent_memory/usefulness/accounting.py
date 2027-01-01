@@ -28,6 +28,13 @@ from typing import Any, Literal
 import duckdb
 
 from ..adapters import HARNESS_NAMES, get_adapter
+from ..capture.attribution import (
+    executed_tool_commands,
+    has_tool_commands,
+    memory_tool_name_matches,
+    tool_command_matches,
+    tool_command_result,
+)
 from ..capture.pipeline import IMPORT_DEADLINE, deliver
 from ..capture.record import Record
 from ..config import Config
@@ -274,15 +281,11 @@ def is_memory_tool_call(
     if not isinstance(payload, Mapping):
         return False
     name = payload.get("tool_name")
-    if payload.get("mcp_server") == server_name and name == operation:
+    if payload.get("mcp_server") == server_name and (
+        name == operation or payload.get("mcp_tool_name") == operation
+    ):
         return True
-    return name in {
-        f"{server_name}.{operation}",
-        f"{server_name}__{operation}",
-        f"{server_name}___{operation}",
-        f"mcp__{server_name}__{operation}",
-        f"tools.{server_name}.{operation}",
-    }
+    return memory_tool_name_matches(name, operation, server_name)
 
 
 def _recall_operation(
@@ -492,28 +495,41 @@ def import_trial_transcript(
 # ---------------------------------------------------------------------------
 
 
+type _ToolPair = tuple[
+    str | None,
+    Mapping[str, Any] | None,
+    bool,
+    Any,
+    Mapping[str, Any] | None,
+    bool,
+]
+
+
 def _extract_transcript_tool_pairs_from_records(
     records: Sequence[Record],
-) -> list[tuple[str | None, Mapping[str, Any] | None, bool, Any, bool]]:
+) -> list[_ToolPair]:
     """Return tool call/result pairs from parsed capture Records.
 
-    Each entry is ``(call_id, call_payload, has_result, result_content, result_is_error)``.
+    Each entry is
+    ``(call_id, call_payload, has_result, result_content, result_payload, result_is_error)``.
     """
     results_by_parent: dict[str, Record] = {}
     for rec in records:
         if rec.kind == "tool_result" and rec.parent_key:
             results_by_parent[rec.parent_key] = rec
 
-    entries: list[tuple[str | None, Mapping[str, Any] | None, bool, Any, bool]] = []
+    entries: list[_ToolPair] = []
     for rec in records:
         if rec.kind != "tool_call":
             continue
         result = results_by_parent.get(rec.source_key)
         if result is None:
-            entries.append((rec.source_key, rec.payload, False, None, False))
+            entries.append((rec.source_key, rec.payload, False, None, None, False))
         else:
             is_error = bool((result.payload or {}).get("is_error"))
-            entries.append((rec.source_key, rec.payload, True, result.content, is_error))
+            entries.append(
+                (rec.source_key, rec.payload, True, result.content, result.payload, is_error)
+            )
     return entries
 
 
@@ -522,7 +538,7 @@ def _extract_transcript_tool_pairs_from_ledger(
     trial_session_ids: Sequence[str],
     *,
     blob_dir: Path | None = None,
-) -> list[tuple[str | None, Mapping[str, Any] | None, bool, Any, bool]]:
+) -> list[_ToolPair]:
     """Fallback when no transcript file/records were passed: read imported tool events."""
     if not trial_session_ids:
         return []
@@ -540,7 +556,7 @@ def _extract_transcript_tool_pairs_from_ledger(
         if row["kind"] == "tool_result" and row["parent_event_id"]:
             results_by_parent[str(row["parent_event_id"])] = row
 
-    entries: list[tuple[str | None, Mapping[str, Any] | None, bool, Any, bool]] = []
+    entries: list[_ToolPair] = []
     for row in rows:
         if row["kind"] != "tool_call":
             continue
@@ -548,7 +564,7 @@ def _extract_transcript_tool_pairs_from_ledger(
         call_payload = json.loads(row["payload_json"]) if row["payload_json"] else {}
         res = results_by_parent.get(call_id)
         if res is None:
-            entries.append((call_id, call_payload, False, None, False))
+            entries.append((call_id, call_payload, False, None, None, False))
             continue
         res_payload = json.loads(res["payload_json"]) if res["payload_json"] else {}
         content = res["content"]
@@ -556,7 +572,9 @@ def _extract_transcript_tool_pairs_from_ledger(
             blob_path = blob_dir / str(res["blob_ref"])
             if blob_path.is_file():
                 content = blob_path.read_text(encoding="utf-8", errors="replace")
-        entries.append((call_id, call_payload, True, content, bool(res_payload.get("is_error"))))
+        entries.append(
+            (call_id, call_payload, True, content, res_payload, bool(res_payload.get("is_error")))
+        )
     return entries
 
 
@@ -671,18 +689,14 @@ def _account_from_source(
     cite_calls_in_transcript = 0
     degraded_cite_calls = 0
 
-    for call_id, payload, has_result, result_content, is_error in tool_entries:
-        if is_memory_tool_call(payload, "cite", server_name=memory_server_name):
-            cite_calls_in_transcript += 1
-            decoded_cite = _decode_tool_result_dict(result_content) if has_result else None
-            if decoded_cite is not None and decoded_cite.get("degraded") is True:
-                degraded_cite_calls += 1
-            continue
-
-        op = _recall_operation(payload, server_name=memory_server_name)
-        if op is None:
-            continue
-
+    def _record_recall_outcome(
+        *,
+        call_id: str | None,
+        op: str,
+        has_result: bool,
+        result_content: Any,
+        is_error: bool,
+    ) -> None:
         if not has_result:
             recalls.append(
                 RecallCallRecord(
@@ -698,7 +712,7 @@ def _account_from_source(
                     detail="missing_tool_result",
                 )
             )
-            continue
+            return
 
         decoded = _decode_tool_result_dict(result_content)
         if decoded is not None and decoded.get("degraded") is True:
@@ -716,7 +730,7 @@ def _account_from_source(
                     detail="degraded_tool_result",
                 )
             )
-            continue
+            return
 
         rid = _uuid(decoded.get("retrieval_id")) if decoded is not None else None
         if rid is not None and rid in trial_retrievals:
@@ -739,7 +753,7 @@ def _account_from_source(
                     latency_ms=latency,
                 )
             )
-            continue
+            return
 
         # Any recall shown in the transcript without a matching trial retrieval
         # in the ledger is a missing_record, never a miss.
@@ -762,6 +776,78 @@ def _account_from_source(
                 latency_ms=None,
                 detail=detail,
             )
+        )
+
+    for call_id, payload, has_result, result_content, result_payload, is_error in tool_entries:
+        if has_result and has_tool_commands(result_payload):
+            cmds = executed_tool_commands(result_payload)
+            multi = len(cmds) > 1
+            for cmd_idx, cmd in enumerate(cmds):
+                cmd_call_id = (
+                    f"{call_id}#cmd:{cmd_idx}" if (multi and call_id is not None) else call_id
+                )
+                cmd_content = tool_command_result(cmd)
+                inner = cmd.get("inner")
+                inner_map = inner if isinstance(inner, Mapping) else {}
+                raw_cmd_err = cmd.get("is_error")
+                if raw_cmd_err is None:
+                    raw_cmd_err = inner_map.get("isError")
+                exit_code = cmd.get("exit_code")
+                if exit_code is None:
+                    exit_code = cmd.get("exitCode")
+                cmd_is_error = (
+                    bool(raw_cmd_err)
+                    if raw_cmd_err is not None
+                    else (exit_code not in (None, 0) or is_error)
+                )
+                if tool_command_matches(cmd, "cite", memory_server_name):
+                    cite_calls_in_transcript += 1
+                    decoded_cite = _decode_tool_result_dict(cmd_content)
+                    if decoded_cite is not None and decoded_cite.get("degraded") is True:
+                        degraded_cite_calls += 1
+                    continue
+                for op in _RECALL_OPERATIONS:
+                    if tool_command_matches(cmd, op, memory_server_name):
+                        _record_recall_outcome(
+                            call_id=cmd_call_id,
+                            op=op,
+                            has_result=True,
+                            result_content=cmd_content,
+                            is_error=cmd_is_error,
+                        )
+                        break
+            continue
+
+        is_cite = is_memory_tool_call(payload, "cite", server_name=memory_server_name) or (
+            isinstance(result_payload, Mapping)
+            and result_payload.get("mcp_server") == memory_server_name
+            and result_payload.get("mcp_tool_name") == "cite"
+        )
+        if is_cite:
+            cite_calls_in_transcript += 1
+            decoded_cite = _decode_tool_result_dict(result_content) if has_result else None
+            if decoded_cite is not None and decoded_cite.get("degraded") is True:
+                degraded_cite_calls += 1
+            continue
+
+        op = _recall_operation(payload, server_name=memory_server_name)
+        if (
+            op is None
+            and isinstance(result_payload, Mapping)
+            and result_payload.get("mcp_server") == memory_server_name
+        ):
+            res_op = result_payload.get("mcp_tool_name")
+            if isinstance(res_op, str) and res_op in _RECALL_OPERATIONS:
+                op = res_op
+        if op is None:
+            continue
+
+        _record_recall_outcome(
+            call_id=call_id,
+            op=op,
+            has_result=has_result,
+            result_content=result_content,
+            is_error=is_error,
         )
 
     # 5. Include any trial ledger retrievals not paired with a transcript call.

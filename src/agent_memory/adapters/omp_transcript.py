@@ -80,9 +80,63 @@ def _format_model(provider: Any, model_id: Any) -> str | None:
     if not isinstance(model_id, str) or not model_id.strip():
         return None
     mid = model_id.strip()
-    if isinstance(provider, str) and provider.strip() and "/" not in mid:
-        return f"{provider.strip()}/{mid}"
+    if isinstance(provider, str) and provider.strip():
+        prov = provider.strip()
+        if mid == prov or mid.startswith(f"{prov}/"):
+            return mid
+        return f"{prov}/{mid}"
     return mid
+
+
+def _extract_tool_commands(details: Any) -> list[dict[str, Any]] | None:
+    """Extract structured MCP tool-command entries from omp bash toolResult.details.
+
+    Preserves ``mode`` so attribution and accounting can ignore non-execution
+    invocations (such as ``--help`` inspections) while keeping the transcript record.
+    """
+    if not isinstance(details, Mapping):
+        return None
+    raw_commands = details.get("toolCommands")
+    if not isinstance(raw_commands, list):
+        return None
+    extracted: list[dict[str, Any]] = []
+    for item in raw_commands:
+        if not isinstance(item, Mapping):
+            continue
+        inner = item.get("inner")
+        inner_map = inner if isinstance(inner, Mapping) else {}
+        exit_code = item.get("exitCode")
+        args = item.get("args")
+        entry = _compact(
+            {
+                "tool": item.get("tool") if isinstance(item.get("tool"), str) else None,
+                "mode": item.get("mode") if isinstance(item.get("mode"), str) else None,
+                "exit_code": (
+                    exit_code
+                    if isinstance(exit_code, int) and not isinstance(exit_code, bool)
+                    else None
+                ),
+                "args": dict(args) if isinstance(args, Mapping) else args,
+                "mcp_server": (
+                    inner_map.get("serverName")
+                    if isinstance(inner_map.get("serverName"), str)
+                    else None
+                ),
+                "mcp_tool_name": (
+                    inner_map.get("mcpToolName")
+                    if isinstance(inner_map.get("mcpToolName"), str)
+                    else None
+                ),
+                "is_error": (
+                    bool(inner_map.get("isError")) if inner_map.get("isError") is not None else None
+                ),
+                "raw_content": inner_map.get("rawContent"),
+                "structured_content": inner_map.get("structuredContent"),
+            }
+        )
+        if entry:
+            extracted.append(entry)
+    return extracted or None
 
 
 def _pick_usage(usage: Any) -> dict[str, int | float] | None:
@@ -603,6 +657,7 @@ class OmpAdapter:
                                 and isinstance(details.get("mcpToolName"), str)
                                 else None
                             )
+                            tool_commands = _extract_tool_commands(details)
                             records.append(
                                 Record(
                                     agent_id=AGENT_ID,
@@ -621,6 +676,7 @@ class OmpAdapter:
                                             "is_error": bool(msg.get("isError")),
                                             "mcp_server": mcp_server,
                                             "mcp_tool_name": mcp_tool_name,
+                                            "tool_commands": tool_commands,
                                             "message_id": msg_entry_id,
                                         }
                                     ),

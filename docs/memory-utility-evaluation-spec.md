@@ -1204,6 +1204,77 @@ arms over the same immutable memory set alongside `no_memory` and
   legacy `memory` vs `no_memory` JSON schemas and Markdown reports
   unchanged without migration.
 
+### Headless `omp 19.9.1` probe and `OmpHarnessAdapter` (`adapters/omp_transcript.py`, `capture/attribution.py`, `usefulness/accounting.py`, `usefulness/runner.py`, `usefulness/registration.py`, `usefulness/cli.py`, 2027-01-01)
+
+A throwaway zero-egress headless probe of `omp 19.9.1` against a local Llama
+app server (`llama.cpp/ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M` on
+`127.0.0.1:9931`) established how `omp` executes MCP tools and emits headless
+events, and led to `OmpHarnessAdapter` alongside the `toolCommands`
+attribution fix:
+
+- **Isolation and MCP config:** `PI_CODING_AGENT_DIR` isolates user state
+  away from `~/.omp/agent`, paired with `--untrusted-project --no-extensions
+  --no-skills --no-rules --no-context-files --no-lsp --no-pty --no-judge
+  --no-spotlight --offline --no-title --auto-approve --max-time <seconds>
+  --session-dir <dir> --session-id <uuid> --print --mode json <prompt>`.
+  Server-backed arms write `<harness_home>/mcp.json` (with
+  `AGENT_MEMORY_AGENT=oh-my-pi`, `AGENT_MEMORY_MCP_WORDING_FILE` when
+  present, and explicit `"instructions": true|false`) and pass
+  `--only-mcp <server>`. The `no_memory` arm omits `mcp.json` and passes
+  `--no-tools --tools <base_tools>`. Both arms pass
+  `--tools read,edit,write,bash,grep,glob`, keeping `bash` for MCP Tool
+  Commands while excluding `omp`'s built-in memory tools (`retain`,
+  `recall`, `reflect`, `memory_edit`, `learn`). Repository MCP stripping
+  also covers `mcp.json`, `.omp/mcp.json`, and `.omp/.mcp.json`.
+- **MCP server instructions parity vs Droid:** Unlike `droid 1.21.0` (which
+  dropped `InitializeResult.instructions`), `omp 19.9.1` injects server
+  instructions under `## MCP Server Instructions` by default unless
+  `"instructions": false` is set in `mcp.json`. `OmpHarnessAdapter` exposes
+  `include_server_instructions` (`--include-server-instructions` /
+  `--no-server-instructions`), and `default_trial_config_overrides(...,
+  harness="omp")` records `include_server_instructions` in
+  `environment_manifest.config_overrides` so registrations pin it.
+- **MCP Tool Commands inside `bash` (`details.toolCommands`):** `omp 19.9.1`
+  exposes MCP tools under `## MCP Tool Commands` using single-underscore
+  sanitized names (`mcp__agent_memory_recall`, `mcp__agent_memory_cite`)
+  executed through `bash`, nesting structured metadata inside
+  `toolResult.details.toolCommands[i]` (`tool`, `mode`, `exitCode`, `args`,
+  and `inner.{serverName, mcpToolName, isError, rawContent,
+  structuredContent}`). `omp_transcript.py` extracts `tool_commands` into
+  `tool_result.payload` (preserving `mode` and keeping `Redactor` in the
+  write path) and fixes `_format_model` so model IDs containing `/` (such as
+  `ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M`) retain their provider prefix.
+  `capture/attribution.py` and `usefulness/accounting.py` recognize both
+  executed `tool_commands` (`mode == "execute"` or absent, ignoring
+  `mode == "help"`) and direct single-underscore `mcp__<server>_<op>` calls.
+  Multi-command `bash` results reconcile every executed recall and cite.
+- **NDJSON stream parsing and missing fields:** `parse_omp_stream_events`
+  reads `session`, `tool_execution_start`, `tool_execution_end` (including
+  executed `result.details.toolCommands`), `turn_end`, and `agent_end`
+  (fallback only when no `turn_end` assistant message arrived, avoiding
+  double-counting). `omp` emits `input`, `output`, `cacheRead`,
+  `cacheWrite`, `totalTokens`, and `duration` (ms) per assistant message,
+  with no separate `thinking_tokens` / `reasoning_tokens` or `ttft_ms`
+  fields; those stay `None`, never `0`. `factory_credits` stays `None`.
+- **Local model URL routing and limits:** `OmpHarnessAdapter._build_env`
+  sets `OLLAMA_BASE_URL` (clearing `OLLAMA_HOST`) for `ollama/*` and
+  `LM_STUDIO_BASE_URL` for `lm-studio/*`; `llama.cpp/*` probes
+  `127.0.0.1:8080` and `127.0.0.1:9931` directly with no documented base-URL
+  override env var. All runs still pass through `check_trial_egress` /
+  `endpoints.require_egress`. External process-group timeouts back up
+  `--max-time`, and exit code `3` (`--max-cost`) and `4` (schema violation)
+  map to `harness_error`.
+- **CLI wiring:** `mem usefulness run-trial` and `run-schedule` accept
+  `--harness droid|omp` (default `droid`), `--omp-bin`, and
+  `--include-server-instructions/--no-server-instructions`. `mem usefulness
+  freeze` accepts an optional `--harness` check against the spec's
+  `environment_manifest.harness`.
+- **Not yet updated:** live `omp` extension capture
+  (`src/agent_memory/adapters/omp/mapper.ts`) was not updated in this pass;
+  it still reads only top-level `details.serverName` / `details.mcpToolName`
+  rather than `details.toolCommands`. Historical and usefulness-trial
+  imports use `omp_transcript.py`.
+
 ## Runs
 
 None yet. A run is listed here with the SHA-256 of its registration when

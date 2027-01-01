@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from typer.testing import CliRunner
 
@@ -532,3 +534,145 @@ def test_omp_transcript_ingest_cli_is_idempotent_with_live_omp_capture(live_cfg,
     assert res2.exit_code == 0, res2.output
     assert "0 session(s), 0 event(s)" in res2.output
     assert "10 already present" in res2.output
+
+
+def test_omp_transcript_extracts_tool_commands_and_preserves_provider_model(
+    live_cfg, live_client, tmp_path
+):
+    """Matches observed omp 19.9.1 bash details.toolCommands and llama.cpp model IDs."""
+    sid = "00000000-0000-4000-8000-000000000101"
+    retrieval_id = "01a2cf32-8633-7307-b188-680014835ae0"
+    placeholder_id = "01a2cf32-9999-7307-b188-680014835ae0"
+    entries = [
+        {
+            "type": "session",
+            "version": 3,
+            "id": sid,
+            "timestamp": "2027-01-01T03:01:31.047Z",
+            "cwd": "/tmp/probe-repo",
+        },
+        {
+            "type": "message",
+            "id": "u1",
+            "timestamp": "2027-01-01T03:01:31.100Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "Check port."}]},
+        },
+        {
+            "type": "message",
+            "id": "a1",
+            "timestamp": "2027-01-01T03:01:32.000Z",
+            "message": {
+                "role": "assistant",
+                "provider": "llama.cpp",
+                "model": "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M",
+                "stopReason": "toolUse",
+                "content": [
+                    {
+                        "type": "toolCall",
+                        "id": "call_bash_1",
+                        "name": "bash",
+                        "arguments": {"command": "mcp__agent_memory_recall --help && ..."},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "message",
+            "id": "tr1",
+            "timestamp": "2027-01-01T03:01:32.300Z",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "call_bash_1",
+                "toolName": "bash",
+                "isError": False,
+                "content": [{"type": "text", "text": "ok"}],
+                "details": {
+                    "wallTimeMs": 295.75,
+                    "toolCommands": [
+                        {
+                            "tool": "mcp__agent_memory_recall",
+                            "mode": "help",
+                            "exitCode": 0,
+                            "args": {},
+                            "inner": {
+                                "serverName": "agent-memory",
+                                "mcpToolName": "recall",
+                                "isError": False,
+                                "rawContent": [
+                                    {"type": "text", "text": "usage: mcp__agent_memory_recall"}
+                                ],
+                            },
+                        },
+                        {
+                            "tool": "mcp__agent_memory_recall",
+                            "mode": "execute",
+                            "exitCode": 0,
+                            "args": {
+                                "query": "canary port ghp_123456789012345678901234567890123456"
+                            },
+                            "inner": {
+                                "serverName": "agent-memory",
+                                "mcpToolName": "recall",
+                                "isError": False,
+                                "rawContent": [
+                                    {
+                                        "type": "text",
+                                        "text": json.dumps(
+                                            {"degraded": False, "retrieval_id": retrieval_id}
+                                        ),
+                                    }
+                                ],
+                                "structuredContent": {
+                                    "degraded": False,
+                                    "retrieval_id": retrieval_id,
+                                    "candidates": 1,
+                                    "items": [{"memory_id": placeholder_id}],
+                                },
+                            },
+                        },
+                    ],
+                },
+            },
+        },
+        {
+            "type": "message",
+            "id": "a2",
+            "timestamp": "2027-01-01T03:01:33.000Z",
+            "message": {
+                "role": "assistant",
+                "provider": "llama.cpp",
+                "model": "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": "Port is 9931."}],
+            },
+        },
+    ]
+    transcript = write_jsonl(tmp_path / f"2027-01-01T03-01-31-047Z_{sid}.jsonl", entries)
+    records = OmpAdapter().from_transcript(transcript)
+    start = next(r for r in records if r.kind == "session_start")
+    assert start.session is not None
+    assert start.session.model == "llama.cpp/ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M"
+
+    tr = next(r for r in records if r.kind == "tool_result")
+    assert tr.payload is not None
+    cmds = tr.payload["tool_commands"]
+    assert len(cmds) == 2
+    assert cmds[0]["mode"] == "help"
+    assert cmds[1]["mode"] == "execute"
+    assert cmds[1]["exit_code"] == 0
+    assert cmds[1]["mcp_server"] == "agent-memory"
+    assert cmds[1]["mcp_tool_name"] == "recall"
+    assert cmds[1]["is_error"] is False
+    assert cmds[1]["structured_content"]["retrieval_id"] == retrieval_id
+
+    # Redactor must scrub secrets inside tool_commands before persisting.
+    delivered = deliver(live_cfg, records)
+    assert delivered.written is not None
+    _, rows = live_client.query(
+        "SELECT e.payload::JSON::VARCHAR FROM events e "
+        "JOIN sessions s ON s.session_id = e.session_id "
+        f"WHERE e.kind = 'tool_result' AND s.harness_session_id = '{sid}'"
+    )
+    assert len(rows) == 1
+    assert "ghp_" not in rows[0][0]
+    assert "[REDACTED:github_token]" in rows[0][0]

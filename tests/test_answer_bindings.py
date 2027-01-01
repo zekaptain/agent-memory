@@ -491,3 +491,240 @@ def test_more_placeholders_wait_than_one_lookup_holds(live_cfg, live_client, tmp
         ]
     finally:
         tools.close()
+
+
+def test_omp_tool_commands_recall_and_cite_bind_answer(live_cfg, live_client, tmp_path):
+    from agent_memory.adapters.omp_transcript import OmpAdapter
+
+    sid = "00000000-0000-4000-8000-000000000202"
+    tools = MemoryTools(live_cfg, "oh-my-pi", harness_session_id="omp-mcp-session")
+    try:
+        recall = tools.recall("zzompzz")
+        cited = tools.cite(retrieval_id=recall["retrieval_id"])
+        placeholder = cited["answer_event_id"]
+
+        entries_data = [
+            {
+                "type": "session",
+                "version": 3,
+                "id": sid,
+                "timestamp": "2027-01-01T03:00:00Z",
+                "cwd": "/tmp/omp-proj",
+            },
+            {
+                "type": "message",
+                "id": "u1",
+                "timestamp": "2027-01-01T03:00:01Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "Answer?"}]},
+            },
+            {
+                "type": "message",
+                "id": "a1",
+                "timestamp": "2027-01-01T03:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "provider": "llama.cpp",
+                    "model": "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M",
+                    "stopReason": "toolUse",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "bash_1",
+                            "name": "bash",
+                            "arguments": {"command": "recall --help && recall && cite"},
+                        }
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "id": "tr1",
+                "timestamp": "2027-01-01T03:00:03Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "bash_1",
+                    "toolName": "bash",
+                    "isError": False,
+                    "content": [{"type": "text", "text": "ok"}],
+                    "details": {
+                        "toolCommands": [
+                            {
+                                "tool": "mcp__agent_memory_cite",
+                                "mode": "help",
+                                "exitCode": 0,
+                                "args": {},
+                                "inner": {
+                                    "serverName": "agent-memory",
+                                    "mcpToolName": "cite",
+                                    "isError": False,
+                                    "structuredContent": {"answer_event_id": new_id()},
+                                },
+                            },
+                            {
+                                "tool": "mcp__agent_memory_recall",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "args": {"query": "zzompzz"},
+                                "inner": {
+                                    "serverName": "agent-memory",
+                                    "mcpToolName": "recall",
+                                    "isError": False,
+                                    "structuredContent": {
+                                        "degraded": False,
+                                        "retrieval_id": recall["retrieval_id"],
+                                    },
+                                },
+                            },
+                            {
+                                "tool": "mcp__agent_memory_cite",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "args": {"retrieval_id": recall["retrieval_id"]},
+                                "inner": {
+                                    "serverName": "agent-memory",
+                                    "mcpToolName": "cite",
+                                    "isError": False,
+                                    "structuredContent": {
+                                        "degraded": False,
+                                        "answer_event_id": placeholder,
+                                        "links": 1,
+                                    },
+                                },
+                            },
+                        ]
+                    },
+                },
+            },
+            {
+                "type": "message",
+                "id": "reply-omp",
+                "timestamp": "2027-01-01T03:00:04Z",
+                "message": {
+                    "role": "assistant",
+                    "provider": "llama.cpp",
+                    "model": "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M",
+                    "stopReason": "stop",
+                    "content": [{"type": "text", "text": "OMP synthetic answer."}],
+                },
+            },
+        ]
+        path = tmp_path / f"2027-01-01T03-00-00-000Z_{sid}.jsonl"
+        path.write_text("\n".join(json.dumps(row) for row in entries_data) + "\n")
+        delivery = deliver(live_cfg, OmpAdapter().from_transcript(path), deadline=10)
+        assert delivery.written, delivery.error
+
+        expected_reply = ids.event_id("oh-my-pi", sid, "assistant_msg", "reply-omp")
+        assert binding(live_client, placeholder) == [(expected_reply, "unique_captured_turn")]
+        _, captured = live_client.query(
+            "SELECT captured_retrieval_ids::VARCHAR[] FROM effective_answer_bindings "
+            f"WHERE placeholder_event_id = {sql_literal(placeholder)}"
+        )
+        assert captured == [([recall["retrieval_id"]],)]
+    finally:
+        tools.close()
+
+
+def test_omp_single_underscore_direct_mcp_call_binds_answer(live_cfg, live_client, tmp_path):
+    from agent_memory.adapters.omp_transcript import OmpAdapter
+
+    sid = "00000000-0000-4000-8000-000000000303"
+    tools = MemoryTools(live_cfg, "oh-my-pi", harness_session_id="omp-direct-session")
+    try:
+        recall = tools.recall("zzdirectzz")
+        cited = tools.cite(retrieval_id=recall["retrieval_id"])
+        placeholder = cited["answer_event_id"]
+
+        entries_data = [
+            {
+                "type": "session",
+                "version": 3,
+                "id": sid,
+                "timestamp": "2027-01-01T04:00:00Z",
+                "cwd": "/tmp/omp-proj",
+            },
+            {
+                "type": "message",
+                "id": "u1",
+                "timestamp": "2027-01-01T04:00:01Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "Answer?"}]},
+            },
+            {
+                "type": "message",
+                "id": "a1",
+                "timestamp": "2027-01-01T04:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "provider": "ollama",
+                    "model": "gemma4:26b",
+                    "stopReason": "toolUse",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "c_rec",
+                            "name": "mcp__agent_memory_recall",
+                            "arguments": {"query": "zzdirectzz"},
+                        },
+                        {
+                            "type": "toolCall",
+                            "id": "c_cite",
+                            "name": "mcp__agent_memory_cite",
+                            "arguments": {"retrieval_id": recall["retrieval_id"]},
+                        },
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "id": "tr_rec",
+                "timestamp": "2027-01-01T04:00:02.500Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "c_rec",
+                    "toolName": "mcp__agent_memory_recall",
+                    "isError": False,
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps({"retrieval_id": recall["retrieval_id"]}),
+                        }
+                    ],
+                    "details": {"serverName": "agent-memory", "mcpToolName": "recall"},
+                },
+            },
+            {
+                "type": "message",
+                "id": "tr_cite",
+                "timestamp": "2027-01-01T04:00:03Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "c_cite",
+                    "toolName": "mcp__agent_memory_cite",
+                    "isError": False,
+                    "content": [
+                        {"type": "text", "text": json.dumps({"answer_event_id": placeholder})}
+                    ],
+                    "details": {"serverName": "agent-memory", "mcpToolName": "cite"},
+                },
+            },
+            {
+                "type": "message",
+                "id": "reply-direct",
+                "timestamp": "2027-01-01T04:00:04Z",
+                "message": {
+                    "role": "assistant",
+                    "provider": "ollama",
+                    "model": "gemma4:26b",
+                    "stopReason": "stop",
+                    "content": [{"type": "text", "text": "Direct omp answer."}],
+                },
+            },
+        ]
+        path = tmp_path / f"{sid}.jsonl"
+        path.write_text("\n".join(json.dumps(row) for row in entries_data) + "\n")
+        delivery = deliver(live_cfg, OmpAdapter().from_transcript(path), deadline=10)
+        assert delivery.written, delivery.error
+
+        expected_reply = ids.event_id("oh-my-pi", sid, "assistant_msg", "reply-direct")
+        assert binding(live_client, placeholder) == [(expected_reply, "unique_captured_turn")]
+    finally:
+        tools.close()
