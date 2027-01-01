@@ -1,0 +1,274 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build wheel and constraints
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+      - id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import ast
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          project_version = pyproject["project"]["version"]
+          if not re.fullmatch(r"\d+\.\d+\.\d+(?:[a-zA-Z0-9.-]*)", project_version):
+              raise SystemExit(f"Invalid project version: {project_version!r}")
+
+          tree = ast.parse(Path("src/agent_memory/__init__.py").read_text(encoding="utf-8"))
+          init_version = None
+          for node in tree.body:
+              if (
+                  isinstance(node, ast.Assign)
+                  and len(node.targets) == 1
+                  and isinstance(node.targets[0], ast.Name)
+                  and node.targets[0].id == "__version__"
+                  and isinstance(node.value, ast.Constant)
+                  and isinstance(node.value.value, str)
+              ):
+                  init_version = node.value.value
+                  break
+
+          if init_version != project_version:
+              raise SystemExit(
+                  f"Version mismatch: pyproject.toml={project_version!r}, "
+                  f"agent_memory.__version__={init_version!r}"
+              )
+
+          tag = f"v{project_version}"
+          if os.environ.get("REF_TYPE") == "tag":
+              ref_name = os.environ.get("REF_NAME", "")
+              if ref_name != tag:
+                  raise SystemExit(
+                      f"Tag {ref_name!r} does not match project version {tag!r}"
+                  )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={project_version}\n")
+              out.write(f"tag={tag}\n")
+          print(f"Verified version {project_version} ({tag})")
+          PY
+      - name: Build wheel
+        run: uv build --wheel --out-dir dist
+      - name: Export frozen runtime constraints
+        run: |
+          uv export \
+            --no-dev \
+            --no-emit-project \
+            --no-hashes \
+            --frozen \
+            --output-file dist/constraints.txt >/dev/null
+      - name: Verify wheel contents
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import zipfile
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          expected_wheel = Path("dist") / f"agent_memory-{version}-py3-none-any.whl"
+          if not expected_wheel.is_file():
+              raise SystemExit(f"Expected wheel not found: {expected_wheel}")
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          if wheels != [expected_wheel]:
+              raise SystemExit(f"Unexpected wheel set: {wheels}")
+
+          with zipfile.ZipFile(expected_wheel) as zf:
+              names = set(zf.namelist())
+
+          bad_prefix = sorted(
+              n
+              for n in names
+              if not (
+                  n.startswith("agent_memory/")
+                  or n.startswith(f"agent_memory-{version}.dist-info/")
+              )
+          )
+          if bad_prefix:
+              raise SystemExit(f"Unexpected top-level wheel entries: {bad_prefix[:10]}")
+
+          agents_md = sorted(n for n in names if Path(n).name == "AGENTS.md")
+          if agents_md:
+              raise SystemExit(f"AGENTS.md leaked into wheel: {agents_md}")
+
+          test_ts = sorted(n for n in names if n.endswith(".test.ts"))
+          if test_ts:
+              raise SystemExit(f"TypeScript test files leaked into wheel: {test_ts}")
+
+          required = {
+              "agent_memory/adapters/omp/index.ts",
+              "agent_memory/adapters/omp/mapper.ts",
+              "agent_memory/adapters/omp/sink.ts",
+              "agent_memory/judge/label_ui/go.mod",
+              "agent_memory/judge/label_ui/go.sum",
+          }
+          for path in Path("src/agent_memory/migrations").glob("*.sql"):
+              required.add(f"agent_memory/migrations/{path.name}")
+          for path in Path("src/agent_memory/judge/label_ui").glob("*.go"):
+              required.add(f"agent_memory/judge/label_ui/{path.name}")
+
+          missing = sorted(required - names)
+          if missing:
+              raise SystemExit(f"Required runtime files missing from wheel: {missing}")
+
+          print(f"Verified {expected_wheel.name} ({len(names)} entries)")
+          PY
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: sha256sum *.whl constraints.txt > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+
+  verify:
+    name: Smoke test wheel (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist/
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+      - name: Verify checksums
+        working-directory: dist
+        run: |
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c SHA256SUMS.txt
+          else
+            shasum -a 256 -c SHA256SUMS.txt
+          fi
+      - name: Install wheel into isolated venv and run smoke test
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          PY_VER="$(tr -d '[:space:]' < .python-version)"
+          VENV="$RUNNER_TEMP/agent-memory-smoke-venv"
+          HOME_DIR="$RUNNER_TEMP/agent-memory-smoke-home"
+          rm -rf "$VENV" "$HOME_DIR"
+          uv venv --python "$PY_VER" "$VENV"
+          uv pip install \
+            --python "$VENV/bin/python" \
+            --constraint dist/constraints.txt \
+            --only-binary=:all: \
+            "dist/agent_memory-${VERSION}-py3-none-any.whl"
+          ACTUAL="$("$VENV/bin/mem" --version)"
+          echo "$ACTUAL"
+          test "$ACTUAL" = "agent-memory ${VERSION}"
+          test -x "$VENV/bin/mem-mcp"
+          if "$VENV/bin/mem-mcp" >/dev/null 2>&1; then
+            echo "Expected mem-mcp to refuse running without AGENT_MEMORY_AGENT"
+            exit 1
+          fi
+          AGENT_MEMORY_HOME="$HOME_DIR" "$VENV/bin/mem" smoke
+      - name: Dry-run Homebrew formula render
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python3 scripts/render_homebrew_formula.py \
+            --version "$VERSION" \
+            --checksums dist/SHA256SUMS.txt \
+            --output "$RUNNER_TEMP/agent-memory.rb"
+          cat "$RUNNER_TEMP/agent-memory.rb"
+
+  publish-pypi:
+    name: Publish wheel to PyPI
+    needs: [build, verify]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist/
+      - name: Stage wheel only for PyPI
+        run: |
+          mkdir -p pypi-dist
+          cp dist/*.whl pypi-dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: pypi-dist/
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [build, verify]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist/
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$REPO" --clobber \
+              dist/*.whl dist/constraints.txt dist/SHA256SUMS.txt
+          else
+            gh release create "$TAG" --repo "$REPO" --verify-tag \
+              --title "$TAG" --generate-notes \
+              dist/*.whl dist/constraints.txt dist/SHA256SUMS.txt
+          fi
