@@ -126,7 +126,7 @@ Add `--help` to any command to see its options, for example
 | Harness | Capture available now |
 |---|---|
 | Factory Droid | Hooks, written by `mem hooks install`, and transcript import. |
-| oh-my-pi (omp) | TypeScript extension, installed by `mem extension install`, feeding `mem records`. |
+| oh-my-pi (omp) | [Corvus](https://github.com/zekaptain/corvus) (`corvus setup`, recommended); legacy built-in `mem extension install` (deprecated). |
 | Amp and JetBrains Junie | MCP tools only, recorded as partial capture. |
 
 ### Import a Droid session
@@ -229,14 +229,24 @@ instruction to block the agent.
 ### Capture from an extension (oh-my-pi)
 
 oh-my-pi (omp) runs no hook commands. It loads TypeScript extensions
-into its own process. `mem extension install` copies mem's capture
-extension into `~/.omp/agent/extensions/agent-memory/` and configures it
-for the `mem` binary, home, and port in use:
+into its own process.
+
+For omp users, [Corvus](https://github.com/zekaptain/corvus) is the
+recommended extension; install and configure it with `corvus setup`.
+
+The built-in `mem extension install` command is soft-deprecated and emits
+a deprecation warning on stderr. It remains available only for minimal
+capture-only setups, copying mem's capture extension into
+`~/.omp/agent/extensions/agent-memory/` and configuring it for the `mem`
+binary, home, and port in use:
 
 ```sh
 mem extension install
 mem extension status
 ```
+
+`mem extension status` and `mem extension uninstall` remain fully
+supported (including for migrating away from a legacy install):
 
 - Every other extension and file in `~/.omp/agent/extensions/` stays as
   it is. `mem extension` refuses to overwrite or remove a directory that

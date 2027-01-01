@@ -83,6 +83,8 @@ def test_install_status_and_uninstall_lifecycle(mem, omp_extensions):
     assert sorted(p.name for p in target.iterdir()) == sorted(MANAGED_FILES)
     assert (target / "config.json").stat().st_mode & 0o777 == 0o600
     assert "installed omp capture extension" in out
+    assert "deprecated" in err.lower()
+    assert "corvus" in err.lower()
     assert "mem init" in err  # ledger home is not initialized yet
 
     cfg = json.loads((target / "config.json").read_text())
@@ -93,15 +95,17 @@ def test_install_status_and_uninstall_lifecycle(mem, omp_extensions):
 
     code, out, err = mem("extension", "status", "--dir", str(omp_extensions))
     assert code == 0, err
+    assert err == ""
     for name in MANAGED_FILES:
         assert name in out
     assert "installed" in out
 
-    # Re-running install changes nothing and preserves file inodes.
+    # Re-running install changes nothing, preserves file inodes, and still warns.
     inodes_before = {name: (target / name).stat().st_ino for name in MANAGED_FILES}
-    code, out, _ = mem("extension", "install", "--dir", str(omp_extensions))
+    code, out, err = mem("extension", "install", "--dir", str(omp_extensions))
     assert code == 0
     assert "nothing to change" in out
+    assert "corvus" in err.lower()
     assert {name: (target / name).stat().st_ino for name in MANAGED_FILES} == inodes_before
 
     # Changing port causes status to report differs, and install updates config.json only.
@@ -115,9 +119,10 @@ def test_install_status_and_uninstall_lifecycle(mem, omp_extensions):
     assert json.loads((target / "config.json").read_text())["port"] == moved.port
     assert moved("extension", "status", "--dir", str(omp_extensions))[0] == 0
 
-    # Uninstall removes agent-memory/ and leaves omp_extensions itself intact.
+    # Uninstall removes agent-memory/ and leaves omp_extensions itself intact without warning.
     code, out, err = moved("extension", "uninstall", "--dir", str(omp_extensions))
     assert code == 0, err
+    assert err == ""
     assert not target.exists()
     assert omp_extensions.is_dir()
     assert "removed" in out
@@ -214,11 +219,16 @@ def test_install_warnings_and_mem_validation(mem, omp_extensions, down_cfg, monk
     initialized = Mem(home=down_cfg.home, port=down_cfg.port, capsys=mem.capsys)
     code, _, err = initialized("extension", "install", "--dir", str(omp_extensions))
     assert code == 0
-    assert err == ""
+    assert "deprecated" in err.lower()
+    assert "https://github.com/zekaptain/corvus" in err
+    assert "corvus setup" in err
+    assert "mem init" not in err
+    assert "AGENT_MEMORY_HOST" not in err
 
     monkeypatch.setenv("AGENT_MEMORY_HOST", "127.0.0.1")
     code, _, err = initialized("extension", "install", "--dir", str(omp_extensions))
     assert code == 0
+    assert "corvus setup" in err
     assert "AGENT_MEMORY_HOST" in err
 
 
