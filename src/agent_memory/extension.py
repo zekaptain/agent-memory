@@ -29,6 +29,11 @@ MANAGED_FILES = (*SOURCE_FILES, CONFIG_NAME)
 MANAGED_BY = "agent-memory"
 
 NEW_SESSION_NOTE = "Start a new omp session to pick up the change."
+DEPRECATION_WARNING = (
+    "mem extension: warning: `mem extension install` is deprecated in favor of Corvus "
+    "(https://github.com/zekaptain/corvus, run `corvus setup`). "
+    "This built-in installer remains available only for minimal capture-only setups."
+)
 
 
 class ExtensionError(AgentMemoryError):
@@ -158,13 +163,17 @@ MEM = Annotated[
 
 @extension_app.command()
 def install(ctx: typer.Context, dir: DIR = None, mem: MEM = None) -> None:
-    """Install mem's capture extension into omp's extensions directory.
+    """Install mem's capture extension into omp's extensions directory (deprecated).
+
+    Deprecated in favor of Corvus (`corvus setup`). This built-in installer remains
+    available only for minimal capture-only setups.
 
     Writes the extension files and configuration into `<dir>/agent-memory/` and leaves
     every other file and folder in omp's directories untouched. Run again to update the
     extension files or change the home, port, or mem path.
     """
     cfg = command_config(ctx)
+    typer.echo(DEPRECATION_WARNING, err=True)
     extensions_dir = (dir or DEFAULT_DIR).expanduser()
     command_path = _mem(mem)
     if not (command_path.is_file() and os.access(command_path, os.X_OK)):

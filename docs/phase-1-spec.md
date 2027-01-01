@@ -2368,6 +2368,22 @@ lines to one `mem records` child process per omp process.
   is present locally, real `omp --mode rpc` discovery without calling a
   model).
 
+### Soft-deprecation of `mem extension install` (2027-01-01)
+
+`mem extension install` is soft-deprecated in favor of
+[Corvus](https://github.com/zekaptain/corvus) (`corvus setup`) as the
+primary oh-my-pi (omp) extension:
+
+- Running `mem extension install` prints a deprecation warning to stderr
+  pointing users to `https://github.com/zekaptain/corvus` and
+  `corvus setup`, noting that the built-in installer remains available
+  only for minimal capture-only setups. It continues to succeed without
+  requiring a new flag.
+- `mem extension status` and `mem extension uninstall` remain unchanged
+  and silent on stderr so migration tooling (such as `corvus setup`) can
+  cleanly detect and remove unmodified legacy installs.
+- `src/agent_memory/adapters/omp/` and its Bun tests remain intact.
+
 ### Per-event `settings.json` check in `mem hooks` (2026-11-25)
 
 `mem hooks` now implements Droid's per-event override rule (verified on
