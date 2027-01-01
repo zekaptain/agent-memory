@@ -647,43 +647,64 @@ restart, and verify read-only. Parquet exports alone do not back up blobs.
 Restore the backup with its matching application version for rollback.
 Do not delete a home or run reverse migrations to resolve a failed upgrade.
 
-## Run the server at login (macOS)
+## Run the server at login (macOS and Linux)
 
-Stop any manually started server first. Run these steps from the repository root.
-
-1. Install the commands (see
-   [install commands](#optional-install-commands-for-use-outside-this-repository))
-   and initialize the home:
-
-   ```sh
-   mem init
-   ```
-
-2. Create the login service file:
-
-   ```sh
-   mkdir -p "$HOME/Library/LaunchAgents"
-   sed -e "s|__MEM__|$(command -v mem)|g" -e "s|__HOME__|$HOME|g" \
-       scripts/com.agent-memory.serve.plist \
-       > "$HOME/Library/LaunchAgents/com.agent-memory.serve.plist"
-   ```
-
-3. Start the service and check it:
-
-   ```sh
-   launchctl bootstrap "gui/$(id -u)" \
-       "$HOME/Library/LaunchAgents/com.agent-memory.serve.plist"
-   mem smoke --live
-   ```
-
-Logs go to `~/.agent-memory/serve.log`. To stop the service:
+Stop any manually started server first. Install the commands (see
+[install commands](#optional-install-commands-for-use-outside-this-repository))
+and initialize the home:
 
 ```sh
-launchctl bootout "gui/$(id -u)/com.agent-memory.serve"
+mem init
 ```
 
-For a migration, stop the service, install the commands again, run
-`mem migrate`, then repeat step 3.
+Install the user service (`launchd` on macOS, `systemd --user` on Linux):
+
+```sh
+mem service install
+mem service status
+```
+
+On macOS, `mem service install` writes and loads
+`~/Library/LaunchAgents/com.agent-memory.serve.plist` (it starts immediately).
+On Linux, it writes `~/.config/systemd/user/agent-memory.service`, runs
+`systemctl --user daemon-reload`, and enables the unit; start it with:
+
+```sh
+mem service start
+```
+
+Manage the service and logs with:
+
+```sh
+mem service status --json   # machine-readable status (platform, manager, pid, paths)
+mem service logs --lines 50
+mem service logs --follow
+mem service restart
+mem service stop
+mem service uninstall       # removes only the service unit; keeps ledger and token
+```
+
+Passing a non-default `--home` or `--port` before `service` derives a
+deterministic scoped label (`com.agent-memory.serve.<hash>` on macOS,
+`agent-memory-<hash>.service` on Linux) so test and alternate homes never
+collide with the default service. `mem service` never touches unrelated units
+such as `com.agent-memory.admit.plist`.
+
+Use `mem service upgrade` after updating `agent-memory` to run the safe
+migration workflow:
+
+```sh
+mem service upgrade
+```
+
+It runs read-only `mem audit check` first (aborting without stopping the
+service on failure), stops the running service, applies pending migrations,
+restarts the service, and verifies it with `mem smoke --live`. If migration
+fails, it leaves the service stopped and prints recovery steps rather than
+restarting against an unmigrated database.
+
+`scripts/com.agent-memory.serve.plist` remains in the repository as a
+reference launchd template.
 
 ## Security
 
