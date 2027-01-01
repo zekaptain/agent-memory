@@ -68,7 +68,7 @@ app = typer.Typer(
 
 def _show_version(value: bool) -> None:
     if value:
-        print(f"agent-memory {__version__}")
+        print(f"nucifraga {__version__}")
         raise typer.Exit()
 
 

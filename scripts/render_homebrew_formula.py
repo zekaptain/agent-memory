@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the Homebrew formula for agent-memory from release metadata."""
+"""Render the Homebrew formula for nucifraga from release metadata."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 
-DEFAULT_REPO = "zekaptain/agent-memory"
+DEFAULT_REPO = "zekaptain/nucifraga"
 PLACEHOLDER_SHA256 = "REPLACE_WITH_RELEASE_SHA256"
 CONSTRAINTS_FILENAME = "constraints.txt"
 
@@ -69,7 +69,7 @@ def render_formula(
     base_url = f"https://github.com/{repo}/releases/download/v{normalized}"
 
     return (
-        "class AgentMemory < Formula\n"
+        "class Nucifraga < Formula\n"
         '  desc "Shared, auditable memory ledger for AI coding agents (DuckDB 2.0 + Quack)"\n'
         f'  homepage "https://github.com/{repo}"\n'
         f'  version "{normalized}"\n'
@@ -104,7 +104,7 @@ def render_formula(
         "  end\n"
         "\n"
         "  test do\n"
-        '    assert_match "agent-memory #{version}", shell_output("#{bin}/mem --version")\n'
+        '    assert_match "nucifraga #{version}", shell_output("#{bin}/mem --version")\n'
         "  end\n"
         "end\n"
     )
@@ -112,7 +112,7 @@ def render_formula(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Render Formula/agent-memory.rb for a GitHub Release."
+        description="Render Formula/nucifraga.rb for a GitHub Release."
     )
     parser.add_argument(
         "--version",

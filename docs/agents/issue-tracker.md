@@ -48,7 +48,7 @@ Backlog with `needs-triage` and say so.
 
 **PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_
 
-Pull requests live on GitHub (`zekaptain/agent-memory`), not in Linear.
+Pull requests live on GitHub (`zekaptain/nucifraga`), not in Linear.
 
 ## How issues relate to the roadmap
 

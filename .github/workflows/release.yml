@@ -204,7 +204,7 @@ jobs:
             "dist/nucifraga-${VERSION}-py3-none-any.whl"
           ACTUAL="$("$VENV/bin/mem" --version)"
           echo "$ACTUAL"
-          test "$ACTUAL" = "agent-memory ${VERSION}"
+          test "$ACTUAL" = "nucifraga ${VERSION}"
           test -x "$VENV/bin/mem-mcp"
           if "$VENV/bin/mem-mcp" >/dev/null 2>&1; then
             echo "Expected mem-mcp to refuse running without AGENT_MEMORY_AGENT"
@@ -219,8 +219,8 @@ jobs:
           python3 scripts/render_homebrew_formula.py \
             --version "$VERSION" \
             --checksums dist/SHA256SUMS.txt \
-            --output "$RUNNER_TEMP/agent-memory.rb"
-          cat "$RUNNER_TEMP/agent-memory.rb"
+            --output "$RUNNER_TEMP/nucifraga.rb"
+          cat "$RUNNER_TEMP/nucifraga.rb"
 
   publish-pypi:
     name: Publish wheel to PyPI
