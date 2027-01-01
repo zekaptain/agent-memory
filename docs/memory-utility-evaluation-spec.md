@@ -1248,6 +1248,19 @@ attribution fix:
   executed `tool_commands` (`mode == "execute"` or absent, ignoring
   `mode == "help"`) and direct single-underscore `mcp__<server>_<op>` calls.
   Multi-command `bash` results reconcile every executed recall and cite.
+  *(As built, 2027-01-01 follow-up:)* `omp_transcript.py` records
+  `has_inner: bool` on each extracted `tool_commands` entry so
+  `capture/attribution.py` (`is_pre_dispatch_tool_command_error`) and
+  `usefulness/accounting.py` exclude unambiguous pre-dispatch CLI wrapper
+  rejections (`exit_code != 0` with `has_inner is False` and no MCP
+  response metadata, where `mem-mcp` was never contacted) from
+  `missing_record` recall counts and `cite_calls_in_transcript`, while
+  preserving conservative `missing_record` accounting whenever `has_inner`
+  is `True` or omitted in legacy stored rows. `parse_omp_stream_events`
+  and `usefulness/accounting.py` share `indexed_executed_tool_commands`
+  and `tool_command_call_id` so every executed `toolCommands[i]` uses
+  `<toolCallId>#cmd:<i>` consistently across single-command, `help`-prefixed,
+  and multi-command `bash` calls.
 - **NDJSON stream parsing and missing fields:** `parse_omp_stream_events`
   reads `session`, `tool_execution_start`, `tool_execution_end` (including
   executed `result.details.toolCommands`), `turn_end`, and `agent_end`

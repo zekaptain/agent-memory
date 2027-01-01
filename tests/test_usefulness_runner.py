@@ -1198,6 +1198,250 @@ def test_parse_omp_stream_events_matches_live_schema():
     ]
 
 
+def test_omp_call_ids_match_between_runner_and_accounting(tmp_path):
+    """Every recall_accounting call_id joins to record.tool_calls for 1-cmd and multi-cmd bash."""
+    from agent_memory.adapters.omp_transcript import OmpAdapter
+    from agent_memory.config import Config
+    from agent_memory.db import MemoryServer, initialize_home
+    from agent_memory.mcp_server.tools import MemoryTools
+    from agent_memory.smoke import free_port
+    from agent_memory.usefulness import (
+        TrialLedgerBaseline,
+        account_trial_recall,
+        parse_omp_stream_events,
+    )
+
+    home = tmp_path / "omp-join"
+    cfg = Config(home=home, port=free_port())
+    initialize_home(cfg)
+    srv = MemoryServer(cfg)
+    srv.start()
+    stopped = False
+    try:
+        tools = MemoryTools(cfg, "oh-my-pi", project="p1", harness_session_id="s-join")
+        try:
+            r_single = tools.recall("single")
+            r_help = tools.recall("after help")
+            r_m0 = tools.recall("multi 0")
+            r_m1 = tools.recall("multi 1")
+            r_pre = tools.recall("after pre-dispatch error")
+        finally:
+            tools.close()
+        srv.stop()
+        stopped = True
+
+        bash_calls: list[tuple[str, str, list[dict[str, Any]]]] = [
+            (
+                "bash_single",
+                "mcp__agent_memory_recall --query single",
+                [
+                    {
+                        "tool": "mcp__agent_memory_recall",
+                        "mode": "execute",
+                        "exitCode": 0,
+                        "args": {"query": "single"},
+                        "inner": {
+                            "serverName": "agent-memory",
+                            "mcpToolName": "recall",
+                            "isError": False,
+                            "structuredContent": {"retrieval_id": r_single["retrieval_id"]},
+                        },
+                    }
+                ],
+            ),
+            (
+                "bash_help",
+                "mcp__agent_memory_recall --help && mcp__agent_memory_recall --query after",
+                [
+                    {
+                        "tool": "mcp__agent_memory_recall",
+                        "mode": "help",
+                        "exitCode": 0,
+                        "args": {},
+                    },
+                    {
+                        "tool": "mcp__agent_memory_recall",
+                        "mode": "execute",
+                        "exitCode": 0,
+                        "args": {"query": "after help"},
+                        "inner": {
+                            "serverName": "agent-memory",
+                            "mcpToolName": "recall",
+                            "isError": False,
+                            "structuredContent": {"retrieval_id": r_help["retrieval_id"]},
+                        },
+                    },
+                ],
+            ),
+            (
+                "bash_multi",
+                "mcp__agent_memory_recall --query m0 && mcp__agent_memory_recall --query m1",
+                [
+                    {
+                        "tool": "mcp__agent_memory_recall",
+                        "mode": "execute",
+                        "exitCode": 0,
+                        "args": {"query": "multi 0"},
+                        "inner": {
+                            "serverName": "agent-memory",
+                            "mcpToolName": "recall",
+                            "isError": False,
+                            "structuredContent": {"retrieval_id": r_m0["retrieval_id"]},
+                        },
+                    },
+                    {
+                        "tool": "mcp__agent_memory_recall",
+                        "mode": "execute",
+                        "exitCode": 0,
+                        "args": {"query": "multi 1"},
+                        "inner": {
+                            "serverName": "agent-memory",
+                            "mcpToolName": "recall",
+                            "isError": False,
+                            "structuredContent": {"retrieval_id": r_m1["retrieval_id"]},
+                        },
+                    },
+                ],
+            ),
+            (
+                "bash_pre",
+                "mcp__agent_memory_recall && mcp__agent_memory_recall --query ok",
+                [
+                    {
+                        "tool": "mcp__agent_memory_recall",
+                        "mode": "execute",
+                        "exitCode": 2,
+                        "args": {},
+                    },
+                    {
+                        "tool": "mcp__agent_memory_recall",
+                        "mode": "execute",
+                        "exitCode": 0,
+                        "args": {"query": "after pre-dispatch error"},
+                        "inner": {
+                            "serverName": "agent-memory",
+                            "mcpToolName": "recall",
+                            "isError": False,
+                            "structuredContent": {"retrieval_id": r_pre["retrieval_id"]},
+                        },
+                    },
+                ],
+            ),
+        ]
+
+        sid = "00000000-0000-4000-8000-000000000707"
+        ndjson: list[str] = [json.dumps({"type": "session", "version": 3, "id": sid})]
+        transcript_entries: list[dict[str, Any]] = [
+            {"type": "session", "version": 3, "id": sid, "timestamp": "2027-01-01T07:00:00Z"},
+            {
+                "type": "message",
+                "id": "u1",
+                "timestamp": "2027-01-01T07:00:01Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "go"}]},
+            },
+        ]
+        for idx, (call_id, command, tool_commands) in enumerate(bash_calls):
+            ndjson.append(
+                json.dumps(
+                    {
+                        "type": "tool_execution_start",
+                        "toolCallId": call_id,
+                        "toolName": "bash",
+                        "args": {"command": command},
+                    }
+                )
+            )
+            ndjson.append(
+                json.dumps(
+                    {
+                        "type": "tool_execution_end",
+                        "toolCallId": call_id,
+                        "toolName": "bash",
+                        "isError": False,
+                        "result": {
+                            "content": [{"type": "text", "text": "ok"}],
+                            "details": {"toolCommands": tool_commands},
+                        },
+                    }
+                )
+            )
+            transcript_entries.append(
+                {
+                    "type": "message",
+                    "id": f"a{idx}",
+                    "timestamp": f"2027-01-01T07:00:{10 + idx * 2:02d}Z",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": "toolUse",
+                        "content": [
+                            {
+                                "type": "toolCall",
+                                "id": call_id,
+                                "name": "bash",
+                                "arguments": {"command": command},
+                            }
+                        ],
+                    },
+                }
+            )
+            transcript_entries.append(
+                {
+                    "type": "message",
+                    "id": f"tr{idx}",
+                    "timestamp": f"2027-01-01T07:00:{11 + idx * 2:02d}Z",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": call_id,
+                        "toolName": "bash",
+                        "isError": False,
+                        "content": [{"type": "text", "text": "ok"}],
+                        "details": {"toolCommands": tool_commands},
+                    },
+                }
+            )
+
+        parsed = parse_omp_stream_events(ndjson)
+        tool_call_ids = [tc.call_id for tc in parsed.tool_calls]
+        # No outer bash call_id collides with any inner #cmd:<idx> entry.
+        assert len(tool_call_ids) == len(set(tool_call_ids))
+        runner_mcp_by_id = {
+            tc.call_id: (tc.name, tc.is_error) for tc in parsed.tool_calls if tc.name != "bash"
+        }
+        assert runner_mcp_by_id == {
+            "bash_single#cmd:0": ("mcp__agent_memory_recall", False),
+            "bash_help#cmd:1": ("mcp__agent_memory_recall", False),
+            "bash_multi#cmd:0": ("mcp__agent_memory_recall", False),
+            "bash_multi#cmd:1": ("mcp__agent_memory_recall", False),
+            "bash_pre#cmd:0": ("mcp__agent_memory_recall", True),
+            "bash_pre#cmd:1": ("mcp__agent_memory_recall", False),
+        }
+
+        transcript = tmp_path / f"{sid}.jsonl"
+        transcript.write_text(
+            "\n".join(json.dumps(e) for e in transcript_entries) + "\n", encoding="utf-8"
+        )
+        ra = account_trial_recall(
+            home,
+            transcript_records=OmpAdapter().from_transcript(transcript),
+            harness="omp",
+            baseline=TrialLedgerBaseline.empty(),
+        )
+        assert ra.missing_record_count == 0
+        assert ra.total_recalls == 5
+        recall_call_ids = [r.call_id for r in ra.recalls]
+        assert recall_call_ids == [
+            "bash_single#cmd:0",
+            "bash_help#cmd:1",
+            "bash_multi#cmd:0",
+            "bash_multi#cmd:1",
+            "bash_pre#cmd:1",
+        ]
+        assert set(recall_call_ids) <= set(runner_mcp_by_id)
+    finally:
+        if not stopped:
+            srv.stop()
+
+
 def _write_fake_omp(path: Path, capture_file: Path, *, mode: str = "ok") -> Path:
     script = f"""#!{sys.executable}
 import json, os, pathlib, sys, time

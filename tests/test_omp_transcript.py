@@ -658,8 +658,10 @@ def test_omp_transcript_extracts_tool_commands_and_preserves_provider_model(
     cmds = tr.payload["tool_commands"]
     assert len(cmds) == 2
     assert cmds[0]["mode"] == "help"
+    assert cmds[0]["has_inner"] is True
     assert cmds[1]["mode"] == "execute"
     assert cmds[1]["exit_code"] == 0
+    assert cmds[1]["has_inner"] is True
     assert cmds[1]["mcp_server"] == "agent-memory"
     assert cmds[1]["mcp_tool_name"] == "recall"
     assert cmds[1]["is_error"] is False
@@ -676,3 +678,95 @@ def test_omp_transcript_extracts_tool_commands_and_preserves_provider_model(
     assert len(rows) == 1
     assert "ghp_" not in rows[0][0]
     assert "[REDACTED:github_token]" in rows[0][0]
+
+
+def test_omp_transcript_records_has_inner_for_pre_dispatch_errors(tmp_path):
+    """Preserve has_inner=False when omp rejects CLI args before contacting mem-mcp."""
+    sid = "00000000-0000-4000-8000-000000000102"
+    entries = [
+        {
+            "type": "session",
+            "version": 3,
+            "id": sid,
+            "timestamp": "2027-01-01T04:00:00Z",
+            "cwd": "/tmp/probe-repo",
+        },
+        {
+            "type": "message",
+            "id": "u1",
+            "timestamp": "2027-01-01T04:00:01Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": "check"}]},
+        },
+        {
+            "type": "message",
+            "id": "a1",
+            "timestamp": "2027-01-01T04:00:02Z",
+            "message": {
+                "role": "assistant",
+                "stopReason": "toolUse",
+                "content": [
+                    {
+                        "type": "toolCall",
+                        "id": "bash_pre",
+                        "name": "bash",
+                        "arguments": {"command": "mcp__agent_memory_recall"},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "message",
+            "id": "tr1",
+            "timestamp": "2027-01-01T04:00:03Z",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "bash_pre",
+                "toolName": "bash",
+                "isError": True,
+                "content": [{"type": "text", "text": "error: missing required argument"}],
+                "details": {
+                    "toolCommands": [
+                        {
+                            "tool": "mcp__agent_memory_recall",
+                            "mode": "execute",
+                            "exitCode": 2,
+                            "args": {},
+                        },
+                        {
+                            "tool": "mcp__agent_memory_cite",
+                            "mode": "execute",
+                            "exitCode": 2,
+                            "args": {},
+                            "inner": None,
+                        },
+                        {
+                            "tool": "mcp__agent_memory_recall",
+                            "mode": "execute",
+                            "exitCode": 1,
+                            "args": {"query": "boom"},
+                            "inner": {
+                                "serverName": "agent-memory",
+                                "mcpToolName": "recall",
+                                "isError": True,
+                            },
+                        },
+                    ]
+                },
+            },
+        },
+    ]
+    transcript = write_jsonl(tmp_path / f"{sid}.jsonl", entries)
+    records = OmpAdapter().from_transcript(transcript)
+    tr = next(r for r in records if r.kind == "tool_result")
+    assert tr.payload is not None
+    cmds = tr.payload["tool_commands"]
+    assert len(cmds) == 3
+    assert cmds[0]["exit_code"] == 2
+    assert cmds[0]["has_inner"] is False
+    assert "mcp_server" not in cmds[0]
+    assert cmds[1]["exit_code"] == 2
+    assert cmds[1]["has_inner"] is False
+    assert cmds[2]["exit_code"] == 1
+    assert cmds[2]["has_inner"] is True
+    assert cmds[2]["mcp_server"] == "agent-memory"
+    assert cmds[2]["is_error"] is True
