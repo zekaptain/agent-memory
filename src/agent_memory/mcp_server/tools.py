@@ -14,7 +14,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 import duckdb
-from mcp.server.mcpserver.exceptions import ToolError as McpToolError
 
 from ..capture import blobs, identity, ids
 from ..capture.attribution import reconcile_answers
@@ -70,9 +69,9 @@ _ALLOW_EXTRACTED_USER_TRUST: ContextVar[bool] = ContextVar(
 )
 
 
-class ToolError(McpToolError, ValueError):
-    """Bad arguments from the agent. Subclassing the MCP error keeps the message in the
-    tool result; any other exception is reported to the agent without detail."""
+class ToolError(ValueError):
+    """Bad arguments from the agent. Translated to the MCP SDK's ToolError in
+    `build_server` so callers outside `mem-mcp` do not pay to import `mcp`."""
 
 
 class MemoryTools:

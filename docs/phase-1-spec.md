@@ -571,8 +571,10 @@ Implemented as specified except for these points, each forced by a probe:
   the real row at replay, with deterministic `memory_id` / `action_id`.
 - **Package names.** The MCP package is `agent_memory.mcp_server` (not `mcp`)
   to avoid shadowing the SDK, run as `mem-mcp` or
-  `python -m agent_memory.mcp_server`. `ToolError` subclasses the SDK's so the
-  message reaches the agent; other exceptions are reported without detail.
+  `python -m agent_memory.mcp_server`. `ToolError` is a `ValueError` subclass
+  that `build_server` translates into the SDK's `ToolError` at the server
+  boundary so the message reaches the agent without forcing CLI callers to
+  import `mcp`; other exceptions are reported without detail.
 - **Tool arguments.** `remember` takes `type` in the MCP schema (the method is
   `memory_type` internally). `status()` was added as a fifth tool.
 - **Migration 0001** gained two indexes only; `why_answer` already exposed

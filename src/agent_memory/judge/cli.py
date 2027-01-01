@@ -4,37 +4,47 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
-from rich.console import Console
-from rich.markdown import Markdown
-from rich.markup import escape
-from rich.table import Table
 
 from ..config import Config, command_config
-from .backends.base import REMOTE_ENV
-from .label_frontend import label_session
-from .pipeline import (
-    build_candidates,
-    decide_items,
-    draft_items,
-    import_sessions,
-    live_step,
-    purge_run,
-)
-from .report import build_report
+from ..endpoints import REMOTE_ENV
 from .store import JudgeError, RunStore, ensure_experiment_home
-from .triggers import CALLER_KINDS, STRATUM_PRIORITY, closed_by_of
+
+if TYPE_CHECKING:
+    from rich.console import Console
+    from rich.table import Table
+
+    console: Console
+    err_console: Console
 
 judge_app = typer.Typer(
     help="Judge experiment: can a model pick the turns worth learning from? Separate home only.",
     no_args_is_help=True,
 )
 
-# emoji=False: a model name such as `llm:dolphin:latest` holds what Rich takes for an emoji name.
-console = Console(emoji=False)
-err_console = Console(stderr=True, emoji=False)
+
+def _console() -> Console:
+    from rich.console import Console
+
+    # emoji=False: a model name such as `llm:dolphin:latest` holds what Rich takes for an emoji.
+    return Console(emoji=False)
+
+
+def _err_console() -> Console:
+    from rich.console import Console
+
+    return Console(stderr=True, emoji=False)
+
+
+def __getattr__(name: str) -> Console:
+    if name == "console":
+        return _console()
+    if name == "err_console":
+        return _err_console()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 RUN = Annotated[str, typer.Option("--run", help="Run id, for example exp1.")]
 LIVE_DAY = Annotated[
@@ -54,15 +64,16 @@ REPORT_WIDTH = 150
 
 def _log(message: str) -> None:
     """Progress: stdout, dim, so a long run can be followed without drowning the result."""
-    console.print(message, markup=False, highlight=False, style="dim")
+    _console().print(message, markup=False, highlight=False, style="dim")
 
 
 def _warn(message: str) -> None:
     """A problem the user has to act on: stderr, so it survives a redirect and a pipe."""
-    err_console.print(message, markup=False, highlight=False, style="yellow")
+    _err_console().print(message, markup=False, highlight=False, style="yellow")
 
 
 def _errors(errors: list[str]) -> None:
+    err_console = _err_console()
     for error in errors:
         err_console.print(error, markup=False, highlight=False, style="red")
 
@@ -88,6 +99,10 @@ def _parse_since(value: str) -> datetime:
 
 
 def _strata_table(title: str, *columns: tuple[str, dict[str, int]]) -> Table:
+    from rich.table import Table
+
+    from .triggers import STRATUM_PRIORITY
+
     table = Table(title=title, show_edge=False)
     table.add_column("stratum")
     for name, _ in columns:
@@ -113,7 +128,12 @@ def import_command(
     ] = None,
 ) -> None:
     """Import Droid transcripts into the experiment ledger. Needs `mem serve` on this home."""
+    from rich.table import Table
+
+    from .pipeline import import_sessions
+
     cfg = _config(ctx)
+    console = _console()
     with console.status("importing transcripts..."):
         summary = import_sessions(
             cfg,
@@ -150,7 +170,13 @@ def candidates(
     ] = 0.5,
 ) -> None:
     """Segment turns, apply triggers, sample, and write projections for a new run."""
+    from rich.table import Table
+
+    from .pipeline import build_candidates
+    from .triggers import CALLER_KINDS
+
     cfg = _config(ctx)
+    console = _console()
     with console.status("segmenting turns and projecting..."):
         summary = build_candidates(
             cfg,
@@ -192,7 +218,10 @@ def draft(
     live: LIVE_DAY = None,
 ) -> None:
     """Write a candidate lesson (or a decline) for every item, per drafter. Resumable."""
+    from .pipeline import draft_items
+
     cfg = _config(ctx)
+    console = _console()
     store = _store(cfg, run, live)
     failed = 0
     for spec in drafter or ["ollama:gemma4:26b"]:
@@ -223,7 +252,12 @@ def decide(
     live: LIVE_DAY = None,
 ) -> None:
     """Ask one or more judges about the items. Resumable per judge."""
+    from rich.table import Table
+
+    from .pipeline import decide_items
+
     cfg = _config(ctx)
+    console = _console()
     store = _store(cfg, run, live)
     summary = decide_items(
         cfg,
@@ -265,6 +299,8 @@ def label(
     live: LIVE_DAY = None,
 ) -> None:
     """Label items in the terminal. Verdicts are never shown. Resumable."""
+    from .label_frontend import label_session
+
     cfg = _config(ctx)
     store = _store(cfg, run, live)
     store.read_run()
@@ -300,9 +336,15 @@ def report(
     ] = False,
 ) -> None:
     """Score verdicts against labels and write report.md."""
+    from rich.markdown import Markdown
+
+    from .report import build_report
+
     if partial and not freeze:
         raise typer.BadParameter("only applies with --freeze.", param_hint="--partial")
     cfg = _config(ctx)
+    console = _console()
+    err_console = _err_console()
     store = _store(cfg, run, live)
     text = build_report(store, freeze=freeze, partial=partial)
     if raw:
@@ -343,7 +385,10 @@ def live(
     ] = None,
 ) -> None:
     """One day of the live week: import new sessions and judge them with frozen thresholds."""
+    from .pipeline import live_step
+
     cfg = _config(ctx)
+    console = _console()
     backends = backend or ["rules"]
     summary = live_step(
         cfg,
@@ -371,7 +416,13 @@ def live(
 @judge_app.command()
 def status(ctx: typer.Context, run: RUN, live: LIVE_DAY = None) -> None:
     """What the run holds so far."""
+    from rich.markup import escape
+    from rich.table import Table
+
+    from .triggers import closed_by_of
+
     cfg = _config(ctx)
+    console = _console()
     store = _store(cfg, run, live)
     meta = store.read_run()
     items = store.items()
@@ -401,9 +452,11 @@ def status(ctx: typer.Context, run: RUN, live: LIVE_DAY = None) -> None:
 @judge_app.command()
 def purge(ctx: typer.Context, run: RUN) -> None:
     """Delete projection text for a run (and its live days). Verdicts and labels stay."""
+    from .pipeline import purge_run
+
     cfg = _config(ctx)
     removed = purge_run(cfg, run)
-    console.print(f"removed {removed} projection file(s)")
+    _console().print(f"removed {removed} projection file(s)")
 
 
 __all__ = ["JudgeError", "judge_app"]
