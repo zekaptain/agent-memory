@@ -5,7 +5,7 @@ the root `AGENTS.md`. `adapters/`, `capture/`, `mcp_server/`, `judge/`,
 `admission/`, and `usefulness/` each add a guide of their own. Paths here
 are relative to this directory unless they start with `docs/` or `tests/`.
 
-Read `docs/logic-hardening-spec.md` before changing lifecycle, coverage,
+Read `docs/agents/logic-hardening-spec.md` before changing lifecycle, coverage,
 attribution, the `mem audit check` preflight, or rollout policy.
 
 ## Storage

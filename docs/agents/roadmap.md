@@ -53,7 +53,7 @@ it kept 14, it has a memory limit, and a replay deletes the files
 replayed more than 30 days ago.
 
 On 2026-11-22 the approved work was put into issues (see
-[agents/issue-tracker.md](agents/issue-tracker.md)), and some of what
+[issue-tracker.md](issue-tracker.md)), and some of what
 was proposed that day was approved (see "Proposed directions"). In
 order:
 
@@ -981,7 +981,7 @@ of Hermes Agent, and Anthropic's "The components of agent memory". The
 evidence behind them is vendor documentation and a vendor's research
 post, with one outside probe of Mastra made in one run; none of it is
 peer reviewed. Each entry is an issue in Linear (see
-[agents/issue-tracker.md](agents/issue-tracker.md)), named here by its
+[issue-tracker.md](issue-tracker.md)), named here by its
 identifier. They were triaged the same day, and each entry ends with
 what was decided: approved (see "Next approved work"), waiting for what
 it names, or out of the tracker.
@@ -1085,7 +1085,7 @@ Proposed on 2026-11-24, with the choice of omp. None is approved:
   where today `mem serve` does and every client goes through Quack and
   its authorization hook; what becomes of admission, the judge, and
   Droid capture, which are Python; an estimate made from the code; and
-  a record under `docs/adr/`, because it is hard to reverse. MEM-32
+  a record under `docs/agents/adr/`, because it is hard to reverse. MEM-32
   verified on 2026-11-30 (see
   [ts-duckdb-verification.md](ts-duckdb-verification.md)): under Bun
   1.4.5 and Node 25.9.0, `@duckdb/node-api` `2.0.1-r.1` (DuckDB `v2.0.1`)

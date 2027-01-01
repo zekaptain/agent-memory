@@ -7,9 +7,10 @@ DuckDB 2.0 and served over Quack. Preserve the ability to answer: what was an
 agent shown, where did it come from, and what did the agent actually use?
 Provenance matters as much as retrieval quality.
 
-Start with `README.md` for usage, `docs/architecture.md` for the design,
-`docs/roadmap.md` for planned work, known defects, and open decisions, and
-`GLOSSARY.md` for the project's terms.
+Start with `README.md` and `docs/humans/` for user documentation,
+`docs/agents/architecture.md` for the design, `docs/agents/roadmap.md` for
+planned work, known defects, and open decisions, and `GLOSSARY.md` for the
+project's terms.
 Storage and capture (Phases 0 and 1), the relation graph, the judge
 experiment, production admission, and the lifecycle, coverage, and
 attribution hardening are implemented. Do not confuse planned harness
@@ -36,7 +37,7 @@ that. Read the guide yourself in these cases:
 | change `admission/`, or run a `mem admit` command | `src/agent_memory/admission/AGENTS.md` and the judge guide |
 | change `usefulness/` | `src/agent_memory/usefulness/AGENTS.md` |
 | add or change a test | `tests/AGENTS.md` and the guide of the code under test |
-| edit a document under `docs/`, or act on what one proposes | `docs/AGENTS.md`: what each document is, and which are drafts or records |
+| edit a document under `docs/`, or act on what one proposes | `docs/agents/AGENTS.md`: what each document is, and which are drafts or records |
 
 A command in `cli.py` follows the guide of its subsystem. Read the relevant
 spec before changing a subsystem; each guide names it.
@@ -142,10 +143,10 @@ CLI, MCP, capture, or judge path.
 
 Update the relevant spec's implemented/as-built notes when behavior changes.
 Use the terms in `GLOSSARY.md`, and update it when a term changes. Add a
-record under `docs/adr/` only for a decision that is hard to reverse,
+record under `docs/agents/adr/` only for a decision that is hard to reverse,
 surprising without context, and the result of a real trade-off, and read
 the relevant record before undoing what it records. A defect you find and
-do not fix goes into `docs/roadmap.md`.
+do not fix goes into `docs/agents/roadmap.md`.
 Existing commit messages use Conventional Commits, for example
 `fix(judge): ...` and `test(graph): ...`; explain the failure and why the
 change fixes it in the body when useful.
@@ -170,5 +171,5 @@ The five default triage labels, each named for its role. See
 
 ### Domain docs
 
-Single-context: `GLOSSARY.md` at the root and `docs/adr/`. See
+Single-context: `GLOSSARY.md` at the root and `docs/agents/adr/`. See
 `docs/agents/domain.md`.

@@ -4,7 +4,7 @@ Status: approved and implemented, 2026-10-26; exp3 changes implemented
 2026-11-07; structured drafts and per-claim Stage B implemented 2026-11-08
 (see "exp4 design: structured drafts and per-claim Stage B" below).
 Builds on Phase 0 and Phase 1 ([roadmap.md](roadmap.md),
-`docs/phase-1-spec.md`, migration
+`docs/agents/phase-1-spec.md`, migration
 0001). Not part of the Phase 4 roadmap yet; this is the bounded experiment
 that decides whether a judge earns a place there. The experiment
 runs against a separate home and never touches the production ledger.

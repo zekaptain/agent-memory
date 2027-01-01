@@ -3,7 +3,7 @@
 This guide applies to changes under `judge/`, to the `mem judge` commands
 in `cli.py`, and to running those commands, on top of the root `AGENTS.md`
 and `src/agent_memory/AGENTS.md`. It holds the lessons from previous runs.
-The spec is `docs/judge-experiment-spec.md`, and `docs/judge-how-to.md`
+The spec is `docs/agents/judge-experiment-spec.md`, and `docs/agents/judge-how-to.md`
 gives the experiment commands step by step. Paths here are relative to
 `src/agent_memory/` unless they start with `docs/` or `tests/`.
 

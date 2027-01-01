@@ -630,7 +630,7 @@ replay 50 ms).
 
 ### Contract hardening
 
-`docs/logic-hardening-spec.md` defines the acceptance policy and rollout
+`docs/agents/logic-hardening-spec.md` defines the acceptance policy and rollout
 boundaries. New migrations, not edits to 0001, separate proposed corrections
 from accepted replacements, preserve queued IDs through deduplication links,
 record capture observations, and bind placeholders to actual replies.

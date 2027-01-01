@@ -9,7 +9,7 @@ Single-context: one glossary and one set of decision records.
 
 - `GLOSSARY.md` at the repo root: the project's terms, and for each the
   words to avoid.
-- `docs/adr/`: the decision records. Read the ones that touch the area
+- `docs/agents/adr/`: the decision records. Read the ones that touch the area
   you are about to work in.
 
 ## Use the glossary's vocabulary
