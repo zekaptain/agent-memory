@@ -67,6 +67,7 @@ class Recalled:
     items: list[dict[str, Any]] = field(default_factory=list)
     reason: str | None = None
     not_shown: int = 0
+    all_items: list[dict[str, Any]] = field(default_factory=list)
 
 
 def run_recall(
@@ -148,4 +149,7 @@ def run_recall(
             {k: v for k, v in item.items() if k not in ("status", "injected")} for item in shown
         ],
         not_shown=not_shown,
+        all_items=[
+            {k: v for k, v in item.items() if k not in ("status", "injected")} for item in items
+        ],
     )

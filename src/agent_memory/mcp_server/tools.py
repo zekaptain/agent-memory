@@ -301,6 +301,145 @@ class MemoryTools:
 
     # Tools
 
+    def memory_atlas(
+        self,
+        scopes: Sequence[str] | None = None,
+        types: Sequence[str] | None = None,
+        limit: int = ranking.ATLAS_DEFAULT_LIMIT,
+    ) -> dict[str, Any]:
+        """Bridge-only audited snapshot of active memories, relations, and scope clusters."""
+        resolved_scopes = self._scopes(scopes)
+        detected_stacks = detect_workspace_stacks(self.cwd)
+        detected_set = set(detected_stacks)
+        redacted_types = self.redactor().value(list(types) if types is not None else None)[0]
+        clamped_limit = ranking.clamp_atlas_limit(limit)
+        strategy = ranking.MemoryAtlas(
+            scopes=resolved_scopes,
+            types=redacted_types,
+            limit=clamped_limit,
+            project=self.project,
+            detected_stacks=tuple(detected_stacks),
+        )
+        got = self._recall(strategy, None)
+        if got.reason is not None:
+            return {
+                "degraded": True,
+                "reason": got.reason,
+                "retrieval_id": None,
+                "request_event_id": None,
+                "strategy": ranking.MEMORY_ATLAS_STRATEGY,
+                "project": self.project,
+                "scopes": resolved_scopes,
+                "detected_stacks": detected_stacks,
+                "clusters": [],
+                "memories": [],
+                "relations": [],
+                "total_memories": 0,
+                "total_relations": 0,
+                "limit": clamped_limit,
+            }
+
+        memories: list[dict[str, Any]] = []
+        relations: list[dict[str, Any]] = []
+        cluster_mem_counts: dict[str, int] = {}
+        cluster_rel_counts: dict[str, int] = {}
+        cluster_entities: dict[str, set[str]] = {}
+
+        for item in got.all_items:
+            scope = item["scope"]
+            is_relation = bool(item.get("is_relation", False))
+            cluster_mem_counts[scope] = cluster_mem_counts.get(scope, 0) + 1
+            cluster_rel_counts.setdefault(scope, 0)
+            cluster_entities.setdefault(scope, set())
+
+            memories.append(
+                {
+                    "memory_id": item["memory_id"],
+                    "type": item["type"],
+                    "key": item["key"],
+                    "content": item["content"],
+                    "scope": scope,
+                    "confidence": item["confidence"],
+                    "importance": item["importance"],
+                    "trust_level": item["trust_level"],
+                    "created_at": item["created_at"],
+                    "is_relation": is_relation,
+                }
+            )
+
+            rel = item.get("relation")
+            if isinstance(rel, dict):
+                cluster_rel_counts[scope] = cluster_rel_counts.get(scope, 0) + 1
+                cluster_entities[scope].add(rel["subject_norm"])
+                cluster_entities[scope].add(rel["object_norm"])
+                relations.append(
+                    {
+                        "memory_id": item["memory_id"],
+                        "subject": rel["subject"],
+                        "subject_norm": rel["subject_norm"],
+                        "subject_type": rel["subject_type"],
+                        "predicate": rel["predicate"],
+                        "object": rel["object"],
+                        "object_norm": rel["object_norm"],
+                        "object_type": rel["object_type"],
+                        "aliases": rel["aliases"],
+                        "triple": rel["triple"],
+                        "content": item["content"],
+                        "scope": scope,
+                        "confidence": item["confidence"],
+                        "importance": item["importance"],
+                        "created_at": item["created_at"],
+                    }
+                )
+
+        def cluster_tier(scope_name: str) -> tuple[int, str]:
+            if self.project is not None and scope_name == self.project:
+                return (0, scope_name)
+            if scope_name in detected_set:
+                return (1, scope_name)
+            if scope_name == "global":
+                return (2, scope_name)
+            if is_stack_scope(scope_name):
+                return (3, scope_name)
+            return (4, scope_name)
+
+        def cluster_kind(scope_name: str) -> str:
+            if self.project is not None and scope_name == self.project:
+                return "project"
+            if is_stack_scope(scope_name):
+                return "stack"
+            if scope_name == "global":
+                return "global"
+            return "other"
+
+        clusters = [
+            {
+                "scope": scope_name,
+                "kind": cluster_kind(scope_name),
+                "detected": scope_name in detected_set,
+                "memory_count": cluster_mem_counts[scope_name],
+                "relation_count": cluster_rel_counts[scope_name],
+                "entity_count": len(cluster_entities[scope_name]),
+            }
+            for scope_name in sorted(cluster_mem_counts, key=cluster_tier)
+        ]
+
+        return {
+            "degraded": False,
+            "retrieval_id": got.retrieval_id,
+            "request_event_id": got.request_event_id,
+            "strategy": got.strategy,
+            "project": self.project,
+            "scopes": resolved_scopes,
+            "detected_stacks": detected_stacks,
+            "clusters": clusters,
+            "memories": memories,
+            "relations": relations,
+            "total_memories": len(memories),
+            "total_relations": len(relations),
+            "limit": clamped_limit,
+        }
+
     def session_context(
         self,
         scopes: Sequence[str] | None = None,
