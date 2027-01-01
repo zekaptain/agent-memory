@@ -26,15 +26,15 @@
 # Introduction
 
 > [!NOTE]
-> Formerly published as `agent-memory`. CLI commands (`mem`, `mem-mcp`), the
-> Python import path (`agent_memory`), the default home (`~/.agent-memory`),
-> environment variables (`AGENT_MEMORY_*`), OS service labels
-> (`com.agent-memory.serve`, `agent-memory.service`), and the default MCP
-> server name (`agent-memory`) keep their existing names.
+> Nutcracker birds ([*Nucifraga*](https://en.wikipedia.org/wiki/Nutcracker_(bird)))
+> are known to store up to 98,000 pine nuts in a season, some as
+> far as 20 mi away from the parent trees, and then correctly remember
+> where 75% to over 90% of them are buried 7–8 months later!
 
-**nucifraga** is a local, shared, auditable memory ledger for AI coding
-agents. It stores session history and curated memories in DuckDB 2.0 and
-serves local clients over Quack.
+
+Named after the Nutcracker bird genus, **nucifraga** is a local, shared, auditable
+memory ledger for AI coding agents. It stores session history and curated memories in
+DuckDB 2.0 and serves local clients over Quack.
 
 Its design follows four principles:
 
@@ -124,6 +124,13 @@ Other `mem` commands you will use often:
   `memory_history`.
 - `mem smoke --live` to run a read-only check against the running server.
 - `mem audit check` to run read-only migration preflight diagnostics.
+
+> [!NOTE]
+> Formerly published as `agent-memory`. CLI commands (`mem`, `mem-mcp`), the
+> Python import path (`agent_memory`), the default home (`~/.agent-memory`),
+> environment variables (`AGENT_MEMORY_*`), OS service labels
+> (`com.agent-memory.serve`, `agent-memory.service`), and the default MCP
+> server name (`agent-memory`) keep their existing names.
 
 # Roadmap
 
