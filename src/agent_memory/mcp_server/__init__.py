@@ -5,15 +5,17 @@ from __future__ import annotations
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
-
-from mcp.server.mcpserver import MCPServer
+from typing import TYPE_CHECKING, Any
 
 from ..config import ConfigError, load_config
 from ..lifecycle import HUMAN_AGENT
-from .tools import MemoryTools, ToolError
+
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import MCPServer
+
+    from .tools import MemoryTools, ToolError
 
 MCP_WORDING_ENV = "AGENT_MEMORY_MCP_WORDING_FILE"
 
@@ -334,6 +336,17 @@ def build_server(
             }
         )
 
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError as McpToolError
+
+    from .tools import ToolError
+
+    def _call[T](fn: Callable[[], T]) -> T:
+        try:
+            return fn()
+        except ToolError as exc:
+            raise McpToolError(str(exc)) from None
+
     server = MCPServer(name="agent-memory", instructions=effective_instructions)
 
     if "recall" in active_tools:
@@ -345,7 +358,7 @@ def build_server(
             limit: int = 8,
             types: list[str] | None = None,
         ) -> dict[str, Any]:
-            return tools.recall(query=query, scopes=scopes, limit=limit, types=types)
+            return _call(lambda: tools.recall(query=query, scopes=scopes, limit=limit, types=types))
 
     if "recall_events" in active_tools:
 
@@ -359,14 +372,16 @@ def build_server(
             max_sessions: int = 5,
             max_chars: int = 6000,
         ) -> dict[str, Any]:
-            return tools.recall_events(
-                query=query,
-                scopes=scopes,
-                include_tools=include_tools,
-                since=since,
-                context_window=context_window,
-                max_sessions=max_sessions,
-                max_chars=max_chars,
+            return _call(
+                lambda: tools.recall_events(
+                    query=query,
+                    scopes=scopes,
+                    include_tools=include_tools,
+                    since=since,
+                    context_window=context_window,
+                    max_sessions=max_sessions,
+                    max_chars=max_chars,
+                )
             )
 
     if "event_context" in active_tools:
@@ -383,16 +398,18 @@ def build_server(
             include_tools: bool = False,
             max_chars: int = 6000,
         ) -> dict[str, Any]:
-            return tools.event_context(
-                event_id=event_id,
-                session_id=session_id,
-                before=before,
-                after=after,
-                first=first,
-                last=last,
-                scopes=scopes,
-                include_tools=include_tools,
-                max_chars=max_chars,
+            return _call(
+                lambda: tools.event_context(
+                    event_id=event_id,
+                    session_id=session_id,
+                    before=before,
+                    after=after,
+                    first=first,
+                    last=last,
+                    scopes=scopes,
+                    include_tools=include_tools,
+                    max_chars=max_chars,
+                )
             )
 
     if "remember" in active_tools:
@@ -412,19 +429,21 @@ def build_server(
             expires_at: str | None = None,
             valid_to: str | None = None,
         ) -> dict[str, Any]:
-            return tools.remember(
-                content=content,
-                memory_type=type,
-                scope=scope,
-                key=key,
-                confidence=confidence,
-                importance=importance,
-                trust_level=trust_level,
-                supersedes=supersedes,
-                source_event_ids=source_event_ids,
-                valid_from=valid_from,
-                expires_at=expires_at,
-                valid_to=valid_to,
+            return _call(
+                lambda: tools.remember(
+                    content=content,
+                    memory_type=type,
+                    scope=scope,
+                    key=key,
+                    confidence=confidence,
+                    importance=importance,
+                    trust_level=trust_level,
+                    supersedes=supersedes,
+                    source_event_ids=source_event_ids,
+                    valid_from=valid_from,
+                    expires_at=expires_at,
+                    valid_to=valid_to,
+                )
             )
 
     if "cite" in active_tools:
@@ -436,11 +455,13 @@ def build_server(
             context_event_ids: list[str] | None = None,
             answer_event_id: str | None = None,
         ) -> dict[str, Any]:
-            return tools.cite(
-                retrieval_id=retrieval_id,
-                memory_ids=memory_ids,
-                context_event_ids=context_event_ids,
-                answer_event_id=answer_event_id,
+            return _call(
+                lambda: tools.cite(
+                    retrieval_id=retrieval_id,
+                    memory_ids=memory_ids,
+                    context_event_ids=context_event_ids,
+                    answer_event_id=answer_event_id,
+                )
             )
 
     if "review" in active_tools:
@@ -452,11 +473,13 @@ def build_server(
             reason: str,
             related_memory_id: str | None = None,
         ) -> dict[str, Any]:
-            return tools.review(
-                action=action,
-                memory_id=memory_id,
-                reason=reason,
-                related_memory_id=related_memory_id,
+            return _call(
+                lambda: tools.review(
+                    action=action,
+                    memory_id=memory_id,
+                    reason=reason,
+                    related_memory_id=related_memory_id,
+                )
             )
 
     if "relate" in active_tools:
@@ -478,21 +501,23 @@ def build_server(
             expires_at: str | None = None,
             valid_to: str | None = None,
         ) -> dict[str, Any]:
-            return tools.relate(
-                subject=subject,
-                predicate=predicate,
-                object=object,
-                subject_type=subject_type,
-                object_type=object_type,
-                content=content,
-                scope=scope,
-                confidence=confidence,
-                importance=importance,
-                trust_level=trust_level,
-                source_event_ids=source_event_ids,
-                valid_from=valid_from,
-                expires_at=expires_at,
-                valid_to=valid_to,
+            return _call(
+                lambda: tools.relate(
+                    subject=subject,
+                    predicate=predicate,
+                    object=object,
+                    subject_type=subject_type,
+                    object_type=object_type,
+                    content=content,
+                    scope=scope,
+                    confidence=confidence,
+                    importance=importance,
+                    trust_level=trust_level,
+                    source_event_ids=source_event_ids,
+                    valid_from=valid_from,
+                    expires_at=expires_at,
+                    valid_to=valid_to,
+                )
             )
 
     if "graph" in active_tools:
@@ -505,7 +530,11 @@ def build_server(
             limit: int = 25,
             types: list[str] | None = None,
         ) -> dict[str, Any]:
-            return tools.graph(entity=entity, hops=hops, scopes=scopes, limit=limit, types=types)
+            return _call(
+                lambda: tools.graph(
+                    entity=entity, hops=hops, scopes=scopes, limit=limit, types=types
+                )
+            )
 
     if "sources" in active_tools:
 
@@ -517,24 +546,28 @@ def build_server(
             max_events: int = 8,
             max_chars: int = 4000,
         ) -> dict[str, Any]:
-            return tools.sources(
-                memory_id=memory_id,
-                scopes=scopes,
-                include_tools=include_tools,
-                max_events=max_events,
-                max_chars=max_chars,
+            return _call(
+                lambda: tools.sources(
+                    memory_id=memory_id,
+                    scopes=scopes,
+                    include_tools=include_tools,
+                    max_events=max_events,
+                    max_chars=max_chars,
+                )
             )
 
     if "status" in active_tools:
 
         @server.tool(description=descriptions["status"])
         def status() -> dict[str, Any]:
-            return tools.status()
+            return _call(tools.status)
 
     return server
 
 
 def tools_from_env() -> MemoryTools:
+    from .tools import MemoryTools
+
     agent = os.environ.get("AGENT_MEMORY_AGENT")
     if not agent:
         raise ConfigError("AGENT_MEMORY_AGENT must name the harness (for example factory-droid).")
@@ -576,6 +609,14 @@ def main() -> int:
     finally:
         tools.close()
     return 0
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("MemoryTools", "ToolError"):
+        from . import tools as _tools
+
+        return getattr(_tools, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [

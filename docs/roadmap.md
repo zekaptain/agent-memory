@@ -780,10 +780,19 @@ Verified against the code in the audit of 2026-11 and still open.
   `mem hooks install` leaves one hook of its own at each hook event. A
   hook that runs `mem event` inside a longer command is only reported
   (`adapters/droid.py`, `hooks.py`).
-- `mem event` takes 0.3 s to start, and about half of that loads the
+- ~~`mem event` takes 0.3 s to start, and about half of that loads the
   `mcp` library, which capture does not use: the CLI imports it with the
-  graph and review commands (`cli.py`, `mcp_server/tools.py`). A hook
-  runs at every prompt, notification, and turn end.
+  graph and review commands (`cli.py`, `mcp_server/tools.py`).~~ Fixed
+  2027-01-01: `mcp_server/__init__.py` lazy-loads `MCPServer`,
+  `McpToolError`, `MemoryTools`, and `ToolError`; `ToolError` no longer
+  subclasses the SDK error directly (`build_server` translates it at the
+  MCP boundary); and `admission/cli.py`, `judge/cli.py`, `recheck.py`,
+  and `review.py` defer their heavy `rich`/`pydantic`/judge imports into
+  command and helper bodies. Measured across 10 warm runs of `.venv/bin/mem`:
+  `--version` dropped from 1207.0 ms to 419.7 ms (2.88x faster) and
+  `event --help` from 1155.5 ms to 509.1 ms (2.27x faster), with 0
+  `mcp`/`mcp_types`/`rich` modules loaded and 383 total modules (down
+  from 877).
 - A hook that spools prints one line on stderr, and Droid keeps what a
   hook prints in the transcript. During an outage each hook adds that
   line to the session's transcript (`cli.py`).

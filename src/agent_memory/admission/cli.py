@@ -15,13 +15,7 @@ import typer
 from ..config import Config, command_config
 from ..db import MemoryClient, sql_literal
 from ..judge.store import JudgeError, lock
-from . import approver
-from .examples import import_labels
-from .fit import fit_approver
-from .ledger import ADMISSION_AGENT
-from .report import admission_report, render_yield_audit, yield_audit
-from .review import review_day
-from .run import DEFAULT_DRAFTER, run_day
+from . import DEFAULT_DRAFTER
 from .store import AdmissionStore
 
 admit_app = typer.Typer(
@@ -32,6 +26,8 @@ DEFAULT_EMBEDDER = "ollama:nomic-embed-text"
 
 
 def _config(ctx: typer.Context) -> Config:
+    from .ledger import ADMISSION_AGENT
+
     cfg = command_config(ctx)
     with MemoryClient.from_config(cfg) as client:
         _, rows = client.query(
@@ -65,6 +61,8 @@ def import_command(
     embedder: Annotated[str, typer.Option()] = DEFAULT_EMBEDDER,
 ) -> None:
     """Import exact-draft human labels, not model judgments."""
+    from .examples import import_labels
+
     cfg = _config(ctx)
     with _locked(cfg):
         count = import_labels(
@@ -81,6 +79,8 @@ def fit_command(
     similarity_floor: Annotated[float, typer.Option(min=0, max=1)] = 0.35,
 ) -> None:
     """Fit on calibration labels and measure untouched held-out labels."""
+    from .fit import fit_approver
+
     cfg = _config(ctx)
     with _locked(cfg):
         model = fit_approver(
@@ -112,6 +112,8 @@ def enable_command(
     min_writes: Annotated[int, typer.Option(min=1, help="Minimum scored held-out writes.")] = 20,
 ) -> None:
     """Choose shadow or guarded automatic approval."""
+    from . import approver
+
     cfg = _config(ctx)
     if shadow == auto:
         raise typer.BadParameter("choose exactly one of --shadow or --auto")
@@ -143,6 +145,8 @@ def run_command(
     ] = None,
 ) -> None:
     """Draft and judge captured turns, then admit the surviving lessons as memories."""
+    from .run import run_day
+
     cfg = _config(ctx)
     with _locked(cfg):
         result = run_day(
@@ -172,6 +176,8 @@ def report_command(
     ] = None,
 ) -> None:
     """Report daily exact-value check counts and retirement rates over examples."""
+    from .report import admission_report
+
     cfg = _config(ctx)
     print(json.dumps(admission_report(cfg, day=day), indent=2, sort_keys=True))
 
@@ -209,6 +215,8 @@ def yield_command(
     ] = False,
 ) -> None:
     """Measure projection clipping loss, exact-value failures, and admission yield read-only."""
+    from .report import render_yield_audit, yield_audit
+
     if day is not None and run_dir is not None:
         raise typer.BadParameter("pass at most one of --day or --run")
     if direct and no_ledger:
@@ -232,6 +240,8 @@ def review_command(
     again: Annotated[bool, typer.Option("--again", help="Show answered lessons again.")] = False,
 ) -> None:
     """Rate blinded lessons, including a seeded sample of discarded ones."""
+    from .review import review_day
+
     cfg = _config(ctx)
     with _locked(cfg):
         result = review_day(

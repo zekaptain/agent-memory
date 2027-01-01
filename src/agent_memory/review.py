@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import duckdb
 import typer
@@ -20,17 +20,13 @@ import typer
 from .capture.session import Observed
 from .config import Config, ConfigError, command_config
 from .db import AgentMemoryError, MemoryClient, sql_literal
-from .judge.label_controller import Action, Screen
-from .judge.label_frontend import drive
-from .judge.label_questions import (
-    REVIEW_KEY_PREFIX,
-    Option,
-    display_safe,
-    is_valid_note_line,
-)
 from .lifecycle import HUMAN_AGENT, LifecyclePlan
 from .mcp_server.tools import MemoryTools, ToolError
 from .quarantine import is_invisible_or_bidi
+
+if TYPE_CHECKING:
+    from .judge.label_controller import Action, Screen
+    from .judge.label_questions import Option
 
 ReviewDecision = Literal["approve", "retire"]
 ReviewStep = Literal["decision", "note", "summary"]
@@ -725,6 +721,9 @@ class MemoryReviewController:
         can_redo: bool = False,
         note: str = "",
     ) -> Screen:
+        from .judge.label_controller import Screen
+        from .judge.label_questions import REVIEW_KEY_PREFIX
+
         return Screen(
             item=self.index + 1,
             total=len(self.todo),
@@ -745,6 +744,8 @@ class MemoryReviewController:
         )
 
     def screen(self) -> Screen:
+        from .judge.label_questions import Option, display_safe
+
         if self.done:
             raise ReviewError("this sitting has ended")
         memory = self.todo[self.index]
@@ -848,6 +849,8 @@ class MemoryReviewController:
         elif action.action == "redo" and can_redo:
             self._redo()
         elif action.action == "note" and step == "note":
+            from .judge.label_questions import is_valid_note_line
+
             if not is_valid_note_line(action.value):
                 raise ReviewError("reason must be one line of plain text, at most 4096 bytes")
             self.custom_reason = action.value.strip()
@@ -1047,6 +1050,8 @@ def review_interactive(
         return
     controller = MemoryReviewController(cfg, found)
     try:
+        from .judge.label_frontend import drive
+
         drive(controller, plain=plain, progress=lambda msg: typer.echo(msg, err=True))
     finally:
         controller.close()

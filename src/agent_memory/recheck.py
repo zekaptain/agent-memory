@@ -18,10 +18,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import typer
-from pydantic import ValidationError
 
 from . import endpoints, model_call
 from .capture.pipeline import make_redactor
@@ -29,16 +28,17 @@ from .capture.redact import Redactor
 from .capture.session import Observed
 from .config import Config, command_config
 from .db import AgentMemoryError, MemoryClient, sql_literal
-from .judge.backends.base import Answer, answer_from_probabilities
-from .judge.backends.llm import answers_from_judge_json, render_questions
-from .judge.lesson import Claim
-from .judge.questions import BY_ID, Question, claim_questions, unanswered
 from .judge.store import RunStore, sole_writer, utc_now_iso
 from .judge.triggers import parse_payload, read_blob
 from .lifecycle import HUMAN_AGENT
 from .mcp_server.ranking import UNTRUSTED_TOOL_FOOTER, UNTRUSTED_TOOL_HEADER
 from .mcp_server.tools import MemoryTools
 from .quarantine import format_reason, screen_text
+
+if TYPE_CHECKING:
+    from .judge.backends.base import Answer
+    from .judge.lesson import Claim
+    from .judge.questions import Question
 
 RECHECK_VERSION = "recheck_v1"
 RECHECK_STRATEGY = "recheck_active_sources_v1"
@@ -550,6 +550,10 @@ def extract_claims(raw_metadata: str | Mapping[str, Any] | None) -> tuple[Claim,
     if not isinstance(raw_claims, list):
         return ()
 
+    from pydantic import ValidationError
+
+    from .judge.lesson import Claim
+
     out: list[Claim] = []
     for entry in raw_claims:
         if not isinstance(entry, Mapping):
@@ -566,6 +570,8 @@ def extract_claims(raw_metadata: str | Mapping[str, Any] | None) -> tuple[Claim,
 
 
 def questions_for_memory(claims: Sequence[Claim]) -> tuple[Question, ...]:
+    from .judge.questions import BY_ID, claim_questions
+
     if claims:
         return claim_questions(claims)
     return (BY_ID["grounded"], BY_ID["faithful"])
@@ -623,6 +629,8 @@ def recheck_prompt(
         f'"reason": "<concise explanation citing source event numbers>"}}'
         for q in questions
     )
+    from .judge.backends.llm import render_questions
+
     return (
         "\n".join(lines)
         + f"\n\nSOURCE EVENTS\n{evidence.text}{trunc_note}\n\n"
@@ -639,6 +647,9 @@ def _aggregate_claim_checks(
     per_question_reasons: Mapping[str, str],
 ) -> tuple[dict[str, Answer], dict[str, str]]:
     """Collapse claim-level ``grounded.i`` / ``faithful.i`` into ``grounded`` and ``faithful``."""
+    from .judge.backends.base import answer_from_probabilities
+    from .judge.questions import BY_ID, unanswered
+
     agg_answers: dict[str, Answer] = {}
     agg_reasons: dict[str, str] = {}
     for key in ("grounded", "faithful"):
@@ -686,6 +697,9 @@ def evaluate_response(
     redactor: Redactor,
 ) -> dict[str, Any]:
     """Convert raw model JSON into typed check outcomes and overall status."""
+    from .judge.backends.llm import answers_from_judge_json
+    from .judge.questions import unanswered
+
     raw_answers = data.get("answers")
     answers_map: dict[str, Any] = raw_answers if isinstance(raw_answers, dict) else data
     parsed = answers_from_judge_json(

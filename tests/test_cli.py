@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -154,3 +156,46 @@ def test_context_from_hook_never_exits_2_and_fails_open(mem, monkeypatch):
     code, out, _ = mem("context", "--from-hook")
     assert code == 0
     assert out == ""
+
+
+def test_cli_and_mcp_helpers_do_not_eagerly_import_mcp_or_rich():
+    script = """
+import sys
+import agent_memory.cli as cli
+
+try:
+    cli.main(["--version"])
+except SystemExit:
+    pass
+
+# Neither CLI import nor non-help execution should import mcp or rich.
+eager_before_help = [
+    name
+    for name in sys.modules
+    if name in ("mcp", "mcp_types", "rich")
+    or name.startswith(("mcp.", "mcp_types.", "rich."))
+]
+assert not eager_before_help, f"unexpected eager imports: {sorted(eager_before_help)}"
+
+# Typer's own help renderer may import rich, but mcp must still stay unloaded.
+try:
+    cli.main(["event", "--help"])
+except SystemExit:
+    pass
+
+from agent_memory.mcp_server import TOOL_NAMES, MemoryTools, ToolError, default_tool_wording
+
+assert "recall" in TOOL_NAMES
+assert default_tool_wording()["instructions"]
+assert MemoryTools.__name__ == "MemoryTools"
+assert issubclass(ToolError, ValueError)
+
+loaded_mcp = [
+    name
+    for name in sys.modules
+    if name in ("mcp", "mcp_types") or name.startswith(("mcp.", "mcp_types."))
+]
+assert not loaded_mcp, f"unexpected mcp imports: {sorted(loaded_mcp)}"
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr + result.stdout

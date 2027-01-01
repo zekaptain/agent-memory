@@ -25,14 +25,12 @@ from ..judge.questions import QUESTIONS_VERSION
 from ..judge.store import JudgeError, RunStore, ServerUnreachable, utc_now_iso
 from ..judge.triggers import candidates_from_turns, fetch_turn_events, segment_turns
 from ..judge.verdict import ask_turn, judge
-from . import AdmissionError, approver, ledger
+from . import DEFAULT_DRAFTER, AdmissionError, approver, ledger
 from .embed import make_embedder
 from .exact_values import check_draft
 from .examples import example_for
 from .report import day_report
 from .store import AdmissionStore, write_jsonl
-
-DEFAULT_DRAFTER = "ollama:gemma4:26b"
 
 
 def _has_jsonl_rows(path: Path) -> bool:
