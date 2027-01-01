@@ -14,6 +14,12 @@
     <array>
         <string>__MEM__</string>
         <string>serve</string>
+        <string>--log-file</string>
+        <string>__HOME__/.agent-memory/serve.log</string>
+        <string>--log-max-bytes</string>
+        <string>10485760</string>
+        <string>--log-backups</string>
+        <string>3</string>
     </array>
 
     <key>EnvironmentVariables</key>
@@ -40,9 +46,10 @@
     <key>ExitTimeOut</key>
     <integer>30</integer>
 
+    <!-- mem serve owns serve.log so launchd never holds an open fd across rotation. -->
     <key>StandardOutPath</key>
-    <string>__HOME__/.agent-memory/serve.log</string>
+    <string>/dev/null</string>
     <key>StandardErrorPath</key>
-    <string>__HOME__/.agent-memory/serve.log</string>
+    <string>__HOME__/.agent-memory/serve.err.log</string>
 </dict>
 </plist>

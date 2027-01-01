@@ -127,12 +127,15 @@ def test_launchd_plist_rendering_and_escaping(tmp_path: Path):
     home.mkdir()
     mem_bin = tmp_path / "bin dir" / "mem"
     log = home / "serve.log"
+    err_log = home / "serve.err.log"
     data = service.render_launchd_plist(
         label="com.agent-memory.serve.abc123",
         mem_path=mem_bin,
         home=home,
         port=9555,
         log_path=log,
+        log_max_bytes=2048,
+        log_backups=2,
     )
     parsed = plistlib.loads(data)
     assert parsed["Label"] == "com.agent-memory.serve.abc123"
@@ -143,6 +146,12 @@ def test_launchd_plist_rendering_and_escaping(tmp_path: Path):
         "--port",
         "9555",
         "serve",
+        "--log-file",
+        str(log.resolve()),
+        "--log-max-bytes",
+        "2048",
+        "--log-backups",
+        "2",
     ]
     assert parsed["EnvironmentVariables"] == {
         "AGENT_MEMORY_HOME": str(home.resolve()),
@@ -152,8 +161,9 @@ def test_launchd_plist_rendering_and_escaping(tmp_path: Path):
     assert parsed["KeepAlive"] == {"SuccessfulExit": False}
     assert parsed["ThrottleInterval"] == 30
     assert parsed["ExitTimeOut"] == 30
-    assert parsed["StandardOutPath"] == str(log.resolve())
-    assert parsed["StandardErrorPath"] == str(log.resolve())
+    # launchd must not hold serve.log open or rotation would hit split-inode writes.
+    assert parsed["StandardOutPath"] == "/dev/null"
+    assert parsed["StandardErrorPath"] == str(err_log.resolve())
 
     plist_file = tmp_path / "test.plist"
     plist_file.write_bytes(data)
@@ -184,11 +194,14 @@ def test_systemd_unit_rendering_and_escaping(tmp_path: Path):
     home.mkdir()
     mem_bin = tmp_path / "path with space" / "mem"
     log = home / "serve.log"
+    err_log = home / "serve.err.log"
     raw = service.render_systemd_unit(
         mem_path=mem_bin,
         home=home,
         port=9666,
         log_path=log,
+        log_max_bytes=4096,
+        log_backups=4,
     )
     text = raw.decode("utf-8")
     assert "Restart=on-failure\n" in text
@@ -196,8 +209,15 @@ def test_systemd_unit_rendering_and_escaping(tmp_path: Path):
     assert "TimeoutStopSec=30\n" in text
     assert "100%%" in text
     assert "$$dir" in text
-    assert f"StandardOutput=append:{str(log.resolve()).replace('%', '%%')}\n" in text
-    assert f"StandardError=append:{str(log.resolve()).replace('%', '%%')}\n" in text
+    assert "--log-file" in text
+    assert "--log-max-bytes 4096" in text
+    assert "--log-backups 4" in text
+    assert "StandardOutput=null\n" in text
+    assert f"StandardError=append:{str(err_log.resolve()).replace('%', '%%')}\n" in text
+    assert (
+        str(log.resolve()).replace("%", "%%")
+        not in text.split("ExecStart=", 1)[1].split("\n", 1)[1]
+    )
     assert "WantedBy=default.target\n" in text
 
     unit_file = tmp_path / "agent-memory.service"
@@ -493,6 +513,12 @@ def test_logs_missing_and_tail(isolated_env):
     assert "No log file" in err
 
     mem_home.mkdir(parents=True, exist_ok=True)
+    err_log = mem_home / "serve.err.log"
+    err_log.write_text("boom\n")
+    code, _, err = mem("service", "logs")
+    assert code == 1
+    assert "serve.err.log" in err
+
     log_file = mem_home / "serve.log"
     log_file.write_text("".join(f"line {i}\n" for i in range(1, 11)))
 
@@ -500,10 +526,180 @@ def test_logs_missing_and_tail(isolated_env):
     assert code == 0, err
     assert out == "line 8\nline 9\nline 10\n"
 
+    # When the active log is shorter than --lines, tail seamlessly spans rotated backups.
+    (mem_home / "serve.log.2").write_text("old-2a\nold-2b\n")
+    (mem_home / "serve.log.1").write_text("old-1a\nold-1b\n")
+    log_file.write_text("cur-a\n")
+    code, out, err = mem("service", "logs", "--lines", "4")
+    assert code == 0, err
+    assert out == "old-2b\nold-1a\nold-1b\ncur-a\n"
+
+    (mem_home / "serve.log.1").unlink()
+    (mem_home / "serve.log.2").unlink()
     log_file.write_text("")
     code, out, err = mem("service", "logs", "--lines", "5")
     assert code == 0, err
     assert out == ""
+
+
+def test_rotating_log_stream_rotates_and_prunes(tmp_path: Path):
+    from agent_memory.log_rotation import RotatingLogStream
+
+    log_file = tmp_path / "serve.log"
+    # Simulate stale backups from an earlier higher backup_count.
+    (tmp_path / "serve.log.5").write_text("stale\n")
+
+    with RotatingLogStream(log_file, max_bytes=30, backup_count=3) as stream:
+        assert (log_file.stat().st_mode & 0o777) == 0o600
+        assert not (tmp_path / "serve.log.5").exists()
+        for idx in range(10):
+            stream.write(f"entry-{idx:02d}-padding\n")  # 17 bytes each
+
+    assert log_file.is_file()
+    backups = sorted(p.name for p in tmp_path.glob("serve.log*"))
+    assert backups == ["serve.log", "serve.log.1", "serve.log.2", "serve.log.3"]
+    # Each line is 17 bytes, max_bytes is 30 -> 1 line per file across 4 files.
+    assert log_file.read_text() == "entry-09-padding\n"
+    assert (tmp_path / "serve.log.1").read_text() == "entry-08-padding\n"
+    assert (tmp_path / "serve.log.2").read_text() == "entry-07-padding\n"
+    assert (tmp_path / "serve.log.3").read_text() == "entry-06-padding\n"
+
+    # Re-opening an oversized existing log rotates immediately on startup.
+    log_file.write_text("x" * 100)
+    with RotatingLogStream(log_file, max_bytes=30, backup_count=2) as stream:
+        assert not (tmp_path / "serve.log.3").exists()
+        assert (tmp_path / "serve.log.1").read_text() == "x" * 100
+        stream.write("fresh\n")
+    assert log_file.read_text() == "fresh\n"
+
+
+def test_rotating_log_stream_zero_backups_and_disabled(tmp_path: Path):
+    from agent_memory.log_rotation import RotatingLogStream
+
+    log_file = tmp_path / "serve.log"
+    with RotatingLogStream(log_file, max_bytes=20, backup_count=0) as stream:
+        stream.write("first-line-12345\n")
+        stream.write("second-line-1234\n")
+    assert log_file.read_text() == "second-line-1234\n"
+    assert list(tmp_path.glob("serve.log.*")) == []
+
+    # max_bytes=0 disables rotation completely.
+    with RotatingLogStream(log_file, max_bytes=0, backup_count=3) as stream:
+        stream.write("z" * 200)
+    assert len(log_file.read_text()) > 200
+    assert list(tmp_path.glob("serve.log.*")) == []
+
+
+def test_follow_log_detects_rotation_by_inode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    log_file = tmp_path / "serve.log"
+    log_file.write_text("old-1\nold-2\n")
+    captured: list[str] = []
+
+    class FakeStdout:
+        def write(self, text: str) -> int:
+            captured.append(text)
+            return len(text)
+
+        def flush(self) -> None:
+            pass
+
+    ticks = 0
+
+    def fake_sleep(_seconds: float) -> None:
+        nonlocal ticks
+        ticks += 1
+        if ticks == 1:
+            # Replace inode with a brand-new file larger than the previous one.
+            rotated = tmp_path / "serve.log.new"
+            rotated.write_text("after-rotation-line-1\nafter-rotation-line-2\n")
+            rotated.replace(log_file)
+            return
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(service.sys, "stdout", FakeStdout())
+    monkeypatch.setattr(service.time, "sleep", fake_sleep)
+
+    service._follow_log(log_file, lines=2)
+    assert "".join(captured) == ("old-1\nold-2\nafter-rotation-line-1\nafter-rotation-line-2\n")
+
+
+def test_serve_log_file_vs_foreground(isolated_env, monkeypatch: pytest.MonkeyPatch):
+    from agent_memory import cli
+
+    mem, _, mem_home, _ = isolated_env
+
+    class FakeServer:
+        def __init__(self, cfg, **kwargs) -> None:
+            self.cfg = cfg
+            self.removed_temporary_bytes = 0
+
+        def start(self) -> None:
+            pass
+
+        def serve_forever(self, stop, *, on_export, on_catch_up, on_error) -> None:
+            on_error("snapshot", RuntimeError("transient"))
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "MemoryServer", FakeServer)
+    monkeypatch.setattr(cli, "_drain_spool", lambda cfg: None)
+
+    # Foreground run without --log-file keeps writing to terminal stdout/stderr.
+    code, out, err = mem("serve")
+    assert code == 0
+    assert "serving " in out
+    assert "stopped" in out
+    assert "snapshot failed: transient" in err
+
+    # Managed run with --log-file writes stdout, stderr, and rotation to the file only.
+    log_file = mem_home / "serve.log"
+    code, out, err = mem(
+        "serve",
+        "--log-file",
+        str(log_file),
+        "--log-max-bytes",
+        "1024",
+        "--log-backups",
+        "2",
+    )
+    assert code == 0
+    assert out == ""
+    assert err == ""
+    text = log_file.read_text()
+    assert "serving " in text
+    assert "snapshot failed: transient" in text
+    assert "stopped" in text
+
+
+def test_serve_log_file_captures_startup_error(isolated_env, monkeypatch: pytest.MonkeyPatch):
+    from agent_memory import cli
+
+    mem, _, mem_home, _ = isolated_env
+
+    class FailingServer:
+        def __init__(self, cfg, **kwargs) -> None:
+            pass
+
+        def start(self) -> None:
+            raise AgentMemoryError("database is locked")
+
+    monkeypatch.setattr(cli, "MemoryServer", FailingServer)
+
+    log_file = mem_home / "serve.log"
+    code, out, err = mem("serve", "--log-file", str(log_file))
+    assert code == 1
+    assert out == ""
+    assert err == ""
+    assert "mem: database is locked" in log_file.read_text()
+
+
+def test_shipped_launchd_template_uses_rotating_log_file():
+    template = Path(__file__).resolve().parent.parent / "scripts" / "com.agent-memory.serve.plist"
+    parsed = plistlib.loads(template.read_bytes())
+    assert "--log-file" in parsed["ProgramArguments"]
+    assert parsed["StandardOutPath"] == "/dev/null"
+    assert parsed["StandardErrorPath"].endswith("/serve.err.log")
 
 
 # --- Upgrade ---

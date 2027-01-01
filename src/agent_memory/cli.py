@@ -49,6 +49,7 @@ from .extension import extension_app
 from .graph.cli import graph_app
 from .hooks import hooks_app, runs_hook
 from .judge.cli import judge_app
+from .log_rotation import DEFAULT_LOG_BACKUP_COUNT, DEFAULT_LOG_MAX_BYTES
 from .mcp_server.tools import ToolError
 from .recheck import register as register_recheck
 from .review import review_app
@@ -169,39 +170,85 @@ def serve(
             help="Refresh the derived message FTS cache every this many seconds; 0 disables.",
         ),
     ] = MESSAGE_FTS_POLL_SECONDS,
+    log_file: Annotated[
+        Path | None,
+        typer.Option(
+            help="Write stdout and stderr to a size-bounded rotating log file instead of the "
+            "terminal.",
+            show_default=False,
+        ),
+    ] = None,
+    log_max_bytes: Annotated[
+        int,
+        typer.Option(
+            min=0,
+            help="With --log-file, rotate after this many bytes; 0 disables rotation.",
+        ),
+    ] = DEFAULT_LOG_MAX_BYTES,
+    log_backups: Annotated[
+        int,
+        typer.Option(
+            min=0,
+            help="With --log-file, rotated backup files to keep (<log>.1 .. <log>.N).",
+        ),
+    ] = DEFAULT_LOG_BACKUP_COUNT,
 ) -> None:
     """Serve the database to local clients over Quack until interrupted."""
-    cfg = command_config(ctx)
-    server = MemoryServer(
-        cfg,
-        export_interval_hours=export_interval_hours,
-        export_keep=export_keep,
-        memory_limit=memory_limit,
-        transcript_poll_seconds=transcript_poll_seconds,
-        message_fts_poll_seconds=message_fts_poll_seconds,
-    )
-    stop = threading.Event()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: stop.set())
-    server.start()
-    print(f"serving {cfg.db_path} on {cfg.uri}", flush=True)
-    if server.removed_temporary_bytes:
-        print(
-            f"temporary files removed: {server.removed_temporary_bytes / 1e6:.1f} MB "
-            "left by an earlier server",
-            flush=True,
-        )
-    try:
-        _drain_spool(cfg)
-        server.serve_forever(
-            stop,
-            on_export=lambda path: print(f"exported {path}", flush=True),
-            on_catch_up=_report_catch_up,
-            on_error=lambda step, exc: print(f"{step} failed: {exc}", file=sys.stderr, flush=True),
-        )
-    finally:
-        server.stop()
-        print("stopped", flush=True)
+    with contextlib.ExitStack() as stack:
+        if log_file is not None:
+            from .log_rotation import RotatingLogStream
+
+            stream = stack.enter_context(
+                RotatingLogStream(log_file, max_bytes=log_max_bytes, backup_count=log_backups)
+            )
+            stack.enter_context(contextlib.redirect_stdout(stream))
+            stack.enter_context(contextlib.redirect_stderr(stream))
+        try:
+            cfg = command_config(ctx)
+            server = MemoryServer(
+                cfg,
+                export_interval_hours=export_interval_hours,
+                export_keep=export_keep,
+                memory_limit=memory_limit,
+                transcript_poll_seconds=transcript_poll_seconds,
+                message_fts_poll_seconds=message_fts_poll_seconds,
+            )
+            stop = threading.Event()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(sig, lambda *_: stop.set())
+            server.start()
+            print(f"serving {cfg.db_path} on {cfg.uri}", flush=True)
+            if server.removed_temporary_bytes:
+                print(
+                    f"temporary files removed: {server.removed_temporary_bytes / 1e6:.1f} MB "
+                    "left by an earlier server",
+                    flush=True,
+                )
+            try:
+                _drain_spool(cfg)
+                server.serve_forever(
+                    stop,
+                    on_export=lambda path: print(f"exported {path}", flush=True),
+                    on_catch_up=_report_catch_up,
+                    on_error=lambda step, exc: print(
+                        f"{step} failed: {exc}", file=sys.stderr, flush=True
+                    ),
+                )
+            finally:
+                server.stop()
+                print("stopped", flush=True)
+        except (AgentMemoryError, ConfigError, duckdb.Error) as exc:
+            if log_file is None:
+                raise
+            print(f"mem: {exc}", file=sys.stderr, flush=True)
+            raise typer.Exit(1) from None
+        except Exception:
+            if log_file is None:
+                raise
+            import traceback
+
+            traceback.print_exc()
+            raise typer.Exit(1) from None
 
 
 @app.command()
