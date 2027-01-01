@@ -1,5 +1,5 @@
 [project]
-name = "agent-memory"
+name = "nucifraga"
 version = "0.1.0"
 description = "Shared, auditable memory ledger for AI coding agents, backed by DuckDB 2.0 and served over Quack."
 readme = "README.md"

@@ -26,7 +26,7 @@ def normalize_version(raw: str) -> str:
 
 
 def wheel_filename(version: str) -> str:
-    return f"agent_memory-{version}-py3-none-any.whl"
+    return f"nucifraga-{version}-py3-none-any.whl"
 
 
 def parse_checksums(path: Path) -> dict[str, str]:
@@ -86,7 +86,7 @@ def render_formula(
         "  end\n"
         "\n"
         "  def install\n"
-        '    wheel = buildpath/"agent_memory-#{version}-py3-none-any.whl"\n'
+        '    wheel = buildpath/"nucifraga-#{version}-py3-none-any.whl"\n'
         f'    constraints = buildpath/"{CONSTRAINTS_FILENAME}"\n'
         f'    resource("constraints").stage {{ buildpath.install "{CONSTRAINTS_FILENAME}" }}\n'
         "\n"

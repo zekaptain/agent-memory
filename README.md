@@ -77,7 +77,7 @@ and held to the dependency versions in `uv.lock`:
 uv export --no-dev --no-emit-project --no-hashes --frozen --quiet \
     --output-file /tmp/agent-memory-constraints.txt
 uv tool install --reinstall --python "$(cat .python-version)" \
-    --constraints /tmp/agent-memory-constraints.txt --from . agent-memory
+    --constraints /tmp/agent-memory-constraints.txt --from . nucifraga
 ```
 
 Without the constraints, `uv tool install` resolves the dependencies
