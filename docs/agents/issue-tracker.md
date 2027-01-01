@@ -52,7 +52,7 @@ Pull requests live on GitHub (`zekaptain/nucifraga`), not in Linear.
 
 ## How issues relate to the roadmap
 
-`docs/roadmap.md` stays the record of what is built, what is approved,
+`docs/agents/roadmap.md` stays the record of what is built, what is approved,
 what is known to be wrong, and what is undecided. An issue is a unit of
 work and approves nothing by existing. Apply `ready-for-agent` only to
 work the roadmap's "Next approved work" covers or the user has approved;

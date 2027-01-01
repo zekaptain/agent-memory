@@ -12,7 +12,7 @@ Say "issue" and "project", as Linear does, not "ticket" or "epic".
 - An issue describes a task with a defined outcome: code, a document, a
   measurement, a decision record. Someone can tell when it is done.
 - What is not yet a task does not go into the tracker. An undecided
-  question goes under "Open decisions" in `docs/roadmap.md`. An idea
+  question goes under "Open decisions" in `docs/agents/roadmap.md`. An idea
   that needs working out goes into a project's spec or a document.
 - Exploration is written as its deliverable: "Write the spec for
   recalling events", "Record what Droid does with a hook's stdout".
@@ -87,7 +87,7 @@ posts follows this file too.
   section out and describe the behaviour under "what".
 - The experience of whoever uses the feature is discussed in the spec.
   An issue does not repeat it.
-- A project's spec does not replace a document under `docs/`. A design
+- A project's spec does not replace a document under `docs/agents/`. A design
   that the code must follow is still written there, and the spec links
   to it by path.
 - A project has one lead.

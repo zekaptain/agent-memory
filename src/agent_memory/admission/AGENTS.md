@@ -6,7 +6,7 @@ commands in `cli.py`, and to running those commands, on top of the root
 `src/agent_memory/judge/AGENTS.md` as well: admission keeps its files
 through the judge's `RunStore` and shows its review through the judge's
 loop, and the rules for both are there. The spec is
-`docs/admission-spec.md`.
+`docs/agents/admission-spec.md`.
 
 Admission lives in `admission/`: it reads human v4 experiment labels and
 admits lessons as memories through the lifecycle, quarantined unless a

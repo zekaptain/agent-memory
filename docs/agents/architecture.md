@@ -10,7 +10,7 @@ compounds), duckbrain (DuckDB as an agent brain), and the episodic events /
 profile facts / retrieval log split in `example-memory-db-schema.sql`.
 
 This document describes what is built. The project's terms are defined in
-[GLOSSARY.md](../GLOSSARY.md). Planned work, known defects, and open
+[GLOSSARY.md](../../GLOSSARY.md). Planned work, known defects, and open
 questions are in [roadmap.md](roadmap.md). Decisions a reader would
 otherwise wonder about are recorded under [adr/](adr/). Each subsystem has
 its own spec: [capture and in-session tools](phase-1-spec.md), [lifecycle,
@@ -300,7 +300,7 @@ schema was written. The tests pin the ones the design depends on.
 ## Operations
 
 - Install the user service with `mem service install` (`launchd` on macOS,
-  `systemd --user` on Linux; see the [README](../README.md)). `scripts/com.agent-memory.serve.plist`
+  `systemd --user` on Linux; see [getting-started.md](../humans/getting-started.md#run-the-server-at-login-macos-and-linux)). `scripts/com.agent-memory.serve.plist`
   is kept as a reference template. On stop or unload, the service manager sends
   `SIGTERM`; the server stops Quack, checkpoints, and closes the file.
 - Migrations: run `mem service upgrade` (read-only `mem audit check`, stop,

@@ -4,7 +4,7 @@ This guide applies to changes under `adapters/`, `hooks.py`, and
 `extension.py`, on top of the root `AGENTS.md` and
 `src/agent_memory/AGENTS.md`. How records reach the ledger is in
 `src/agent_memory/capture/AGENTS.md`. The spec is
-`docs/phase-1-spec.md`. Paths here are relative to `src/agent_memory/`
+`docs/agents/phase-1-spec.md`. Paths here are relative to `src/agent_memory/`
 unless they start with `docs/` or `tests/`.
 
 - Write an adapter from payloads and transcripts recorded from the

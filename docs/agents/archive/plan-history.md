@@ -33,7 +33,7 @@ authorization and lockdown, Parquet export, a launchd template, and tests for
 append-only, constraints, status derivation, `why_answer`, the policy, and
 end-to-end Quack behavior including concurrent writers.
 
-**Phase 1a: capture path (done).** Spec in `docs/phase-1-spec.md`. One
+**Phase 1a: capture path (done).** Spec in `docs/agents/phase-1-spec.md`. One
 normalised *capture record* (JSONL) feeds a shared pipeline: redaction, blob
 spill over 16 KiB, deterministic ids (`uuid5` over agent, harness session,
 kind, and source key), pre-read plus insert in one transaction, or the spool

@@ -1,9 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  launchd agent for `mem serve`. Replace __MEM__ with the absolute path to the
-  mem executable and __HOME__ with your home directory; README.md has a sed
-  one-liner that does both.
+  Reference launchd template for `mem serve`. Prefer `mem service install`;
+  see docs/humans/getting-started.md for login service setup.
 -->
 <plist version="1.0">
 <dict>

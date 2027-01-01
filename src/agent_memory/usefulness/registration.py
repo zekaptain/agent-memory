@@ -1,7 +1,7 @@
 """Freeze registration, verification, registered MCP tool wording, and deviations (MEM-23).
 
 Writes ``registration.json`` once at the freeze, naming every item required under
-"The registration" in ``docs/memory-utility-evaluation-spec.md``, refusing when
+"The registration" in ``docs/agents/memory-utility-evaluation-spec.md``, refusing when
 any required item is missing or disagrees with the run's task manifest or memory
 set. Enforces registration presence for held-out trials and checks that the task
 manifest, memory set, environment manifest, and memory-tool wording still match

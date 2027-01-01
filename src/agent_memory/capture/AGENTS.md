@@ -4,7 +4,7 @@ This guide applies to changes under `capture/` and to `mem event`,
 `mem records`, `mem ingest`, and the spool in `cli.py`, on top of the
 root `AGENTS.md` and `src/agent_memory/AGENTS.md`. What a hook may
 record, and `mem hooks`, are in `src/agent_memory/adapters/AGENTS.md`.
-The spec is `docs/phase-1-spec.md`.
+The spec is `docs/agents/phase-1-spec.md`.
 
 - Capture IDs are deterministic so transcript reimports, overlapping hooks,
   retries, and spool replay do not duplicate events. A server outage should

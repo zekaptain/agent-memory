@@ -2,7 +2,7 @@
 
 This guide applies to changes under `usefulness/`, on top of the root
 `AGENTS.md` and `src/agent_memory/AGENTS.md`. The design and build plan
-are in `docs/memory-utility-evaluation-spec.md`, and its terms are in
+are in `docs/agents/memory-utility-evaluation-spec.md`, and its terms are in
 `GLOSSARY.md` under "Usefulness experiment".
 
 - Nothing under `judge/` or `admission/` imports `usefulness/`. Do not

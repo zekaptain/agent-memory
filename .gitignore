@@ -8,5 +8,5 @@ dist/
 *.duckdb.wal
 *.duckdb.tmp/
 .env
-docs/paper/build.log
-docs/paper/preview/
+docs/agents/paper/build.log
+docs/agents/paper/preview/

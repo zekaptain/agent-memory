@@ -1,9 +1,9 @@
 # Parametric consolidation spec: compiling approved memories into a local model artifact
 
 Status: draft for review, 2026-10-25. Builds on Phase 0 and Phase 1
-(`PLAN.md`, `docs/phase-1-spec.md`, migration 0001). Not scheduled; this is
+(`PLAN.md`, `docs/agents/phase-1-spec.md`, migration 0001). Not scheduled; this is
 the research item the literature review leaves open (open problem 8 in
-`docs/agent-memory-literature-review.md`, Section 12), scoped so that the
+`docs/agents/agent-memory-literature-review.md`, Section 12), scoped so that the
 ledger stays the source of truth and the artifact is a disposable cache.
 
 ## Goal
