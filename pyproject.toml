@@ -1,8 +1,8 @@
 [project]
 name = "nucifraga"
-version = "0.1.1"
+version = "0.1.1.post1"
 description = "Shared, auditable memory ledger for AI coding agents, backed by DuckDB 2.0 and served over Quack."
-readme = "README.md"
+dynamic = ["readme"]
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
@@ -23,6 +23,12 @@ dependencies = [
 mem = "agent_memory.cli:main"
 mem-mcp = "agent_memory.mcp_server:main"
 
+[project.urls]
+Homepage = "https://github.com/zekaptain/nucifraga"
+Documentation = "https://github.com/zekaptain/nucifraga/blob/main/docs/humans/index.md"
+Repository = "https://github.com/zekaptain/nucifraga"
+Issues = "https://github.com/zekaptain/nucifraga/issues"
+
 [dependency-groups]
 dev = [
     "pyrefly>=1.4.0",
@@ -33,6 +39,9 @@ dev = [
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata.hooks.custom]
+path = "scripts/hatch_readme_hook.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_memory"]
