@@ -65,6 +65,19 @@ def read_action(stream: IO[bytes], request_id: int) -> Action:
         raise JudgeError("Invalid label UI action. Retry or use --plain.") from None
 
 
+class Frontend(Protocol):
+    """What `drive` asks of a frontend: exchange screens, finish, and clean up."""
+
+    def exchange(self, screen: Screen) -> Action: ...
+
+    def finish(self, message: str) -> None: ...
+
+    def close(self) -> None: ...
+
+
+type FrontendOpener = Callable[[Callable[[str], None] | None], Frontend]
+
+
 class GoFrontend:
     def __init__(self, binary: Path) -> None:
         self.request_id = 0
@@ -197,9 +210,21 @@ class PlainFrontend:
             else:
                 self.write("Enter a listed number or navigation command.")
 
+    def finish(self, message: str) -> None:
+        pass
 
-def automatic_plain() -> bool:
-    return not sys.stdin.isatty() or not sys.stdout.isatty() or os.environ.get("TERM") == "dumb"
+    def close(self) -> None:
+        pass
+
+
+def automatic_plain(
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+) -> bool:
+    src = sys.stdin if stdin is None else stdin
+    out = sys.stdout if stdout is None else stdout
+    return not src.isatty() or not out.isatty() or os.environ.get("TERM") == "dumb"
 
 
 class Controller(Protocol):
@@ -222,6 +247,9 @@ def drive(
     *,
     plain: bool = False,
     progress: Callable[[str], None] | None = None,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    open_go: FrontendOpener | None = None,
 ) -> None:
     """Show a controller's screens and hand it each answer, until it is done or interrupted.
 
@@ -229,23 +257,24 @@ def drive(
     share is here: which frontend to open, that an interrupt stops the controller without
     losing what it saved, and that the Go helper is closed whatever happens.
     """
-    frontend: GoFrontend | PlainFrontend | None = None
+    frontend: Frontend | None = None
     try:
         # A controller with nothing to ask never requires Go or a terminal.
         if not controller.done:
-            frontend = (
-                PlainFrontend(sys.stdin, sys.stdout)
-                if plain or automatic_plain()
-                else GoFrontend(frontend_binary(progress=progress))
-            )
+            src = sys.stdin if stdin is None else stdin
+            out = sys.stdout if stdout is None else stdout
+            if plain or automatic_plain(stdin=src, stdout=out):
+                frontend = PlainFrontend(src, out)
+            else:
+                opener = open_go or (lambda p: GoFrontend(frontend_binary(progress=p)))
+                frontend = opener(progress)
             while not controller.done:
                 controller.apply(frontend.exchange(controller.screen()))
-            if isinstance(frontend, GoFrontend):
-                frontend.finish(controller.result_text())
+            frontend.finish(controller.result_text())
     except (KeyboardInterrupt, EOFError):
         controller.stopped = True
     finally:
-        if isinstance(frontend, GoFrontend):
+        if frontend is not None:
             frontend.close()
 
 
@@ -258,8 +287,18 @@ def label_session(
     item_ids: tuple[str, ...] = (),
     review: bool = False,
     progress: Callable[[str], None] | None = None,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    open_go: FrontendOpener | None = None,
 ) -> LabelSummary:
     controller = LabelController(store, limit=limit, seed=seed, item_ids=item_ids, review=review)
-    drive(controller, plain=plain, progress=progress)
-    print(controller.result_text())
+    drive(
+        controller,
+        plain=plain,
+        progress=progress,
+        stdin=stdin,
+        stdout=stdout,
+        open_go=open_go,
+    )
+    print(controller.result_text(), file=sys.stdout if stdout is None else stdout)
     return controller.summary()

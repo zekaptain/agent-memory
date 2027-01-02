@@ -11,13 +11,11 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-import typer
-from typer.testing import CliRunner
 
-from agent_memory import endpoints, recheck
+from agent_memory import cli, endpoints, recheck
 from agent_memory.capture.record import SessionInfo
 from agent_memory.capture.session import event_row, session_row
-from agent_memory.config import Config, RootOptions
+from agent_memory.config import Config
 from agent_memory.db import MemoryClient, MemoryServer, initialize_home, sql_literal
 from agent_memory.lifecycle import LifecyclePlan
 from agent_memory.mcp_server.ranking import UNTRUSTED_TOOL_FOOTER, UNTRUSTED_TOOL_HEADER
@@ -328,7 +326,7 @@ def test_recheck_uses_recorded_recall_filters_active_sources_and_is_dry_run(
     assert ev_rows == [("memory_recall",)]
 
 
-def test_recheck_records_miss_when_zero_eligible_memories(
+def test_recheck_miss_recording_and_early_stop_on_unreachable_server(
     live_cfg: Config, live_client: MemoryClient, scope: str, tmp_path: Path
 ) -> None:
     _seed_memory(live_cfg, scope, content="No source events here.", event_ids=None)
@@ -352,6 +350,47 @@ def test_recheck_records_miss_when_zero_eligible_memories(
         f"WHERE retrieval_id = {sql_literal(report.retrieval_id)}"
     )
     assert rows == [(0, 0)]
+
+    unreachable_scope = f"{scope}-unreachable"
+    _, eid = _seed_event(live_client, content="Evidence event.")
+    mems = [
+        _seed_memory(live_cfg, unreachable_scope, content=f"Memory {i}", event_ids=[eid])
+        for i in range(5)
+    ]
+
+    # Case 1: 0 items succeeded so far -> stop on first ModelUnreachable.
+    s_down = ScriptedServer(ModelUnreachable("connection refused"))
+    r_down = recheck.run_recheck(
+        live_cfg,
+        scopes=[unreachable_scope],
+        state_path=tmp_path / "down.jsonl",
+        server=s_down,
+    )
+    assert r_down.stopped_early is True
+    assert r_down.checked_count == 0
+    assert r_down.failed_count == 1
+    assert len(s_down.asked) == 1
+
+    # Case 2: 1 item succeeds, then 3 consecutive ModelUnreachable failures -> stop early at item 4.
+    s_flaky = ScriptedServer(
+        _reply_json(_supported_payload()),
+        ModelUnreachable("down 1"),
+        ModelUnreachable("down 2"),
+        ModelUnreachable("down 3"),
+        _reply_json(_supported_payload()),
+    )
+    state_flaky = tmp_path / "flaky.jsonl"
+    r_flaky = recheck.run_recheck(
+        live_cfg,
+        scopes=[unreachable_scope],
+        state_path=state_flaky,
+        server=s_flaky,
+    )
+    assert r_flaky.stopped_early is True
+    assert r_flaky.checked_count == 1
+    assert r_flaky.failed_count == 3
+    assert len(s_flaky.asked) == 4
+    assert [r["memory_id"] for r in r_flaky.results] == [mems[0]]
 
 
 def test_recheck_reads_blobs_quarantines_tools_and_truncates_max_chars(
@@ -600,47 +639,6 @@ def test_recheck_resume_digest_invalidation_and_retry_failed_items(
     assert len(s4.asked) == 1
 
 
-def test_recheck_early_stop_on_unreachable_server(
-    live_cfg: Config, live_client: MemoryClient, scope: str, tmp_path: Path
-) -> None:
-    _, eid = _seed_event(live_client, content="Evidence event.")
-    mems = [_seed_memory(live_cfg, scope, content=f"Memory {i}", event_ids=[eid]) for i in range(5)]
-
-    # Case 1: 0 items succeeded so far -> stop on first ModelUnreachable.
-    s_down = ScriptedServer(ModelUnreachable("connection refused"))
-    r_down = recheck.run_recheck(
-        live_cfg,
-        scopes=[scope],
-        state_path=tmp_path / "down.jsonl",
-        server=s_down,
-    )
-    assert r_down.stopped_early is True
-    assert r_down.checked_count == 0
-    assert r_down.failed_count == 1
-    assert len(s_down.asked) == 1
-
-    # Case 2: 1 item succeeds, then 3 consecutive ModelUnreachable failures -> stop early at item 4.
-    s_flaky = ScriptedServer(
-        _reply_json(_supported_payload()),
-        ModelUnreachable("down 1"),
-        ModelUnreachable("down 2"),
-        ModelUnreachable("down 3"),
-        _reply_json(_supported_payload()),
-    )
-    state_flaky = tmp_path / "flaky.jsonl"
-    r_flaky = recheck.run_recheck(
-        live_cfg,
-        scopes=[scope],
-        state_path=state_flaky,
-        server=s_flaky,
-    )
-    assert r_flaky.stopped_early is True
-    assert r_flaky.checked_count == 1
-    assert r_flaky.failed_count == 3
-    assert len(s_flaky.asked) == 4
-    assert [r["memory_id"] for r in r_flaky.results] == [mems[0]]
-
-
 def test_recheck_egress_boundary_and_mocked_http_servers(
     live_cfg: Config,
     live_client: MemoryClient,
@@ -748,8 +746,10 @@ def test_recheck_egress_boundary_and_mocked_http_servers(
 
 
 def test_recheck_cli_text_json_and_nonzero_exit_on_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    for var in ("AGENT_MEMORY_HOME", "AGENT_MEMORY_HOST", "AGENT_MEMORY_PORT"):
+        monkeypatch.delenv(var, raising=False)
     cfg = Config(home=tmp_path / "cli_home", port=free_port())
     initialize_home(cfg)
     srv = MemoryServer(cfg, export_interval_hours=0)
@@ -765,7 +765,7 @@ def test_recheck_cli_text_json_and_nonzero_exit_on_failure(
             cfg, "proj/a", content="Migrations cannot be undone.", event_ids=[eid2]
         )
 
-        # Mock HTTP endpoint for local Ollama so CLI command runs end-to-end.
+        # Mock HTTP endpoint for local Ollama so the real `mem recheck` CLI runs end-to-end.
         calls = 0
 
         def fake_post(
@@ -793,20 +793,13 @@ def test_recheck_cli_text_json_and_nonzero_exit_on_failure(
 
         monkeypatch.setattr(endpoints, "post_json", fake_post)
 
-        cli_app = typer.Typer()
-        recheck.register(cli_app)
-
-        @cli_app.callback()
-        def _root(ctx: typer.Context) -> None:
-            ctx.obj = RootOptions(home=cfg.home, port=cfg.port)
-
-        runner = CliRunner()
-        res_json = runner.invoke(
-            cli_app,
-            ["recheck", "--scope", "proj/a", "--json", "--state", str(tmp_path / "cli.jsonl")],
+        base = ["--home", str(cfg.home), "--port", str(cfg.port), "recheck"]
+        code_json = cli.main(
+            [*base, "--scope", "proj/a", "--json", "--state", str(tmp_path / "cli.jsonl")]
         )
-        assert res_json.exit_code == 0, res_json.output
-        data = json.loads(res_json.output)
+        out_json = capsys.readouterr()
+        assert code_json == 0, out_json.err
+        data = json.loads(out_json.out)
         assert data["unsupported_count"] == 1
         assert data["supported_count"] == 1
         assert data["total_latency_ms"] == pytest.approx(60.0)
@@ -825,15 +818,13 @@ def test_recheck_cli_text_json_and_nonzero_exit_on_failure(
         assert flagged["failed_checks"][0]["question"] == "faithful"
 
         # Text output also includes the flagged memory, source event, failed check, and reason.
-        res_text = runner.invoke(
-            cli_app,
-            ["recheck", "--scope", "proj/a", "--state", str(tmp_path / "cli.jsonl")],
-        )
-        assert res_text.exit_code == 0, res_text.output
-        assert mem_bad in res_text.output
-        assert eid1 in res_text.output
-        assert "Event mentions blue/green, not canary." in res_text.output
-        assert "resumed: 2" in res_text.output
+        code_text = cli.main([*base, "--scope", "proj/a", "--state", str(tmp_path / "cli.jsonl")])
+        out_text = capsys.readouterr()
+        assert code_text == 0, out_text.err
+        assert mem_bad in out_text.out
+        assert eid1 in out_text.out
+        assert "Event mentions blue/green, not canary." in out_text.out
+        assert "resumed: 2" in out_text.out
 
         # Failed item causes exit code 1.
         def fail_post(
@@ -849,11 +840,215 @@ def test_recheck_cli_text_json_and_nonzero_exit_on_failure(
             )
 
         monkeypatch.setattr(endpoints, "post_json", fail_post)
-        res_fail = runner.invoke(
-            cli_app,
-            ["recheck", "--scope", "proj/a", "--state", str(tmp_path / "cli_fail.jsonl")],
+        code_fail = cli.main(
+            [*base, "--scope", "proj/a", "--state", str(tmp_path / "cli_fail.jsonl")]
         )
-        assert res_fail.exit_code == 1
-        assert "failed: 2" in res_fail.output
+        out_fail = capsys.readouterr()
+        assert code_fail == 1
+        assert "failed: 2" in out_fail.out
+
+        # Invalid CLI bounds are rejected with exit code 2 before invoking the server.
+        assert cli.main([*base, "--limit", "0"]) == 2
+        capsys.readouterr()
+        assert cli.main([*base, "--threshold", "1.5"]) == 2
+        capsys.readouterr()
     finally:
         srv.stop()
+
+
+def test_recheck_blocks_blob_traversal_renders_tool_calls_and_preserves_truncation_framing(
+    live_cfg: Config, live_client: MemoryClient, scope: str, tmp_path: Path
+) -> None:
+    # 1. Path traversal outside blob_dir must never read external files; inline fallback is used.
+    outside_secret = "OUTSIDE_BLOB_TRAVERSAL_SECRET_999"
+    (live_cfg.home / "outside-secret.txt").write_text(outside_secret, encoding="utf-8")
+    sid, eid_traversal = _seed_event(
+        live_client,
+        kind="user_msg",
+        content="Safe inline fallback content",
+        blob_ref="../outside-secret.txt",
+        truncated=True,
+        ts_offset_sec=1,
+    )
+    # 2. tool_call events render both structured tool_input and content fallback.
+    _, eid_tool_input = _seed_event(
+        live_client,
+        session_id=sid,
+        kind="tool_call",
+        content="",
+        payload={"tool_name": "Read", "tool_input": {"path": "pyproject.toml"}},
+        ts_offset_sec=2,
+    )
+    _, eid_tool_content = _seed_event(
+        live_client,
+        session_id=sid,
+        kind="tool_call",
+        content="uv run pytest",
+        payload={"tool_name": "Bash"},
+        ts_offset_sec=3,
+    )
+    # 3. Oversized tool_result truncated under tight max_chars must retain untrusted framing.
+    _, eid_big_tool = _seed_event(
+        live_client,
+        session_id=sid,
+        kind="tool_result",
+        content="Z" * 600,
+        ts_offset_sec=4,
+    )
+    _, eid_after_big = _seed_event(
+        live_client,
+        session_id=sid,
+        kind="user_msg",
+        content="Later event omitted when budget is full",
+        ts_offset_sec=5,
+    )
+
+    mem_tools = _seed_memory(
+        live_cfg,
+        scope,
+        content="Tool call and traversal safety check.",
+        event_ids=[eid_traversal, eid_tool_input, eid_tool_content],
+    )
+    mem_trunc = _seed_memory(
+        live_cfg,
+        scope,
+        content="Oversized tool output check.",
+        event_ids=[eid_big_tool, eid_after_big],
+    )
+
+    server_full = ScriptedServer(
+        _reply_json(_supported_payload()), _reply_json(_supported_payload())
+    )
+    recheck.run_recheck(
+        live_cfg,
+        scopes=[scope],
+        max_chars=4000,
+        state_path=tmp_path / "tools.jsonl",
+        server=server_full,
+    )
+    first_prompt = server_full.asked[0].prompt
+    assert outside_secret not in first_prompt
+    assert "Safe inline fallback content" in first_prompt
+    assert 'Read: {"path": "pyproject.toml"}' in first_prompt
+    assert "Bash: uv run pytest" in first_prompt
+    assert UNTRUSTED_TOOL_HEADER in first_prompt
+    assert UNTRUSTED_TOOL_FOOTER in first_prompt
+
+    # Tight budget truncates the oversized tool_result while preserving its untrusted framing
+    # and omitting the second event.
+    server_tight = ScriptedServer(
+        _reply_json(_supported_payload()), _reply_json(_supported_payload())
+    )
+    report_tight = recheck.run_recheck(
+        live_cfg,
+        scopes=[scope],
+        max_chars=300,
+        state_path=tmp_path / "tight_tool.jsonl",
+        server=server_tight,
+    )
+    by_id = {r["memory_id"]: r for r in report_tight.results}
+    assert mem_tools in by_id
+    trunc_prompt = server_tight.asked[1].prompt
+    assert UNTRUSTED_TOOL_HEADER in trunc_prompt
+    assert UNTRUSTED_TOOL_FOOTER in trunc_prompt
+    assert "[truncated]" in trunc_prompt
+    assert "Later event omitted when budget is full" not in trunc_prompt
+    assert by_id[mem_trunc]["truncated"] is True
+
+
+def test_recheck_missing_claim_verdict_resume_filters_and_arg_validation(
+    live_cfg: Config, live_client: MemoryClient, scope: str, tmp_path: Path
+) -> None:
+    _, eid = _seed_event(live_client, content="Use ruff format on changed files.")
+    mem_id = _seed_memory(
+        live_cfg,
+        scope,
+        content="Use ruff format on changed files and never skip pyrefly.",
+        event_ids=[eid],
+        metadata={
+            "lesson": {
+                "kind": "procedure",
+                "claims": [
+                    {"text": "Use ruff format on changed files.", "cited": [1]},
+                    {"text": "Never skip pyrefly.", "cited": [1]},
+                ],
+            }
+        },
+    )
+
+    # 1. Invalid run_recheck bounds raise RecheckError directly.
+    with pytest.raises(recheck.RecheckError, match="--limit must be at least 1"):
+        recheck.run_recheck(live_cfg, scopes=[scope], limit=0, server=ScriptedServer())
+    with pytest.raises(recheck.RecheckError, match="--threshold must be between 0 and 1"):
+        recheck.run_recheck(live_cfg, scopes=[scope], threshold=1.5, server=ScriptedServer())
+
+    # 2. Pre-populated JSONL rows with mismatched version, model, server, or non-terminal status
+    # must NOT be resumed as completed.
+    digest = recheck.sources_digest([eid])
+    state_file = tmp_path / "mismatched_state.jsonl"
+    mismatched_rows = [
+        {
+            "recheck_version": "recheck_v0_old",
+            "server": "ollama",
+            "model": "gemma4:26b",
+            "memory_id": mem_id,
+            "sources_digest": digest,
+            "status": "supported",
+        },
+        {
+            "recheck_version": recheck.RECHECK_VERSION,
+            "server": "ollama",
+            "model": "other-model:7b",
+            "memory_id": mem_id,
+            "sources_digest": digest,
+            "status": "supported",
+        },
+        {
+            "recheck_version": recheck.RECHECK_VERSION,
+            "server": "openrouter",
+            "model": "gemma4:26b",
+            "memory_id": mem_id,
+            "sources_digest": digest,
+            "status": "supported",
+        },
+        {
+            "recheck_version": recheck.RECHECK_VERSION,
+            "server": "ollama",
+            "model": "gemma4:26b",
+            "memory_id": mem_id,
+            "sources_digest": digest,
+            "status": "failed",
+        },
+    ]
+    state_file.write_text(
+        "\n".join(json.dumps(row) for row in mismatched_rows) + "\n", encoding="utf-8"
+    )
+
+    # 3. Omitting grounded.2 in a multi-claim reply marks grounded unanswered
+    # (method="min_over_claims_missing") and overall status="unanswered".
+    partial_claims = _reply_json(
+        {
+            "answers": {
+                "grounded.1": {"answer": "yes", "probability": 0.95, "reason": "Shown."},
+                "faithful.1": {"answer": "yes", "probability": 0.93, "reason": "Faithful."},
+                "faithful.2": {"answer": "yes", "probability": 0.90, "reason": "Clear."},
+            },
+            "reason": "Forgot grounded.2.",
+        }
+    )
+    server = ScriptedServer(partial_claims)
+    report = recheck.run_recheck(
+        live_cfg,
+        scopes=[scope],
+        state_path=state_file,
+        server=server,
+    )
+    assert report.resumed_count == 0
+    assert report.checked_count == 1
+    assert report.unanswered_count == 1
+    result = report.results[0]
+    assert result["memory_id"] == mem_id
+    assert result["status"] == "unanswered"
+    assert result["checks"]["grounded"]["unanswered"] is True
+    assert result["checks"]["grounded"]["method"] == "min_over_claims_missing"
+    assert result["checks"]["faithful"]["passed"] is True

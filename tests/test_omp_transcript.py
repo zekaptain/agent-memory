@@ -190,7 +190,7 @@ def realistic_omp_entries(sid: str = "14a097e5-1111-2222-3333-444455556666") -> 
     ]
 
 
-def test_registry_resolves_omp_and_from_hook_refuses():
+def test_omp_adapter_registry_hook_refusal_and_non_session_rejection(tmp_path):
     assert "omp" in HARNESS_NAMES
     assert isinstance(get_adapter("omp"), OmpAdapter)
     assert isinstance(get_adapter("oh-my-pi"), OmpAdapter)
@@ -198,8 +198,33 @@ def test_registry_resolves_omp_and_from_hook_refuses():
     with pytest.raises(ValueError, match="mem records"):
         OmpAdapter().from_hook({"type": "session_start"})
 
+    # Non-.jsonl file
+    other = tmp_path / "notes.json"
+    other.write_text("{}")
+    with pytest.raises(UnsupportedTranscript):
+        OmpAdapter().from_transcript(other)
 
-def test_omp_transcript_maps_every_entry_and_matches_live_keys(tmp_path):
+    # omp's sidecar changes.jsonl (has type="change"/"call", no type="session")
+    changes = write_jsonl(
+        tmp_path / "changes.jsonl",
+        [
+            {"type": "call", "id": "c1", "tool": "edit"},
+            {"type": "change", "id": "ch1", "path": "a.py"},
+        ],
+    )
+    with pytest.raises(UnsupportedTranscript):
+        OmpAdapter().from_transcript(changes)
+
+    # Droid transcript uses type="session_start", not type="session"
+    droid = write_jsonl(
+        tmp_path / "droid.jsonl",
+        [{"type": "session_start", "id": "s1", "timestamp": "2026-11-25T00:00:00Z"}],
+    )
+    with pytest.raises(UnsupportedTranscript):
+        OmpAdapter().from_transcript(droid)
+
+
+def test_omp_transcript_maps_every_entry_and_opt_in_thinking(tmp_path):
     sid = "14a097e5-1111-2222-3333-444455556666"
     path = write_jsonl(tmp_path / f"2026-11-25_{sid}.jsonl", realistic_omp_entries(sid))
     records = OmpAdapter().from_transcript(path)
@@ -218,6 +243,7 @@ def test_omp_transcript_maps_every_entry_and_matches_live_keys(tmp_path):
     ]
     assert all(r.agent_id == AGENT_ID for r in records)
     assert all(r.harness_session_id == sid for r in records)
+    assert not any(r.source_key.endswith("#thinking") for r in records)
 
     r = by_key(records)
     start = r[("session_start", sid)]
@@ -268,45 +294,12 @@ def test_omp_transcript_maps_every_entry_and_matches_live_keys(tmp_path):
     assert "thinking_omitted" in obs["exclusions"]
     assert not any(e.startswith("unsupported_entry_type:") for e in obs["exclusions"])
 
-
-def test_omp_transcript_thinking_is_opt_in(tmp_path):
-    path = write_jsonl(tmp_path / "thinking.jsonl", realistic_omp_entries())
-    without = OmpAdapter().from_transcript(path)
-    assert not any(r.source_key.endswith("#thinking") for r in without)
-
     with_thinking = OmpAdapter().from_transcript(path, include_thinking=True)
-    r = by_key(with_thinking)
-    assert r[("assistant_msg", "a_tool_1#thinking")].content == "Let me read README.md first."
-    assert r[("assistant_msg", "21a15f54#thinking")].content == "private chain of thought"
+    rt = by_key(with_thinking)
+    assert rt[("assistant_msg", "a_tool_1#thinking")].content == "Let me read README.md first."
+    assert rt[("assistant_msg", "21a15f54#thinking")].content == "private chain of thought"
     assert with_thinking[0].observation is not None
     assert "thinking_omitted" not in with_thinking[0].observation["exclusions"]
-
-
-def test_omp_transcript_rejects_non_session_files(tmp_path):
-    # Non-.jsonl file
-    other = tmp_path / "notes.json"
-    other.write_text("{}")
-    with pytest.raises(UnsupportedTranscript):
-        OmpAdapter().from_transcript(other)
-
-    # omp's sidecar changes.jsonl (has type="change"/"call", no type="session")
-    changes = write_jsonl(
-        tmp_path / "changes.jsonl",
-        [
-            {"type": "call", "id": "c1", "tool": "edit"},
-            {"type": "change", "id": "ch1", "path": "a.py"},
-        ],
-    )
-    with pytest.raises(UnsupportedTranscript):
-        OmpAdapter().from_transcript(changes)
-
-    # Droid transcript uses type="session_start", not type="session"
-    droid = write_jsonl(
-        tmp_path / "droid.jsonl",
-        [{"type": "session_start", "id": "s1", "timestamp": "2026-11-25T00:00:00Z"}],
-    )
-    with pytest.raises(UnsupportedTranscript):
-        OmpAdapter().from_transcript(droid)
 
 
 def test_omp_transcript_incremental_since_key_and_since_line(tmp_path):
@@ -336,7 +329,7 @@ def test_omp_transcript_incremental_since_key_and_since_line(tmp_path):
         OmpAdapter().from_transcript(path, since_key="does-not-exist")
 
 
-def test_omp_transcript_malformed_lines_and_interrupted_turn(tmp_path):
+def test_omp_transcript_malformed_interrupted_and_back_to_back_turns(tmp_path):
     entries: list[dict | str] = [
         {"type": "session", "version": 3, "id": "s-err", "timestamp": "2026-11-25T03:00:00Z"},
         {
@@ -376,9 +369,7 @@ def test_omp_transcript_malformed_lines_and_interrupted_turn(tmp_path):
     assert outcome.payload["result_kind"] == "interrupted"
     assert outcome.payload["outcome_status"] == "interrupted"
 
-
-def test_omp_transcript_back_to_back_user_messages_skip_empty_turn_outcome(tmp_path):
-    entries = [
+    b2b_entries = [
         {"type": "session", "version": 3, "id": "s-b2b", "timestamp": "2026-11-25T03:00:00Z"},
         {
             "type": "message",
@@ -403,9 +394,9 @@ def test_omp_transcript_back_to_back_user_messages_skip_empty_turn_outcome(tmp_p
             },
         },
     ]
-    path = write_jsonl(tmp_path / "b2b.jsonl", entries)
-    records = OmpAdapter().from_transcript(path)
-    assert keys_of(records) == [
+    b2b_path = write_jsonl(tmp_path / "b2b.jsonl", b2b_entries)
+    b2b_records = OmpAdapter().from_transcript(b2b_path)
+    assert keys_of(b2b_records) == [
         ("session_start", "s-b2b"),
         ("user_msg", "u1"),
         ("user_msg", "u2"),
@@ -770,3 +761,86 @@ def test_omp_transcript_records_has_inner_for_pre_dispatch_errors(tmp_path):
     assert cmds[2]["has_inner"] is True
     assert cmds[2]["mcp_server"] == "agent-memory"
     assert cmds[2]["is_error"] is True
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "with_shutdown", "expected_closed_by", "expected_kind", "expected_status"),
+    [
+        ("aborted", False, "agent_end", "aborted", "cancelled"),
+        ("error", False, "agent_end", "error", "error"),
+        ("length", False, "agent_end", "length", None),
+        ("custom_stop", False, "agent_end", "custom_stop", None),
+        (None, False, "agent_end", "completed", "completed"),
+        ("toolUse", True, "session_shutdown", "interrupted", "cancelled"),
+    ],
+)
+def test_omp_transcript_stop_reasons_and_shutdown_outcomes(
+    tmp_path,
+    stop_reason,
+    with_shutdown,
+    expected_closed_by,
+    expected_kind,
+    expected_status,
+):
+    sid = f"s-stop-{stop_reason or 'none'}-{'shut' if with_shutdown else 'end'}"
+    assistant_msg: dict[str, object] = {
+        "role": "assistant",
+        "content": (
+            [{"type": "toolCall", "id": "tc-1", "name": "read", "arguments": {"path": "a.py"}}]
+            if stop_reason == "toolUse"
+            else [{"type": "text", "text": "partial reply"}]
+        ),
+        "timestamp": 1795575602000,
+    }
+    if stop_reason is not None:
+        assistant_msg["stopReason"] = stop_reason
+    if stop_reason == "error":
+        assistant_msg["errorMessage"] = "upstream model failed"
+
+    entries: list[dict[str, object]] = [
+        {"type": "session", "version": 3, "id": sid, "timestamp": "2026-11-25T03:00:00Z"},
+        {
+            "type": "message",
+            "id": "u1",
+            "timestamp": "2026-11-25T03:00:01Z",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "do work"}],
+                "timestamp": 1795575601000,
+            },
+        },
+        {
+            "type": "message",
+            "id": "a1",
+            "timestamp": "2026-11-25T03:00:02Z",
+            "message": assistant_msg,
+        },
+    ]
+    if with_shutdown:
+        entries.append(
+            {
+                "type": "custom",
+                "id": "exit1",
+                "timestamp": "2026-11-25T03:00:05Z",
+                "customType": "session_exit",
+                "data": {"kind": "exit"},
+            }
+        )
+
+    path = write_jsonl(tmp_path / f"{sid}.jsonl", entries)
+    records = OmpAdapter().from_transcript(path)
+    r = by_key(records)
+    outcome = r[("outcome", "turn:u1")]
+    assert outcome.payload is not None
+    assert outcome.payload["closed_by"] == expected_closed_by
+    assert outcome.payload["result_kind"] == expected_kind
+    if stop_reason is None:
+        assert "stop_reason" not in outcome.payload
+    else:
+        assert outcome.payload["stop_reason"] == stop_reason
+    if expected_status is None:
+        assert "outcome_status" not in outcome.payload
+    else:
+        assert outcome.payload["outcome_status"] == expected_status
+    if stop_reason == "error":
+        assert outcome.content == "upstream model failed"

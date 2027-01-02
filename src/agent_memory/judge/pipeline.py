@@ -17,7 +17,7 @@ from typing import Any
 
 import duckdb
 
-from ..adapters.base import UnsupportedTranscript
+from ..adapters.base import Adapter, UnsupportedTranscript
 from ..adapters.droid import DroidAdapter
 from ..capture.pipeline import deliver, make_redactor
 from ..capture.record import Record
@@ -160,12 +160,13 @@ def import_sessions(
     project: str | None = None,
     since: datetime | None = None,
     log: Log = quiet,
+    adapter: Adapter | None = None,
 ) -> ImportSummary:
     """Write every transcript straight to the experiment ledger. Unchanged files are skipped."""
     ensure_experiment_home(cfg)
     summary = ImportSummary()
     paths = iter_transcripts(sessions_dir, project=project, since=since)
-    adapter = DroidAdapter()
+    active_adapter = DroidAdapter() if adapter is None else adapter
     with MemoryClient.from_config(cfg) as client, sole_writer(imports_log(cfg)):
         seen = {(row["path"], row["mtime"]) for row in RunStore.read_jsonl(imports_log(cfg))}
         writer = Writer(client, cfg.blob_dir, make_redactor(cfg))
@@ -177,7 +178,7 @@ def import_sessions(
                 summary.skipped_files += 1
                 continue
             try:
-                records = adapter.from_transcript(path)
+                records = active_adapter.from_transcript(path)
             except UnsupportedTranscript:
                 summary.skipped_files += 1
                 continue

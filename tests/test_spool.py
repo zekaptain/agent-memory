@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from agent_memory.capture import ids
-from agent_memory.capture.pipeline import deliver, replay_spool
-from agent_memory.capture.record import Record
+from agent_memory.capture.pipeline import catch_up_transcripts, deliver, replay_spool
+from agent_memory.capture.record import Record, SessionInfo
 from agent_memory.capture.spool import DONE_KEEP_DAYS, Spool
-from agent_memory.capture.writer import Writer
 from agent_memory.db import AgentMemoryError, MemoryClient, MemoryServer, sql_literal
+from tests.support import BarrierClient, hanging_tcp_port, table_pairs
 
 NOW = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
 
@@ -33,7 +33,7 @@ def rec(hsid: str, key: str, **over: Any) -> Record:
     return Record(**{**base, **over})
 
 
-def test_spool_layout_and_status(tmp_path):
+def test_spool_layout_path_sanitization_and_claim_retry(tmp_path):
     spool = Spool(tmp_path / "spool")
     paths = spool.append([rec("s/1", "a"), rec("s/1", "b"), rec("other", "c", agent_id="amp")])
     assert sorted(p.relative_to(spool.root).as_posix() for p in paths) == [
@@ -55,17 +55,26 @@ def test_spool_layout_and_status(tmp_path):
     os.utime(done, (old, old))
     assert spool.purge_done(30) == [done]
 
+    for idx, name in enumerate((".", "..")):
+        dot_spool = Spool(tmp_path / f"dots-{idx}" / "home" / "spool")
+        (waiting,) = dot_spool.append([rec("s-1", "a", agent_id=name)])
+        assert waiting == dot_spool.root / "_" / "s-1.jsonl"
+        assert (
+            dot_spool.write_failed(name, "s-1", ["{}"]) == dot_spool.failed_dir / "_" / "s-1.jsonl"
+        )
+        assert [f.path for f in dot_spool.pending()] == [waiting]
 
-@pytest.mark.parametrize("name", [".", ".."])
-def test_a_name_made_of_dots_stays_inside_the_spool(tmp_path, name):
-    spool = Spool(tmp_path / "home" / "spool")
-    (waiting,) = spool.append([rec("s-1", "a", agent_id=name)])
-    assert waiting == spool.root / "_" / "s-1.jsonl"
-    assert spool.write_failed(name, "s-1", ["{}"]) == spool.failed_dir / "_" / "s-1.jsonl"
-    assert [f.path for f in spool.pending()] == [waiting]
+    claim_spool = Spool(tmp_path / "claim" / "spool")
+    kept = claim_spool.failed_dir / "factory-droid" / f"s-1.claim-{'0' * 32}.jsonl"
+    kept.parent.mkdir(parents=True)
+    kept.write_text(rec("s-1", "a").to_json() + "\n")
+    assert claim_spool.retry_failed() == (1, 1)
+    assert [file.path for file in claim_spool.pending()] == [
+        claim_spool.path_for("factory-droid", "s-1")
+    ]
 
 
-def test_deliver_spools_when_the_server_is_down(down_cfg):
+def test_deliver_spools_on_outage_and_timeout(down_cfg):
     delivery = deliver(
         down_cfg, [rec("d-1", "a", content="token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij0123")]
     )
@@ -77,19 +86,12 @@ def test_deliver_spools_when_the_server_is_down(down_cfg):
     assert "ghp_" not in text  # redacted before it touches disk
     assert "[REDACTED:github_token]" in text
 
-
-def test_deliver_times_out_into_the_spool(down_cfg, monkeypatch):
-    import agent_memory.capture.pipeline as pipeline
-
-    class Hangs:
-        def __init__(self, *a, **k):
-            time.sleep(0.5)
-            raise RuntimeError("unreachable")
-
-    monkeypatch.setattr(pipeline.MemoryClient, "from_config", staticmethod(lambda cfg: Hangs()))
-    delivery = deliver(down_cfg, [rec("d-2", "a")], deadline=0.05)
-    assert delivery.spooled
-    assert delivery.error == "timed out waiting for the server"
+    with hanging_tcp_port() as port:
+        slow_cfg = replace(down_cfg, port=port)
+        delivery = deliver(slow_cfg, [rec("d-2", "a")], deadline=0.05)
+        assert delivery.written is None
+        assert delivery.spooled
+        assert delivery.error == "timed out waiting for the server"
 
 
 def test_spool_only_skips_the_server(live_cfg, live_client):
@@ -102,9 +104,10 @@ def test_spool_only_skips_the_server(live_cfg, live_client):
     )[1] == [(0,)]
 
 
-def test_replay_lands_everything_and_moves_files(down_cfg):
+def test_replay_lands_redacts_and_archives_files(down_cfg):
     deliver(down_cfg, [rec("r-1", "a"), rec("r-1", "b")])
     deliver(down_cfg, [rec("r-2", "c", agent_id="amp")])
+    spool = Spool(down_cfg.spool_dir)
     server = MemoryServer(down_cfg, export_interval_hours=0)
     server.start()
     try:
@@ -114,11 +117,22 @@ def test_replay_lands_everything_and_moves_files(down_cfg):
             assert client.query("SELECT count(*) FROM events")[1] == [(3,)]
         again = replay_spool(down_cfg)
         assert again.files == 0
+        assert spool.pending() == []
+        assert len(list(spool.done_dir.rglob("*.jsonl"))) == 2
+
+        # Replay applies redaction rules to records spooled directly before replay.
+        spool.append([rec("r-late", "a", content="password: hunter2hunter2")])
+        replay_spool(down_cfg)
+        late_sid = ids.session_id("factory-droid", "r-late")
+        with MemoryClient.from_config(down_cfg) as client:
+            got = client.query(
+                f"SELECT content, redactions FROM events WHERE session_id = {sql_literal(late_sid)}"
+            )[1]
+        assert got == [("password=[REDACTED:generic_assignment]", 1)]
     finally:
         server.stop()
-    spool = Spool(down_cfg.spool_dir)
     assert spool.pending() == []
-    assert len(list(spool.done_dir.rglob("*.jsonl"))) == 2
+    assert len(list(spool.done_dir.rglob("*.jsonl"))) == 3
 
 
 def aged(path: Path, days: float) -> Path:
@@ -135,9 +149,15 @@ def replayed(spool: Spool, hsid: str, days: float) -> Path:
     return aged(spool.mark_done(file), days)
 
 
-def test_a_replay_purges_the_files_replayed_long_ago(down_cfg):
-    """Only a replay adds to done/, and nothing else took from it unless someone asked."""
+def test_replay_done_retention_and_purge_rules(down_cfg):
+    """Replay purges old done/ files even when empty, and measures retention from replay time."""
     spool = Spool(down_cfg.spool_dir)
+    # Nothing to deliver asks nothing of the ledger, so it purges even with no server running.
+    empty_old = replayed(spool, "r-empty-old", DONE_KEEP_DAYS + 1)
+    empty_result = replay_spool(down_cfg)
+    assert (empty_result.files, empty_result.purged) == (0, 1)
+    assert not empty_old.exists()
+
     old = replayed(spool, "r-old", DONE_KEEP_DAYS + 1)
     recent = replayed(spool, "r-recent", DONE_KEEP_DAYS - 1)
     spool.append([rec("r-now", "a")])
@@ -145,38 +165,22 @@ def test_a_replay_purges_the_files_replayed_long_ago(down_cfg):
     server.start()
     try:
         result = replay_spool(down_cfg)
+        assert (result.files, result.purged) == (1, 1)
+        assert not old.exists()
+        assert recent.exists()
+        assert len(list(spool.done_dir.rglob("*.jsonl"))) == 2
+
+        # A file is kept from its replay time however long it waited in the spool.
+        (waiting,) = spool.append([rec("r-waited", "a")])
+        aged(waiting, 3 * DONE_KEEP_DAYS)
+        waited_result = replay_spool(down_cfg)
+        assert (waited_result.files, waited_result.purged) == (1, 0)
+        assert len(list(spool.done_dir.rglob("*.jsonl"))) == 3
     finally:
         server.stop()
-    assert (result.files, result.purged) == (1, 1)
-    assert not old.exists()
-    assert recent.exists()
-    assert len(list(spool.done_dir.rglob("*.jsonl"))) == 2
 
 
-def test_a_replay_with_nothing_to_deliver_still_purges(down_cfg):
-    """It asks nothing of the ledger for this, so it does not matter that no server runs."""
-    spool = Spool(down_cfg.spool_dir)
-    old = replayed(spool, "r-old", DONE_KEEP_DAYS + 1)
-    result = replay_spool(down_cfg)
-    assert (result.files, result.purged) == (0, 1)
-    assert not old.exists()
-
-
-def test_a_file_is_kept_from_its_replay_however_long_it_waited(down_cfg):
-    spool = Spool(down_cfg.spool_dir)
-    (waiting,) = spool.append([rec("r-waited", "a")])
-    aged(waiting, 3 * DONE_KEEP_DAYS)
-    server = MemoryServer(down_cfg, export_interval_hours=0)
-    server.start()
-    try:
-        result = replay_spool(down_cfg)
-    finally:
-        server.stop()
-    assert (result.files, result.purged) == (1, 0)
-    assert len(list(spool.done_dir.rglob("*.jsonl"))) == 1
-
-
-def test_bad_lines_become_capture_errors_and_are_kept(down_cfg):
+def test_replay_keeps_bad_and_wrong_shape_lines_as_capture_errors(down_cfg):
     spool = Spool(down_cfg.spool_dir)
     (path,) = spool.append([rec("r-bad", "ok")])
     with path.open("a") as fh:
@@ -195,34 +199,47 @@ def test_bad_lines_become_capture_errors_and_are_kept(down_cfg):
         failed = result.failed_paths[0]
         assert failed.parent == spool.failed_dir / "factory-droid"
         assert failed.read_text().count("\n") == 2
+        bad_sid = ids.session_id("factory-droid", "r-bad")
         with MemoryClient.from_config(down_cfg) as client:
             got = client.query(
                 "SELECT content, payload::JSON::VARCHAR FROM events "
-                "WHERE kind = 'capture_error' ORDER BY content"
+                f"WHERE session_id = {sql_literal(bad_sid)} AND kind = 'capture_error' "
+                "ORDER BY content"
             )[1]
         assert len(got) == 2
         assert any("not JSON" in c for c, _ in got)
         assert any("unknown event kind" in c for c, _ in got)
         assert all('"line":' in p for _, p in got)
+
+        for idx, field in enumerate(
+            (
+                '"payload": "not an object"',
+                '"content": {"not": "text"}',
+                '"memory": ["not an object"]',
+            )
+        ):
+            hsid = f"r-shape-{idx}"
+            (shape_path,) = spool.append([rec(hsid, "ok")])
+            with shape_path.open("a") as fh:
+                fh.write(
+                    f'{{"v": 1, "agent_id": "factory-droid", "harness_session_id": "{hsid}", '
+                    f'"kind": "note", "ts": "2026-01-01T00:00:00Z", "source_key": "k", {field}}}\n'
+                )
+            shape_res = replay_spool(down_cfg)
+            assert shape_res.failed_lines == 1
+            shape_sid = ids.session_id("factory-droid", hsid)
+            with MemoryClient.from_config(down_cfg) as client:
+                kinds = client.query(
+                    "SELECT kind, count(*) FROM events "
+                    f"WHERE session_id = {sql_literal(shape_sid)} GROUP BY kind ORDER BY kind"
+                )[1]
+            assert kinds == [("capture_error", 1), ("user_msg", 1)]
+            assert spool.pending() == []
     finally:
         server.stop()
 
 
-def test_replay_applies_rules_added_after_spooling(down_cfg, monkeypatch):
-    spool = Spool(down_cfg.spool_dir)
-    spool.append([rec("r-late", "a", content="password: hunter2hunter2")])
-    server = MemoryServer(down_cfg, export_interval_hours=0)
-    server.start()
-    try:
-        replay_spool(down_cfg)
-        with MemoryClient.from_config(down_cfg) as client:
-            got = client.query("SELECT content, redactions FROM events")[1]
-        assert got == [("password=[REDACTED:generic_assignment]", 1)]
-    finally:
-        server.stop()
-
-
-def test_one_poison_record_does_not_block_the_file(down_cfg):
+def test_replay_isolates_poison_and_writer_breaking_records(down_cfg):
     spool = Spool(down_cfg.spool_dir)
     good = rec("r-poison", "good")
     poison = rec("r-poison", "bad", memory={"content": "", "type": "fact"})
@@ -233,32 +250,37 @@ def test_one_poison_record_does_not_block_the_file(down_cfg):
         result = replay_spool(down_cfg)
         assert result.failed_lines == 1
         assert result.errors
+        poison_sid = ids.session_id("factory-droid", "r-poison")
         with MemoryClient.from_config(down_cfg) as client:
-            kinds = client.query("SELECT kind, count(*) FROM events GROUP BY kind ORDER BY kind")[1]
+            kinds = client.query(
+                "SELECT kind, count(*) FROM events "
+                f"WHERE session_id = {sql_literal(poison_sid)} GROUP BY kind ORDER BY kind"
+            )[1]
         assert kinds == [("capture_error", 1), ("user_msg", 1)]
+        assert len(list(spool.failed_dir.rglob("*.jsonl"))) == 1
+
+        odd = rec("r-odd", "odd", kind="memory_write", memory={"content": "x", "metadata": "oops"})
+        spool.append([rec("r-odd", "good"), odd])
+        odd_res = replay_spool(down_cfg)
+        assert odd_res.failed_lines == 1
+        assert any("AttributeError" in error for error in odd_res.errors)
+        odd_sid = ids.session_id("factory-droid", "r-odd")
+        with MemoryClient.from_config(down_cfg) as client:
+            odd_kinds = client.query(
+                "SELECT kind, count(*) FROM events "
+                f"WHERE session_id = {sql_literal(odd_sid)} GROUP BY kind ORDER BY kind"
+            )[1]
+        assert odd_kinds == [("capture_error", 1), ("user_msg", 1)]
     finally:
         server.stop()
-    assert len(list(spool.failed_dir.rglob("*.jsonl"))) == 1
+    assert spool.pending() == []
+    assert len(list(spool.failed_dir.rglob("*.jsonl"))) == 2
 
 
-def hooks_inserting_together(monkeypatch) -> None:
-    """Hold each connection's first insert until two writers have done their pre-reads."""
-    barrier = threading.Barrier(2)
-    real_insert = MemoryClient.insert
-    held: set[int] = set()
-
-    def insert_together(client, rows_by_table):
-        if id(client) not in held:
-            held.add(id(client))
-            barrier.wait(10)
-        return real_insert(client, rows_by_table)
-
-    monkeypatch.setattr(MemoryClient, "insert", insert_together)
-
-
-def test_two_hooks_racing_on_a_new_session_lose_nothing(live_cfg, live_client, monkeypatch):
+def test_two_hooks_racing_on_a_new_session_lose_nothing(live_cfg, live_client):
     hsid = "d-race"
-    hooks_inserting_together(monkeypatch)
+    barrier = threading.Barrier(2)
+    make_client = BarrierClient.with_barrier(barrier)
     hooks = {
         "SessionStart": rec(hsid, "start", kind="session_start", payload={"hook": "SessionStart"}),
         "UserPromptSubmit": rec(hsid, "m1", payload={"hook": "UserPromptSubmit"}),
@@ -267,7 +289,9 @@ def test_two_hooks_racing_on_a_new_session_lose_nothing(live_cfg, live_client, m
 
     def run(name: str) -> None:
         try:
-            deliveries[name] = deliver(live_cfg, [hooks[name]], deadline=30)
+            deliveries[name] = deliver(
+                live_cfg, [hooks[name]], deadline=30, client_factory=make_client
+            )
         except Exception as exc:
             deliveries[name] = exc
 
@@ -286,7 +310,8 @@ def test_two_hooks_racing_on_a_new_session_lose_nothing(live_cfg, live_client, m
     )[1] == [("session_start",), ("user_msg",)]
 
 
-def test_deliver_keeps_a_rejected_record_and_writes_the_rest(live_cfg, live_client):
+def test_deliver_rejected_records_partial_full_and_dedup(live_cfg, live_client, tmp_path):
+    # Partial rejection keeps rejected record in failed/ and writes the rest.
     hsid = "d-rejected"
     poison = rec(hsid, "bad", kind="memory_write", memory={"content": "", "type": "fact"})
     delivery = deliver(live_cfg, [rec(hsid, "good"), poison], deadline=10)
@@ -303,61 +328,66 @@ def test_deliver_keeps_a_rejected_record_and_writes_the_rest(live_cfg, live_clie
     assert [kind for kind, _ in events] == ["capture_error", "user_msg"]
     assert "no content" in events[0][1]
 
-
-def test_a_record_rejected_again_is_kept_once(live_cfg, live_client, tmp_path):
+    # Repeated rejection of the same record deduplicates in failed/.
     spool = Spool(tmp_path / "spool")
     first = spool.write_failed("factory-droid", "s-1", ["one", "two", "two"])
     assert spool.write_failed("factory-droid", "s-1", ["two", "three"]) == first
     assert first is not None
     assert first.read_text().splitlines() == ["one", "two", "three"]
 
-    hsid = "d-rejected-again"
-    poison = rec(hsid, "bad", kind="memory_write", memory={"content": "", "type": "fact"})
-    worse = rec(hsid, "worse", kind="memory_write", memory={"content": "", "type": "fact"})
-    once = deliver(live_cfg, [poison], deadline=10)
-    again = deliver(live_cfg, [poison, worse], deadline=10)
+    hsid_again = "d-rejected-again"
+    poison_again = rec(
+        hsid_again, "bad", kind="memory_write", memory={"content": "", "type": "fact"}
+    )
+    worse = rec(hsid_again, "worse", kind="memory_write", memory={"content": "", "type": "fact"})
+    once = deliver(live_cfg, [poison_again], deadline=10)
+    again = deliver(live_cfg, [poison_again, worse], deadline=10)
     assert once.failed_paths == again.failed_paths
-    (kept,) = again.failed_paths
-    assert [Record.from_json(line).source_key for line in kept.read_text().splitlines()] == [
+    (kept_again,) = again.failed_paths
+    assert [Record.from_json(line).source_key for line in kept_again.read_text().splitlines()] == [
         "bad",
         "worse",
     ]
-    sid = ids.session_id("factory-droid", hsid)
+    sid_again = ids.session_id("factory-droid", hsid_again)
     assert live_client.query(
-        f"SELECT count(*) FROM events WHERE session_id = {sql_literal(sid)} "
+        f"SELECT count(*) FROM events WHERE session_id = {sql_literal(sid_again)} "
         "AND kind = 'capture_error'"
     )[1] == [(2,)]
 
-
-def test_a_delivery_the_ledger_refuses_entirely_is_kept_not_dropped(live_cfg, live_client):
-    hsid = "d-all-rejected"
-    poison = rec(hsid, "bad", kind="memory_write", memory={"content": ""})
-    delivery = deliver(live_cfg, [poison], deadline=10)
-    assert delivery.written is not None
-    assert delivery.spooled == []
-    (kept,) = delivery.failed_paths
-    assert kept.read_text().count("\n") == 1
-    sid = ids.session_id("factory-droid", hsid)
-    assert live_client.query(f"SELECT kind FROM events WHERE session_id = {sql_literal(sid)}")[
+    # A delivery refused entirely is still kept in failed/ with its capture_error.
+    hsid_all = "d-all-rejected"
+    poison_all = rec(hsid_all, "bad", kind="memory_write", memory={"content": ""})
+    delivery_all = deliver(live_cfg, [poison_all], deadline=10)
+    assert delivery_all.written is not None
+    assert delivery_all.spooled == []
+    (kept_all,) = delivery_all.failed_paths
+    assert kept_all.read_text().count("\n") == 1
+    sid_all = ids.session_id("factory-droid", hsid_all)
+    assert live_client.query(f"SELECT kind FROM events WHERE session_id = {sql_literal(sid_all)}")[
         1
     ] == [("capture_error",)]
 
 
-def test_a_capture_error_the_ledger_cannot_take_is_spooled(live_cfg, live_client, monkeypatch):
+def test_a_capture_error_the_ledger_cannot_take_is_spooled(live_cfg, live_client):
     hsid = "d-unreported"
-    real_write = Writer.write
-    calls: list[int] = []
 
-    def fail_after_the_batch(writer, records):
-        calls.append(len(records))
-        if len(calls) == 2:
-            raise AgentMemoryError("synthetic outage")
-        return real_write(writer, records)
+    class FailCaptureErrorClient(MemoryClient):
+        def insert(self, rows_by_table):
+            pairs = table_pairs(rows_by_table)
+            if any(
+                table == "events" and any(r.get("kind") == "capture_error" for r in rs)
+                for table, rs in pairs
+            ):
+                raise AgentMemoryError("synthetic outage")
+            return super().insert(pairs)
 
     poison = rec(hsid, "bad", kind="memory_write", memory={"content": ""})
-    with monkeypatch.context() as patch:
-        patch.setattr(Writer, "write", fail_after_the_batch)
-        delivery = deliver(live_cfg, [rec(hsid, "good"), poison], deadline=10)
+    delivery = deliver(
+        live_cfg,
+        [rec(hsid, "good"), poison],
+        deadline=10,
+        client_factory=FailCaptureErrorClient.from_config,
+    )
     assert delivery.written is not None
     assert len(delivery.failed_paths) == 1
     assert len(delivery.spooled) == 1
@@ -367,49 +397,6 @@ def test_a_capture_error_the_ledger_cannot_take_is_spooled(live_cfg, live_client
     assert live_client.query(kinds)[1] == [("user_msg",)]
     assert replay_spool(live_cfg).failed_lines == 0
     assert live_client.query(kinds)[1] == [("capture_error",), ("user_msg",)]
-
-
-@pytest.mark.parametrize(
-    "field",
-    ['"payload": "not an object"', '"content": {"not": "text"}', '"memory": ["not an object"]'],
-)
-def test_a_line_with_the_wrong_shape_does_not_block_the_spool(down_cfg, field):
-    spool = Spool(down_cfg.spool_dir)
-    (path,) = spool.append([rec("r-shape", "ok")])
-    with path.open("a") as fh:
-        fh.write(
-            '{"v": 1, "agent_id": "factory-droid", "harness_session_id": "r-shape", '
-            f'"kind": "note", "ts": "2026-01-01T00:00:00Z", "source_key": "k", {field}}}\n'
-        )
-    server = MemoryServer(down_cfg, export_interval_hours=0)
-    server.start()
-    try:
-        result = replay_spool(down_cfg)
-        assert result.failed_lines == 1
-        with MemoryClient.from_config(down_cfg) as client:
-            kinds = client.query("SELECT kind, count(*) FROM events GROUP BY kind ORDER BY kind")[1]
-        assert kinds == [("capture_error", 1), ("user_msg", 1)]
-    finally:
-        server.stop()
-    assert spool.pending() == []
-
-
-def test_a_record_that_breaks_the_writer_is_rejected_not_fatal(down_cfg):
-    spool = Spool(down_cfg.spool_dir)
-    odd = rec("r-odd", "odd", kind="memory_write", memory={"content": "x", "metadata": "oops"})
-    spool.append([rec("r-odd", "good"), odd])
-    server = MemoryServer(down_cfg, export_interval_hours=0)
-    server.start()
-    try:
-        result = replay_spool(down_cfg)
-        assert result.failed_lines == 1
-        assert any("AttributeError" in error for error in result.errors)
-        with MemoryClient.from_config(down_cfg) as client:
-            kinds = client.query("SELECT kind, count(*) FROM events GROUP BY kind ORDER BY kind")[1]
-        assert kinds == [("capture_error", 1), ("user_msg", 1)]
-    finally:
-        server.stop()
-    assert spool.pending() == []
 
 
 def test_rejected_records_return_to_the_spool_on_request(down_cfg):
@@ -442,10 +429,186 @@ def test_rejected_records_return_to_the_spool_on_request(down_cfg):
     assert spool.retry_failed() == (0, 0)
 
 
-def test_retry_returns_a_file_kept_under_a_claim_name(tmp_path):
-    spool = Spool(tmp_path / "spool")
-    kept = spool.failed_dir / "factory-droid" / f"s-1.claim-{'0' * 32}.jsonl"
-    kept.parent.mkdir(parents=True)
-    kept.write_text(rec("s-1", "a").to_json() + "\n")
-    assert spool.retry_failed() == (1, 1)
-    assert [file.path for file in spool.pending()] == [spool.path_for("factory-droid", "s-1")]
+def test_catch_up_transcripts_handles_errors_healthy_siblings_and_stop(down_cfg, tmp_path):
+    transcripts_dir = tmp_path / "transcripts"
+    transcripts_dir.mkdir()
+
+    # 1. Healthy Droid transcript
+    good_hsid = "cu-good"
+    good_path = transcripts_dir / f"{good_hsid}.jsonl"
+    good_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "session_start",
+                        "id": good_hsid,
+                        "timestamp": "2026-10-25T12:00:00Z",
+                        "cwd": "/tmp/demo",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "message",
+                        "id": "m1",
+                        "timestamp": "2026-10-25T12:00:01Z",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": "hello from catch up"}],
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 2. Temporarily unreadable transcript (stat succeeds, open raises PermissionError)
+    unreadable_hsid = "cu-unreadable"
+    unreadable_path = transcripts_dir / f"{unreadable_hsid}.jsonl"
+    unreadable_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "session_start",
+                        "id": unreadable_hsid,
+                        "timestamp": "2026-10-25T12:00:30Z",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "message",
+                        "id": "m-unreadable",
+                        "timestamp": "2026-10-25T12:00:31Z",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": "recovered after chmod"}],
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    unreadable_path.chmod(0o000)
+
+    # 3. Corrupt non-UTF-8 transcript file
+    corrupt_hsid = "cu-corrupt"
+    corrupt_path = transcripts_dir / f"{corrupt_hsid}.jsonl"
+    corrupt_path.write_bytes(b"\xff\xfe\xfd not valid utf-8\n")
+
+    # 4. Second healthy transcript used to verify cooperative stop cancellation
+    stopped_hsid = "cu-stopped"
+    stopped_path = transcripts_dir / f"{stopped_hsid}.jsonl"
+    stopped_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "session_start",
+                        "id": stopped_hsid,
+                        "timestamp": "2026-10-25T12:01:00Z",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "message",
+                        "id": "m-stop",
+                        "timestamp": "2026-10-25T12:01:01Z",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": "deferred by stop"}],
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    server = MemoryServer(down_cfg, export_interval_hours=0)
+    server.start()
+    try:
+        deliver(
+            down_cfg,
+            [
+                rec(
+                    hsid,
+                    "start",
+                    kind="session_start",
+                    session=SessionInfo(metadata={"transcript_path": str(path)}),
+                )
+                for hsid, path in (
+                    (good_hsid, good_path),
+                    (unreadable_hsid, unreadable_path),
+                    (corrupt_hsid, corrupt_path),
+                )
+            ],
+            deadline=10,
+        )
+
+        seen_stats: dict[tuple[str, str], tuple[int, int]] = {}
+        first = catch_up_transcripts(down_cfg, seen_stats=seen_stats)
+        assert first.checked == 3
+        assert first.imported == 1
+        assert first.events >= 1
+        assert len(first.errors) == 2
+        assert any("PermissionError" in e for e in first.errors)
+        assert any("UnicodeDecodeError" in e for e in first.errors)
+
+        with MemoryClient.from_config(down_cfg) as client:
+            good_sid = ids.session_id("factory-droid", good_hsid)
+            assert client.query(
+                "SELECT content FROM events "
+                f"WHERE session_id = {sql_literal(good_sid)} AND kind = 'user_msg'"
+            )[1] == [("hello from catch up",)]
+
+        # Transient error was NOT cached in seen_stats, so once readable it imports cleanly,
+        # while the unchanged good and corrupt files are skipped via seen_stats.
+        unreadable_path.chmod(0o600)
+        second = catch_up_transcripts(down_cfg, seen_stats=seen_stats)
+        assert second.imported == 1
+        assert second.errors == []
+        with MemoryClient.from_config(down_cfg) as client:
+            unreadable_sid = ids.session_id("factory-droid", unreadable_hsid)
+            assert client.query(
+                "SELECT content FROM events "
+                f"WHERE session_id = {sql_literal(unreadable_sid)} AND kind = 'user_msg'"
+            )[1] == [("recovered after chmod",)]
+
+        # Cooperative stop event cancels before importing a newly due transcript.
+        deliver(
+            down_cfg,
+            [
+                rec(
+                    stopped_hsid,
+                    "start",
+                    kind="session_start",
+                    session=SessionInfo(metadata={"transcript_path": str(stopped_path)}),
+                )
+            ],
+            deadline=10,
+        )
+        stop = threading.Event()
+        stop.set()
+        cancelled = catch_up_transcripts(down_cfg, seen_stats=seen_stats, stop=stop)
+        assert cancelled.checked == 4
+        assert cancelled.imported == 0
+        assert cancelled.events == 0
+
+        resumed = catch_up_transcripts(down_cfg, seen_stats=seen_stats)
+        assert resumed.imported == 1
+        assert resumed.events >= 1
+        with MemoryClient.from_config(down_cfg) as client:
+            stopped_sid = ids.session_id("factory-droid", stopped_hsid)
+            assert client.query(
+                "SELECT content FROM events "
+                f"WHERE session_id = {sql_literal(stopped_sid)} AND kind = 'user_msg'"
+            )[1] == [("deferred by stop",)]
+    finally:
+        unreadable_path.chmod(0o600)
+        server.stop()

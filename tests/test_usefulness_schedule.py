@@ -252,8 +252,8 @@ def _freeze_run_registration(
     )
 
 
-def test_schedule_deterministic_from_seed_and_manifest_with_repeats(tmp_path: Path) -> None:
-    """Same seed and manifest fix pair order and arm order; repeated tasks yield that many pairs."""
+def test_schedule_determinism_repeats_arms_validation_and_manifest_tamper(tmp_path: Path) -> None:
+    """Schedule is deterministic, write-once, validates arms vs registration, and detects tamper."""
     exp_home, store, manifest = _setup_run_with_tasks(tmp_path)
     manifest_sha = store.task_manifest_sha256()
 
@@ -321,22 +321,6 @@ def test_schedule_deterministic_from_seed_and_manifest_with_repeats(tmp_path: Pa
             break
     assert different_found
 
-    # Write-once persistence and validation guards.
-    persisted, sha = create_run_schedule(
-        exp_home,
-        "run-sched",
-        seed=20261126,
-        split="held_out",
-        repeats=1,
-        task_repeats={"t-h2": 3},
-    )
-    loaded, loaded_sha = load_run_schedule(exp_home, "run-sched")
-    assert loaded_sha == sha
-    assert loaded.pairs == persisted.pairs
-
-    with pytest.raises(UsefulnessError, match="already exists"):
-        create_run_schedule(exp_home, "run-sched", seed=20261126, split="held_out")
-
     # Invalid inputs are refused.
     with pytest.raises(UsefulnessError, match="must be an integer"):
         build_schedule(manifest, run_id="r", seed=True, task_manifest_sha256=manifest_sha)  # type: ignore[arg-type]
@@ -351,6 +335,48 @@ def test_schedule_deterministic_from_seed_and_manifest_with_repeats(tmp_path: Pa
         )
     with pytest.raises(UsefulnessError, match="must declare at least one"):
         RetryRule(max_pair_retries=1, retryable_failure_categories=())
+
+    # Freeze registration, check arms-mismatch refusal, then persist write-once schedule.
+    _freeze_run_registration(tmp_path, exp_home, "run-sched")
+    with pytest.raises(UsefulnessError, match="do not match registration arms"):
+        create_run_schedule(
+            exp_home,
+            "run-sched",
+            seed=20261126,
+            split="held_out",
+            arms=("no_memory", "memory", "raw_event_rag"),
+        )
+
+    persisted, sha = create_run_schedule(
+        exp_home,
+        "run-sched",
+        seed=20261126,
+        split="held_out",
+        repeats=1,
+        task_repeats={"t-h2": 3},
+    )
+    assert persisted.arms == ("memory", "no_memory")
+    loaded, loaded_sha = load_run_schedule(exp_home, "run-sched")
+    assert loaded_sha == sha
+    assert loaded.pairs == persisted.pairs
+
+    with pytest.raises(UsefulnessError, match="already exists"):
+        create_run_schedule(exp_home, "run-sched", seed=20261126, split="held_out")
+
+    # Tamper with write-once task-manifest.json and verify both load and inspect refuse.
+    manifest_path = store.task_manifest_path
+    manifest_path.chmod(0o600)
+    try:
+        tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+        tampered["tampered"] = True
+        manifest_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+    finally:
+        manifest_path.chmod(0o444)
+
+    with pytest.raises(UsefulnessError, match="task_manifest_sha256"):
+        load_run_schedule(exp_home, "run-sched", verify_manifest=True)
+    with pytest.raises(UsefulnessError, match="task_manifest_sha256"):
+        inspect_schedule_progress(exp_home, "run-sched")
 
 
 def test_interrupted_run_keeps_and_marks_interrupted_trial_and_resumes_unmade_trials(
@@ -508,9 +534,9 @@ def test_interrupted_run_keeps_and_marks_interrupted_trial_and_resumes_unmade_tr
     assert res3.progress.retried_pairs == 0
 
 
-def test_retry_rule_strictly_governs_pair_retries(tmp_path: Path) -> None:
-    """Whether a pair is run again follows RetryRule and nothing else, with fresh attempt IDs."""
-    exp_home, store, _ = _setup_run_with_tasks(tmp_path, run_id="run-retry")
+def test_retry_rule_governs_failure_and_interrupted_pair_retries(tmp_path: Path) -> None:
+    """RetryRule strictly governs both failure retries and interrupted retries with fresh IDs."""
+    exp_home, store, manifest = _setup_run_with_tasks(tmp_path, run_id="run-retry")
     rule = RetryRule(
         max_pair_retries=1,
         retryable_failure_categories=("tool_outage",),
@@ -525,7 +551,7 @@ def test_retry_rule_strictly_governs_pair_retries(tmp_path: Path) -> None:
     )
     p0, p1, p2 = schedule.pairs
 
-    # Scenario:
+    # Part 1: failure-category retries & cap.
     # - p0 attempt 1: arm 0 completes, arm 1 fails with tool_outage -> RETRIED as attempt 2!
     #   p0 attempt 2: both arms fail with tool_outage -> cap reached (max_pair_retries=1), NO a3!
     # - p1 attempt 1: arm 0 fails with timeout (non-retryable), arm 1 fails with tool_outage ->
@@ -599,11 +625,10 @@ def test_retry_rule_strictly_governs_pair_retries(tmp_path: Path) -> None:
     assert res.progress.completed_trials == 3
     assert res.progress.failed_trials == 5
 
-
-def test_interrupted_pair_retried_only_when_rule_allows_interrupted(tmp_path: Path) -> None:
-    """An interrupted pair is run again as attempt 2 iff RetryRule permits 'interrupted'."""
-    exp_home, store, _ = _setup_run_with_tasks(tmp_path, run_id="run-int-retry")
-    schedule, _ = create_run_schedule(
+    # Part 2: an interrupted pair is run again as attempt 2 iff RetryRule permits 'interrupted'.
+    int_store = UsefulnessRunStore(exp_home, "run-int-retry")
+    int_store.write_task_manifest(manifest)
+    int_schedule, _ = create_run_schedule(
         exp_home,
         "run-int-retry",
         seed=123,
@@ -614,28 +639,26 @@ def test_interrupted_pair_retried_only_when_rule_allows_interrupted(tmp_path: Pa
             retryable_failure_categories=("interrupted",),
         ),
     )
-    assert len(schedule.pairs) == 1
-    pair = schedule.pairs[0]
-    run_cfg = ScheduleRunConfig(
+    assert len(int_schedule.pairs) == 1
+    pair = int_schedule.pairs[0]
+    int_run_cfg = ScheduleRunConfig(
         model="local-model",
         model_base_url="http://127.0.0.1:8080/v1",
     )
 
-    # First pass interrupts on arm 0 of attempt 1.
     def interrupt_once(inv: HarnessInvocation) -> HarnessResult:
         raise KeyboardInterrupt("stop now")
 
     r1 = run_schedule(
         exp_home,
         "run-int-retry",
-        run_cfg,
+        int_run_cfg,
         adapter=ScriptedHarnessAdapter(interrupt_once),
     )
     assert r1.interrupted is True
     a1_arm0_tid = trial_id_for_slot(pair.pair_id, 1, pair.arm_order[0])
-    a1_arm0_sha = sha256_file(store.trials_dir / a1_arm0_tid / "record.json")
+    a1_arm0_sha = sha256_file(int_store.trials_dir / a1_arm0_tid / "record.json")
 
-    # Resume runs attempt 1's unmade arm 1, then schedules and runs attempt 2 (both arms).
     resumed_ids: list[str] = []
 
     def complete_all(inv: HarnessInvocation) -> HarnessResult:
@@ -645,7 +668,7 @@ def test_interrupted_pair_retried_only_when_rule_allows_interrupted(tmp_path: Pa
     r2 = run_schedule(
         exp_home,
         "run-int-retry",
-        run_cfg,
+        int_run_cfg,
         adapter=ScriptedHarnessAdapter(complete_all),
     )
     assert r2.progress.is_complete is True
@@ -656,7 +679,7 @@ def test_interrupted_pair_retried_only_when_rule_allows_interrupted(tmp_path: Pa
         trial_id_for_slot(pair.pair_id, 2, a2_arms[1]),
     ]
     # Attempt 1's interrupted trial record stayed untouched.
-    assert sha256_file(store.trials_dir / a1_arm0_tid / "record.json") == a1_arm0_sha
+    assert sha256_file(int_store.trials_dir / a1_arm0_tid / "record.json") == a1_arm0_sha
     assert r2.progress.retried_pairs == 1
     assert r2.progress.interrupted_trials == 1
     assert r2.progress.completed_trials == 3
@@ -967,3 +990,327 @@ def test_multi_arm_schedule_determinism_resume_retries_and_cli(tmp_path: Path) -
     inherited_sched, _ = create_run_schedule(exp_home3, "run-reg-arms", seed=5, split="held_out")
     assert inherited_sched.arms == reg_arms
     assert all(len(p.arm_order) == 4 for p in inherited_sched.pairs)
+
+
+def test_run_schedule_keyboard_interrupt_writes_marker_event_and_resumes(
+    tmp_path: Path,
+) -> None:
+    """KeyboardInterrupt before record.json writes write-once interrupted.json and allows resume."""
+    exp_home, store, _manifest = _setup_run_with_tasks(tmp_path, run_id="run-kbint")
+    base_cfg = _freeze_run_registration(tmp_path, exp_home, "run-kbint")
+    # Leave harness_version=None so resolve_trial_registration queries adapter.version().
+    run_cfg = ScheduleRunConfig(
+        model=base_cfg.model,
+        model_base_url=base_cfg.model_base_url,
+        wall_time_limit_s=base_cfg.wall_time_limit_s,
+        auto_level=base_cfg.auto_level,
+        harness_version=None,
+        repo_commit=base_cfg.repo_commit,
+        hardware_class=base_cfg.hardware_class,
+    )
+    sched, _ = create_run_schedule(
+        exp_home,
+        "run-kbint",
+        seed=23,
+        split="held_out",
+        retry_rule=RetryRule(max_pair_retries=0),
+    )
+
+    class _InterruptOnSecondVersionAdapter(ScriptedHarnessAdapter):
+        def __init__(self) -> None:
+            self.completed_runs = 0
+            self.post_first_version_calls = 0
+
+            def _run(_inv: HarnessInvocation) -> HarnessResult:
+                self.completed_runs += 1
+                return HarnessResult(status="completed", last_reply="ok")
+
+            super().__init__(_run)
+
+        def version(self) -> str:
+            if self.completed_runs >= 1:
+                self.post_first_version_calls += 1
+                # Call 1 is run_schedule's pre-check (before trial_started); call 2 is inside
+                # run_trial before record.json exists, hitting run_schedule's KeyboardInterrupt.
+                if self.post_first_version_calls == 2:
+                    raise KeyboardInterrupt("simulated ctrl-c before record.json")
+            return "scripted-1.0.0"
+
+    res1 = run_schedule(
+        exp_home,
+        "run-kbint",
+        run_cfg,
+        adapter=_InterruptOnSecondVersionAdapter(),
+    )
+    assert res1.interrupted is True
+    assert res1.stopped_by_max_trials is False
+    assert len(res1.executed_trial_ids) == 2
+
+    interrupted_tid = res1.executed_trial_ids[1]
+    trial_dir = store.trials_dir / interrupted_tid
+    marker_path = trial_dir / "interrupted.json"
+    assert marker_path.is_file()
+    assert not (trial_dir / "record.json").exists()
+    marker_doc = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker_doc["failure_category"] == "interrupted"
+    assert "KeyboardInterrupt" in marker_doc["reason"]
+
+    events = [
+        json.loads(line)
+        for line in store.schedule_events_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    int_events = [e for e in events if e.get("event") == "trial_interrupted"]
+    assert len(int_events) == 1
+    assert int_events[0]["trial_id"] == interrupted_tid
+    assert int_events[0]["marker_path"] == str(marker_path)
+
+    # Resuming with a healthy adapter preserves interrupted.json and completes the other pairs.
+    class _HealthyVersionAdapter(ScriptedHarnessAdapter):
+        def __init__(self) -> None:
+            super().__init__(lambda _inv: HarnessResult(status="completed", last_reply="ok"))
+
+        def version(self) -> str:
+            return "scripted-1.0.0"
+
+    res2 = run_schedule(
+        exp_home,
+        "run-kbint",
+        run_cfg,
+        adapter=_HealthyVersionAdapter(),
+    )
+    assert res2.interrupted is False
+    assert res2.progress.is_complete is True
+    assert res2.progress.interrupted_trials == 1
+    assert res2.progress.completed_trials == len(sched.pairs) * 2 - 1
+    assert interrupted_tid not in res2.executed_trial_ids
+    assert marker_path.is_file()
+
+
+def test_usefulness_cli_human_output_and_malformed_option_validation(tmp_path: Path) -> None:
+    """CLI commands render human-readable non-JSON output and reject malformed options."""
+    exp_home, _store, _manifest = _setup_run_with_tasks(tmp_path, run_id="run-cli-ux")
+    runner = CliRunner()
+
+    # 1. memory-set and verify-memory-set (human-readable stdout)
+    src_home = tmp_path / "src-cli-ux"
+    initialize_home(Config(home=src_home))
+    ms_res = runner.invoke(
+        app,
+        [
+            "--home",
+            str(exp_home),
+            "usefulness",
+            "memory-set",
+            "--source",
+            str(src_home),
+            "--cutoff",
+            "2026-11-01T00:00:00Z",
+            "--last-day",
+            "2026-11-14T23:59:59Z",
+        ],
+    )
+    assert ms_res.exit_code == 0, ms_res.output
+    assert "memory" in ms_res.stdout.lower()
+
+    vms_res = runner.invoke(
+        app,
+        ["--home", str(exp_home), "usefulness", "verify-memory-set"],
+    )
+    assert vms_res.exit_code == 0, vms_res.output
+    assert vms_res.stdout.strip()
+
+    # 2. Freeze registration (for a fake droid script) and test verify-registration + deviations
+    fake_droid = tmp_path / "fake-droid"
+    fake_droid.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "if '--version' in sys.argv:\n"
+        "    print('droid 0.99.0')\n"
+        "    raise SystemExit(0)\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's-cli'}))\n"
+        "print(json.dumps({'type': 'completion', 'finalText': 'ok', 'session_id': 's-cli'}))\n",
+        encoding="utf-8",
+    )
+    fake_droid.chmod(fake_droid.stat().st_mode | stat.S_IXUSR)
+
+    wording = default_tool_wording()
+    reg_arms = ("no_memory", "memory", "raw_event_rag")
+    reg_spec = {
+        "primary_endpoint": {
+            "endpoint": "paired_blind_success_rate_diff",
+            "practical_benefit_threshold": 0.10,
+        },
+        "task_manifest": {
+            "population": "synthetic cli tasks",
+            "inclusion_exclusion_rules": ["include all"],
+            "sampling_seed": 7,
+            "sample_size": 3,
+            "trials_per_task": 1,
+            "strata_rules": {"general": "general", "exact_value": "exact"},
+        },
+        "models": {
+            "models": [
+                {
+                    "model": "local-model",
+                    "reasoning_effort": None,
+                    "model_base_url": "http://127.0.0.1:8080/v1",
+                }
+            ],
+            "harness_settings": {
+                "auto_level": "high",
+                "seed_supported": False,
+                "temperature_supported": False,
+            },
+            "pooling": "single model",
+        },
+        "memory_tools": {
+            "instructions": wording["instructions"],
+            "descriptions": dict(wording["descriptions"]),
+        },
+        "arms": build_arms_section(reg_arms),
+        "calibration_settings": {"recall_limit": 8},
+        "environment_manifest": {
+            "harness": "droid",
+            "harness_version": "droid 0.99.0",
+            "repo_commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            "allowed_base_tools": list(DEFAULT_BASE_TOOLS),
+            "memory_server_name": "agent-memory",
+            "hardware_class": "darwin-arm64",
+            "config_overrides": default_trial_config_overrides("high"),
+        },
+        "limits": {
+            "tokens": None,
+            "wall_time_s": DEFAULT_WALL_TIME_LIMIT_S,
+            "tool_calls": None,
+            "retries": {"max_pair_retries": 0, "retryable_failure_categories": []},
+            "enforced": ["wall_time_s", "retries"],
+        },
+        "invalidation_rule": "blind defect only",
+        "analysis": {
+            "bootstrap_seed": 11,
+            "bootstrap_resamples": 100,
+            "secondary_measures": "secondary",
+            "exploratory_slices": ["exact_value"],
+        },
+        "stopping_rule": {
+            "stop_at": {"kind": "sample_size", "held_out_pairs": 3},
+            "safety_stop_harmful_uses": 3,
+            "sequential_error_control": "none",
+        },
+    }
+    freeze_registration(exp_home, "run-cli-ux", reg_spec)
+
+    vreg_res = runner.invoke(
+        app,
+        ["--home", str(exp_home), "usefulness", "verify-registration", "--run-id", "run-cli-ux"],
+    )
+    assert vreg_res.exit_code == 0, vreg_res.output
+    assert "verified" in vreg_res.stdout
+    assert "sha256=" in vreg_res.stdout
+
+    dev_empty = runner.invoke(
+        app,
+        ["--home", str(exp_home), "usefulness", "deviations", "--run-id", "run-cli-ux"],
+    )
+    assert dev_empty.exit_code == 0, dev_empty.output
+    assert "none recorded" in dev_empty.stdout
+
+    dev_add = runner.invoke(
+        app,
+        [
+            "--home",
+            str(exp_home),
+            "usefulness",
+            "deviate",
+            "--run-id",
+            "run-cli-ux",
+            "--reason",
+            "restarted local server",
+        ],
+    )
+    assert dev_add.exit_code == 0, dev_add.output
+    assert "deviation" in dev_add.stdout
+    assert "restarted local server" in dev_add.stdout
+
+    dev_list = runner.invoke(
+        app,
+        ["--home", str(exp_home), "usefulness", "deviations", "--run-id", "run-cli-ux"],
+    )
+    assert dev_list.exit_code == 0, dev_list.output
+    assert "restarted local server" in dev_list.stdout
+
+    # 3. Malformed CLI options all exit non-zero before mutating schedule.json.
+    bad_invocations = [
+        ["schedule", "--run-id", "run-cli-ux", "--seed", "1", "--task-repeat", "t-h1"],
+        ["schedule", "--run-id", "run-cli-ux", "--seed", "1", "--task-repeat", "=2"],
+        ["schedule", "--run-id", "run-cli-ux", "--seed", "1", "--task-repeat", "t-h1=notint"],
+        ["schedule", "--run-id", "run-cli-ux", "--seed", "1", "--split", "bogus"],
+        ["schedule", "--run-id", "run-cli-ux", "--seed", "1", "--arms", ",,,"],
+        ["schedule", "--run-id", "run-cli-ux", "--seed", "1", "--arms", "only_one"],
+        ["run-schedule", "--run-id", "run-cli-ux", "--harness", "not-a-harness"],
+    ]
+    for bad_args in bad_invocations:
+        bad_res = runner.invoke(app, ["--home", str(exp_home), "usefulness", *bad_args])
+        assert bad_res.exit_code != 0, f"expected non-zero exit for {bad_args}, got 0"
+
+    # 4. Human-readable schedule + schedule-status + run-schedule (--max-trials 1 on calibration).
+    sched_res = runner.invoke(
+        app,
+        [
+            "--home",
+            str(exp_home),
+            "usefulness",
+            "schedule",
+            "--run-id",
+            "run-cli-ux",
+            "--seed",
+            "42",
+            "--split",
+            "calibration",
+            "--arms",
+            "no_memory,memory,raw_event_rag",
+        ],
+    )
+    assert sched_res.exit_code == 0, sched_res.output
+    assert "run         run-cli-ux" in sched_res.stdout
+    assert "arms        no_memory, memory, raw_event_rag" in sched_res.stdout
+    assert "sha256" in sched_res.stdout
+
+    stat_res = runner.invoke(
+        app,
+        ["--home", str(exp_home), "usefulness", "schedule-status", "--run-id", "run-cli-ux"],
+    )
+    assert stat_res.exit_code == 0, stat_res.output
+    assert "trials" in stat_res.stdout
+    assert "pending=3" in stat_res.stdout
+
+    # Run 1 trial on a fresh unregistered calibration run via fake droid to test human run-schedule.
+    cal_root = tmp_path / "cal-cli"
+    cal_root.mkdir()
+    exp_cal, _store_cal, _m_cal = _setup_run_with_tasks(cal_root, run_id="run-cal-cli")
+    create_run_schedule(exp_cal, "run-cal-cli", seed=9, split="calibration")
+    run_res = runner.invoke(
+        app,
+        [
+            "--home",
+            str(exp_cal),
+            "usefulness",
+            "run-schedule",
+            "--run-id",
+            "run-cal-cli",
+            "--model",
+            "local-model",
+            "--model-base-url",
+            "http://127.0.0.1:8080/v1",
+            "--source-home",
+            str(src_home),
+            "--droid-bin",
+            str(fake_droid),
+            "--max-trials",
+            "1",
+        ],
+    )
+    assert run_res.exit_code == 0, run_res.output
+    assert "executed=1" in run_res.stdout
+    assert "stopped_by_max_trials=True" in run_res.stdout

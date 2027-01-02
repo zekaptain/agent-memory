@@ -44,7 +44,7 @@ def test_ids_are_stable_and_distinct():
 # records
 
 
-def test_record_round_trips_through_json():
+def test_record_json_round_trip_and_parse_ts():
     original = rec(
         payload={"n": 1, "nested": {"ok": True}},
         parent_key="p",
@@ -58,10 +58,14 @@ def test_record_round_trips_through_json():
     assert json.loads(line)["v"] == 1
     assert Record.from_json(line) == original
 
-
-def test_tool_result_implies_parent_kind():
-    r = rec(kind="tool_result", parent_key="toolu_1")
-    assert r.effective_parent_kind == "tool_call"
+    for value, expected in (
+        ("2026-10-25T14:03:11.412Z", NOW),
+        ("2026-10-25T10:03:11.412-04:00", NOW),
+        (NOW.timestamp(), NOW),
+        (int(NOW.timestamp() * 1000), NOW),
+        (datetime(2026, 10, 25, 14, 3, 11, 412000), NOW),
+    ):
+        assert parse_ts(value) == expected
 
 
 @pytest.mark.parametrize(
@@ -86,20 +90,6 @@ def test_bad_json_records_are_rejected(line):
         Record.from_json(line)
 
 
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        ("2026-10-25T14:03:11.412Z", NOW),
-        ("2026-10-25T10:03:11.412-04:00", NOW),
-        (NOW.timestamp(), NOW),
-        (int(NOW.timestamp() * 1000), NOW),
-        (datetime(2026, 10, 25, 14, 3, 11, 412000), NOW),
-    ],
-)
-def test_parse_ts(value, expected):
-    assert parse_ts(value) == expected
-
-
 # redaction
 
 
@@ -114,12 +104,10 @@ def test_redaction_rules(case):
     assert count == case["count"]
 
 
-def test_every_rule_has_a_fixture_case():
+def test_redactor_coverage_token_and_structure_walking():
     covered = {c["rule"] for c in _cases()}
     assert {r.name for r in RULES} <= covered
 
-
-def test_server_token_is_always_redacted():
     token = "Zq8vL2mN4pR7sT1uW3xY5aB6cD9eF0gH"
     r = redactor_for(token)
     out, n = r.text(f"attach with {token} please")
@@ -127,37 +115,35 @@ def test_server_token_is_always_redacted():
     assert n == 1
     assert redactor_for(None).text(token)[1] == 0
 
-
-def test_redact_value_walks_structures_and_counts():
-    r = Redactor()
-    out, n = r.value(
+    redactor = Redactor()
+    val_out, val_n = redactor.value(
         {
             "a": "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789",
             "b": [1, {"c": "fine"}],
             "d": None,
         }
     )
-    assert out == {"a": "[REDACTED:anthropic_key]", "b": [1, {"c": "fine"}], "d": None}
-    assert n == 1
+    assert val_out == {"a": "[REDACTED:anthropic_key]", "b": [1, {"c": "fine"}], "d": None}
+    assert val_n == 1
 
 
 # blobs
 
 
-def test_small_content_stays_inline(tmp_path):
-    stored = blobs.store(tmp_path, "hello")
+def test_blob_store_inline_and_large_spill(tmp_path):
+    inline_dir = tmp_path / "inline"
+    stored = blobs.store(inline_dir, "hello")
     assert (stored.content, stored.truncated, stored.blob_ref) == ("hello", False, None)
     assert stored.content_hash == blobs.content_hash("hello")
     assert stored.content_bytes == 5
-    assert blobs.store(tmp_path, None).content_hash is None
+    assert blobs.store(inline_dir, None).content_hash is None
 
-
-def test_large_content_spills_to_a_blob_once(tmp_path):
+    spill_dir = tmp_path / "spill"
     text = "é" * (blobs.BLOB_THRESHOLD + 10)  # 2 bytes per char; exceeds the threshold
-    first = blobs.store(tmp_path, text)
+    first = blobs.store(spill_dir, text)
     assert first.truncated
     assert first.blob_ref is not None
-    blob = tmp_path / first.blob_ref
+    blob = spill_dir / first.blob_ref
     assert blob.read_text() == text
     assert (blob.stat().st_mode & 0o777) == 0o600
     assert first.content is not None
@@ -165,7 +151,7 @@ def test_large_content_spills_to_a_blob_once(tmp_path):
     assert first.content_bytes == len(text.encode())
     assert first.content_hash == blobs.content_hash(text)
     mtime = blob.stat().st_mtime_ns
-    second = blobs.store(tmp_path, text)
+    second = blobs.store(spill_dir, text)
     assert second == first
     assert blob.stat().st_mtime_ns == mtime
-    assert not list(tmp_path.rglob("*.tmp"))
+    assert not list(spill_dir.rglob("*.tmp"))

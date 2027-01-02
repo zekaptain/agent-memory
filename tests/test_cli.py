@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import duckdb
 import pytest
 
+from agent_memory import db
 from agent_memory.cli import main, render_table
 from agent_memory.db import ALL_TABLES
 from agent_memory.smoke import free_port
+from tests.support import seed_migrations_through
 
 
 @dataclass(frozen=True)
@@ -32,7 +36,7 @@ def mem(tmp_path, monkeypatch, capsys) -> Mem:
     return Mem(home=tmp_path / "home", port=free_port(), capsys=capsys)
 
 
-def test_version_and_help(mem):
+def test_cli_help_env_and_pre_init_guards(mem, monkeypatch):
     code, out, _ = mem("--version")
     assert (code, out.strip()) == (0, "nucifraga 0.1.1.post1")
     code, out, _ = mem("--help")
@@ -40,29 +44,27 @@ def test_version_and_help(mem):
     for command in ("init", "migrate", "serve", "sql", "export", "smoke", "context", "recheck"):
         assert command in out
 
+    with monkeypatch.context() as mp:
+        mp.setenv("AGENT_MEMORY_HOST", "example.com")
+        code, out, _ = mem("sql", "--help")
+        assert code == 0
+        assert "--direct" in out
 
-def test_subcommand_help_works_with_a_bad_environment(mem, monkeypatch):
-    monkeypatch.setenv("AGENT_MEMORY_HOST", "example.com")
-    code, out, _ = mem("sql", "--help")
-    assert code == 0
-    assert "--direct" in out
+        code, _, err = mem("init")
+        assert code == 1
+        assert err.startswith("mem: ")
+        assert "not a local address" in err
 
-
-def test_bad_environment_is_reported(mem, monkeypatch):
-    monkeypatch.setenv("AGENT_MEMORY_HOST", "example.com")
-    code, _, err = mem("init")
-    assert code == 1
-    assert err.startswith("mem: ")
-    assert "not a local address" in err
-
-
-def test_write_requires_direct(mem):
     code, _, err = mem("sql", "--write", "SELECT 1")
     assert code == 2
     assert "--direct" in err
 
+    code, _, err = mem("sql", "--direct", "SELECT 1")
+    assert code == 1
+    assert "mem init" in err
 
-def test_init_then_reinit(mem):
+
+def test_init_and_direct_sql_export_lifecycle(mem):
     code, out, _ = mem("init")
     assert code == 0
     assert "created" in out
@@ -72,26 +74,12 @@ def test_init_then_reinit(mem):
     assert "kept existing" in out
     assert "up to date" in out
 
-
-def test_migrate_status(mem):
-    mem("init")
-    code, out, _ = mem("migrate", "--status")
-    assert code == 0
-    assert "0001_init" in out
-    assert "applied" in out
-
-
-def test_direct_sql_as_json(mem):
-    mem("init")
     code, out, _ = mem(
         "sql", "--direct", "--json", "SELECT agent_id FROM agents ORDER BY 1 LIMIT 2"
     )
     assert code == 0
     assert json.loads(out) == [{"agent_id": "admission"}, {"agent_id": "amp"}]
 
-
-def test_direct_sql_is_read_only_by_default(mem):
-    mem("init")
     code, _, err = mem(
         "sql",
         "--direct",
@@ -101,27 +89,15 @@ def test_direct_sql_is_read_only_by_default(mem):
     assert code == 1
     assert "read-only" in err.lower()
 
-
-def test_direct_export(mem):
-    mem("init")
     code, _, _ = mem("export", "--direct")
     assert code == 0
     latest = mem.home / "export" / "latest"
     assert sorted(p.stem for p in latest.iterdir()) == sorted(ALL_TABLES)
     assert not list((mem.home / "export").glob(".tmp-*"))
 
-
-def test_sql_without_server_fails_cleanly(mem):
-    mem("init")
     code, _, err = mem("sql", "SELECT 1")
     assert code == 1
     assert "Is `mem serve` running?" in err
-
-
-def test_commands_before_init_explain_what_to_do(mem):
-    code, _, err = mem("sql", "--direct", "SELECT 1")
-    assert code == 1
-    assert "mem init" in err
 
 
 def test_render_table():
@@ -199,3 +175,87 @@ assert not loaded_mcp, f"unexpected mcp imports: {sorted(loaded_mcp)}"
 """
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_migrate_status_pending_and_changed_checksum(mem, tmp_path, capsys):
+    mem("init")
+    code, out, _ = mem("migrate", "--status")
+    assert code == 0
+    assert "0001_init" in out
+    assert "applied" in out
+
+    code, out, err = mem("migrate")
+    assert (code, err) == (0, "")
+    assert out == "applied: nothing to do\n"
+
+    # A database seeded only through migration 1 applies the remaining real migrations.
+    legacy_home = tmp_path / "legacy-home"
+    legacy_home.mkdir()
+    con = duckdb.connect(str(legacy_home / "memory.duckdb"))
+    try:
+        seed_migrations_through(con, 1)
+    finally:
+        con.close()
+    legacy_mem = Mem(home=legacy_home, port=free_port(), capsys=capsys)
+    code, out, err = legacy_mem("migrate")
+    assert (code, err) == (0, "")
+    assert out.startswith("applied: ")
+    assert "0002_" in out
+    assert "nothing to do" not in out
+    code, out, err = legacy_mem("migrate")
+    assert (code, err) == (0, "")
+    assert out == "applied: nothing to do\n"
+
+    # A migration whose stored checksum disagrees with the current file is flagged by --status.
+    tampered_home = tmp_path / "tampered-home"
+    tampered_home.mkdir()
+    con = duckdb.connect(str(tampered_home / "memory.duckdb"))
+    try:
+        con.execute(db._BOOTSTRAP)
+        con.execute(
+            "INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)",
+            [1, "init", "deadbeef"],
+        )
+    finally:
+        con.close()
+    tampered_mem = Mem(home=tampered_home, port=free_port(), capsys=capsys)
+    code, out, err = tampered_mem("migrate", "--status")
+    assert (code, err) == (0, "")
+    assert "0001_init" in out
+    assert "CHANGED SINCE APPLIED" in out
+
+
+def test_live_cli_sql_export_and_smoke(live_cfg, down_cfg, tmp_path, monkeypatch, capsys):
+    for var in ("AGENT_MEMORY_HOME", "AGENT_MEMORY_HOST", "AGENT_MEMORY_PORT"):
+        monkeypatch.delenv(var, raising=False)
+    live_mem = Mem(home=live_cfg.home, port=live_cfg.port, capsys=capsys)
+    down_mem = Mem(home=down_cfg.home, port=down_cfg.port, capsys=capsys)
+
+    code, out, err = live_mem("sql", "SELECT agent_id FROM agents ORDER BY 1 LIMIT 2")
+    assert (code, err) == (0, "")
+    assert "admission" in out
+    assert "amp" in out
+    assert "(2 rows)" in out
+
+    with monkeypatch.context() as mp:
+        mp.setattr("sys.stdin", io.StringIO("SELECT 42 AS answer"))
+        code, out, err = live_mem("sql", "--json", "-")
+        assert (code, err) == (0, "")
+        assert json.loads(out) == [{"answer": 42}]
+
+    export_out = tmp_path / "live-export"
+    code, out, err = live_mem("export", "--out", str(export_out))
+    assert (code, err) == (0, "")
+    assert "exported " in out
+    latest = export_out / "latest"
+    assert sorted(p.stem for p in latest.iterdir()) == sorted(ALL_TABLES)
+
+    code, out, err = live_mem("smoke", "--live")
+    assert (code, err) == (0, "")
+    assert "PASS" in out
+    assert "FAIL" not in out
+    assert "checks passed" in out
+
+    code, _, err = down_mem("smoke", "--live")
+    assert code == 1
+    assert "Is `mem serve` running?" in err

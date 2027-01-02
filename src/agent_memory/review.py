@@ -8,7 +8,7 @@ import re
 import sys
 import unicodedata
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -641,7 +641,13 @@ class MemoryReviewController:
 
     _STEPS: tuple[ReviewStep, ...] = ("decision", "note", "summary")
 
-    def __init__(self, cfg: Config, items: Sequence[Waiting]) -> None:
+    def __init__(
+        self,
+        cfg: Config,
+        items: Sequence[Waiting],
+        *,
+        tools_factory: Callable[[Config], MemoryTools] = reviewer,
+    ) -> None:
         self.cfg = cfg
         self.todo = list(items)
         self.index = 0
@@ -655,6 +661,7 @@ class MemoryReviewController:
         self.decision: ReviewDecision | Literal[""] = ""
         self.custom_reason = ""
         self.notice = REVIEW_INTRO
+        self._tools_factory = tools_factory
         self._tools: MemoryTools | None = None
         self._session_cache: dict[str, tuple[Any, ...] | None] = {}
         self._item_provenance: str | None = None
@@ -912,7 +919,7 @@ class MemoryReviewController:
             return
 
         if self._tools is None:
-            self._tools = reviewer(self.cfg)
+            self._tools = self._tools_factory(self.cfg)
         try:
             result: dict[str, Any] = self._tools.review(decision, target, self.effective_reason)
         except ToolError as exc:

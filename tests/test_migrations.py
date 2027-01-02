@@ -8,19 +8,16 @@ import pytest
 
 from agent_memory import db
 from agent_memory.db import AgentMemoryError, Migration, available_migrations, initialize_home
+from tests.support import seed_migrations_through
 
 
-def test_package_ships_migration_0001():
-    labels = [m.label for m in available_migrations()]
-    assert labels[0] == "0001_init"
+def test_initial_migrations_and_idempotent_reinit(cfg, con):
+    shipped = available_migrations()
+    assert shipped[0].label == "0001_init"
 
-
-def test_fresh_database_records_applied_migrations(con):
     rows = con.execute("SELECT version, name, checksum FROM schema_migrations").fetchall()
-    assert rows == [(m.version, m.name, m.checksum) for m in available_migrations()]
+    assert rows == [(m.version, m.name, m.checksum) for m in shipped]
 
-
-def test_reinitializing_changes_nothing(cfg):
     token = cfg.token_path.read_text()
     result = initialize_home(cfg)
     assert result.applied == []
@@ -28,29 +25,34 @@ def test_reinitializing_changes_nothing(cfg):
     assert cfg.token_path.read_text() == token
 
 
-def test_edited_migration_is_refused(con, monkeypatch):
-    edited = [Migration(m.version, m.name, m.sql + "\n-- edited\n") for m in available_migrations()]
-    monkeypatch.setattr(db, "available_migrations", lambda: edited)
-    with pytest.raises(AgentMemoryError, match="changed after it was applied"):
-        db.migrate(con)
+def test_edited_and_unknown_applied_migrations_are_refused(con):
+    with duckdb.connect(":memory:") as fresh:
+        fresh.execute(db._BOOTSTRAP)
+        fresh.execute(
+            "INSERT INTO schema_migrations (version, name, checksum) VALUES (1, 'init', 'deadbeef')"
+        )
+        with pytest.raises(AgentMemoryError, match="changed after it was applied"):
+            db.migrate(fresh)
 
-
-def test_unknown_applied_migration_is_refused(con, monkeypatch):
-    monkeypatch.setattr(db, "available_migrations", lambda: [])
+    con.execute(
+        "INSERT INTO schema_migrations (version, name, checksum) VALUES (9999, 'future', ?)",
+        ["0" * 64],
+    )
     with pytest.raises(AgentMemoryError, match="does not know about"):
         db.migrate(con)
 
 
-def test_failed_migration_leaves_no_trace(con, monkeypatch):
+def test_migration_atomicity_and_append_only_guards_after_alter(con):
+    shipped = available_migrations()
+    next_version = max(m.version for m in shipped) + 1
+
     broken = Migration(
-        max(m.version for m in available_migrations()) + 1,
+        next_version,
         "broken",
         "CREATE TABLE half_done (x INTEGER);\nSELECT error('boom');\n",
     )
-    shipped = available_migrations()
-    monkeypatch.setattr(db, "available_migrations", lambda: [*shipped, broken])
     with pytest.raises(duckdb.Error, match="boom"):
-        db.migrate(con)
+        db.migrate(con, migrations=[*shipped, broken])
     assert (
         con.execute(
             "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'half_done'"
@@ -61,17 +63,13 @@ def test_failed_migration_leaves_no_trace(con, monkeypatch):
         m.version for m in shipped
     ]
 
-
-def test_new_migration_applies_and_guards_survive_alter(con, monkeypatch):
     extra = Migration(
-        max(m.version for m in available_migrations()) + 1,
+        next_version,
         "extra",
         "ALTER TABLE events ADD COLUMN extra VARCHAR;\n",
     )
-    shipped = available_migrations()
-    monkeypatch.setattr(db, "available_migrations", lambda: [*shipped, extra])
-    assert db.migrate(con) == [extra]
-    assert db.migrate(con) == []
+    assert db.migrate(con, migrations=[*shipped, extra]) == [extra]
+    assert db.migrate(con, migrations=[*shipped, extra]) == []
     con.execute(
         "INSERT INTO sessions (session_id, agent_id, capture_completeness, started_at) "
         "VALUES (uuidv7(), 'human', 'full', now())"
@@ -105,33 +103,55 @@ def legacy_memory(con, *, supersedes=None, trust="agent", day=0):
     return mid
 
 
-def test_legacy_reconstruction_keeps_evidence_and_never_revives(legacy):
-    old = legacy_memory(legacy)
-    new = legacy_memory(legacy, supersedes=old, day=1)
+def test_legacy_replacement_reconstruction_trusted_and_explicit_approval(legacy):
+    trusted_old = legacy_memory(legacy)
+    trusted_new = legacy_memory(legacy, supersedes=trusted_old, day=1)
     legacy.execute(
         "INSERT INTO memory_actions(action_id, memory_id, action, actor, created_at) "
         "VALUES (?, ?, 'retire', 'test', ?)",
-        [str(uuid4()), new, datetime(2025, 1, 3, tzinfo=UTC)],
+        [str(uuid4()), trusted_new, datetime(2025, 1, 3, tzinfo=UTC)],
     )
+
+    approved_old = legacy_memory(legacy)
+    approved_new = legacy_memory(legacy, supersedes=approved_old, trust="tool", day=1)
+    approval = str(uuid4())
+    legacy.execute(
+        "INSERT INTO memory_actions(action_id, memory_id, action, actor, created_at) "
+        "VALUES (?, ?, 'approve', 'test', ?)",
+        [approval, approved_new, datetime(2025, 1, 3, tzinfo=UTC)],
+    )
+
     db.migrate(legacy)
-    assert legacy.execute(
-        "SELECT predecessor_id::VARCHAR, successor_id::VARCHAR, method FROM memory_replacements"
-    ).fetchall() == [(old, new, "legacy_trusted_at_creation")]
+    replacements = {
+        (pred, succ): (ev_id, method)
+        for pred, succ, ev_id, method in legacy.execute(
+            "SELECT predecessor_id::VARCHAR, successor_id::VARCHAR, "
+            "evidence_action_id::VARCHAR, method FROM memory_replacements"
+        ).fetchall()
+    }
+    assert set(replacements) == {(trusted_old, trusted_new), (approved_old, approved_new)}
+    assert replacements[(trusted_old, trusted_new)][1] == "legacy_trusted_at_creation"
+    assert replacements[(approved_old, approved_new)] == (approval, "legacy_explicit_approval")
     statuses = dict(
         legacy.execute("SELECT memory_id::VARCHAR, status FROM memory_status").fetchall()
     )
-    assert statuses == {old: "superseded", new: "retired"}
-    assert (
-        legacy.execute("SELECT count(*) FROM memory_actions WHERE action = 'approve'").fetchone()[0]
-        == 0
-    )
-    assert (
-        legacy.execute(
+    assert statuses == {
+        trusted_old: "superseded",
+        trusted_new: "retired",
+        approved_old: "superseded",
+        approved_new: "active",
+    }
+    assert legacy.execute(
+        "SELECT action_id::VARCHAR FROM memory_actions WHERE action = 'approve'"
+    ).fetchall() == [(approval,)]
+    evidence_ids = {
+        row[0]
+        for row in legacy.execute(
             "SELECT json_extract_string(metadata::JSON, '$.legacy_evidence.memory_id') "
             "FROM memory_actions WHERE action = 'propose_correction'"
-        ).fetchone()[0]
-        == new
-    )
+        ).fetchall()
+    }
+    assert evidence_ids == {trusted_new, approved_new}
     assert db.migrate(legacy) == []
 
 
@@ -148,21 +168,6 @@ def test_ambiguous_legacy_migration_blocks_before_new_schema(legacy):
         == 0
     )
     assert legacy.execute("SELECT count(*) FROM memories").fetchone()[0] == 2
-
-
-def test_explicit_legacy_approval_is_named_in_acceptance(legacy):
-    old = legacy_memory(legacy)
-    new = legacy_memory(legacy, supersedes=old, trust="tool", day=1)
-    approval = str(uuid4())
-    legacy.execute(
-        "INSERT INTO memory_actions(action_id, memory_id, action, actor, created_at) "
-        "VALUES (?, ?, 'approve', 'test', ?)",
-        [approval, new, datetime(2025, 1, 3, tzinfo=UTC)],
-    )
-    db.migrate(legacy)
-    assert legacy.execute(
-        "SELECT evidence_action_id::VARCHAR, method FROM memory_replacements"
-    ).fetchall() == [(approval, "legacy_explicit_approval")]
 
 
 # The index over memories
@@ -188,24 +193,19 @@ def _memory(con, content):
     )
 
 
-def test_rebuilt_index_finds_numbers_in_memories_old_and_new(monkeypatch):
+def test_rebuilt_index_finds_numbers_in_memories_old_and_new():
     shipped = available_migrations()
     rebuild = next(m for m in shipped if m.name == "recall_digits")
     with duckdb.connect(":memory:") as con:
         con.execute("LOAD fts")
-        monkeypatch.setattr(
-            db, "available_migrations", lambda: [m for m in shipped if m.version < rebuild.version]
-        )
-        db.migrate(con)
+        seed_migrations_through(con, rebuild.version - 1)
         _memory(con, "Migration 0008 gives a session its start")
         _memory(con, "The legacy checksum is sha1")
         assert _found(con, "0008") == []
         assert _found(con, "sha256") == ["The legacy checksum is sha1"]
 
-        monkeypatch.setattr(
-            db, "available_migrations", lambda: [m for m in shipped if m.version <= rebuild.version]
-        )
-        assert db.migrate(con) == [rebuild]
+        applied = db.migrate(con)
+        assert rebuild in applied
         assert _found(con, "0008") == ["Migration 0008 gives a session its start"]
         assert _found(con, "sha256") == []
         assert _found(con, "session") == ["Migration 0008 gives a session its start"]

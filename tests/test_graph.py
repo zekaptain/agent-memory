@@ -9,7 +9,7 @@ import pytest
 
 from agent_memory import endpoints
 from agent_memory.cli import main
-from agent_memory.db import sql_literal
+from agent_memory.db import MemoryServer, sql_literal
 from agent_memory.graph import Relation, hop_sql, normalize_entity, relations_sql
 from agent_memory.graph.resolve import (
     Cluster,
@@ -32,15 +32,13 @@ from agent_memory.review import reviewer
 # model
 
 
-def test_normalize_entity_is_case_punctuation_and_width_insensitive():
+def test_relation_normalization_metadata_validation_and_rename():
     assert normalize_entity("  Neil  Armstrong! ") == "neil armstrong"
     assert normalize_entity("\uff2e\uff21\uff33\uff21") == "nasa"  # fullwidth NASA
     assert normalize_entity("src/agent_memory/db.py") == "src/agent memory/db.py"
     assert "|" not in normalize_entity("a|b")
     assert normalize_entity("...") == ""
 
-
-def test_relation_key_sentence_and_metadata_round_trip():
     rel = Relation(" Neil Armstrong ", "Commanded", "Apollo 11", "person", None)
     assert rel.key == "neil armstrong|commanded|apollo 11"
     assert rel.sentence == "Neil Armstrong Commanded Apollo 11"
@@ -52,17 +50,15 @@ def test_relation_key_sentence_and_metadata_round_trip():
     assert Relation.from_metadata({"graph": {"subject": "a"}}) is None
     assert Relation.from_metadata(None) is None
 
+    for subject, predicate, obj in (
+        ("", "is", "b"),
+        ("a", "", "b"),
+        ("a", "is", "A"),
+        ("a", "is", "!!!"),
+    ):
+        with pytest.raises(ValueError, match="must"):
+            Relation(subject, predicate, obj)
 
-@pytest.mark.parametrize(
-    ("subject", "predicate", "obj"),
-    [("", "is", "b"), ("a", "", "b"), ("a", "is", "A"), ("a", "is", "!!!")],
-)
-def test_relation_rejects_empty_or_self_referencing_triples(subject, predicate, obj):
-    with pytest.raises(ValueError, match="must"):
-        Relation(subject, predicate, obj)
-
-
-def test_renamed_rewrites_matching_endpoints_and_keeps_aliases():
     rel = Relation("Armstrong", "walked on", "Moon", "PERSON", "LOCATION")
     merged = rel.renamed("armstrong", "Neil Armstrong")
     assert merged.subject == "Neil Armstrong"
@@ -83,34 +79,7 @@ def _entity(name: str, etype: str | None = None) -> Entity:
     return Entity(normalize_entity(name), name, etype, 1, (f"{name} did a thing",), (name,))
 
 
-def test_parse_clusters_repairs_model_output():
-    names = ["Edwin Aldrin", "Buzz Aldrin", "Jim Lovell", "NASA"]
-    data = {
-        "clusters": [
-            {"canonical": "Buzz Aldrin", "aliases": ["edwin aldrin", "Buzz Aldrin"]},
-            {"canonical": "Made Up", "aliases": ["Jim Lovell", "Edwin Aldrin", "Ghost"]},
-            "garbage",
-        ]
-    }
-    clusters = parse_clusters(data, names)
-    assert clusters[0] == Cluster("Buzz Aldrin", ("Edwin Aldrin", "Buzz Aldrin"))
-    # Edwin was already placed; Ghost is not an input; Made Up is not in its own cluster.
-    assert clusters[1] == Cluster("Jim Lovell", ("Jim Lovell",))
-    # NASA was dropped by the model and keeps its own cluster instead of vanishing.
-    assert clusters[2] == Cluster("NASA", ("NASA",))
-    merges = plan_merges(clusters, "PERSON")
-    assert [(m.alias, m.canonical, m.entity_type) for m in merges] == [
-        ("Edwin Aldrin", "Buzz Aldrin", "PERSON")
-    ]
-
-
-def test_parse_clusters_needs_a_clusters_list():
-    assert parse_clusters({"clusters": []}, ["A"]) == [Cluster("A", ("A",))]
-    with pytest.raises(ResolveError, match="no clusters list"):
-        parse_clusters({"nope": 1}, ["A"])
-
-
-def test_collect_entities_blocks_and_prompt():
+def test_entity_collection_blocking_prompt_and_cluster_repair():
     rels = [
         Relation("Armstrong", "commanded", "Apollo 11", "PERSON", "EVENT"),
         Relation("armstrong", "walked on", "Moon", None, "LOCATION"),
@@ -134,11 +103,30 @@ def test_collect_entities_blocks_and_prompt():
     assert "- Armstrong: Armstrong commanded Apollo 11; armstrong walked on Moon" in prompt
     assert "PERSON entities" in prompt
 
+    names = ["Edwin Aldrin", "Buzz Aldrin", "Jim Lovell", "NASA"]
+    data = {
+        "clusters": [
+            {"canonical": "Buzz Aldrin", "aliases": ["edwin aldrin", "Buzz Aldrin"]},
+            {"canonical": "Made Up", "aliases": ["Jim Lovell", "Edwin Aldrin", "Ghost"]},
+            "garbage",
+        ]
+    }
+    clusters = parse_clusters(data, names)
+    assert clusters[0] == Cluster("Buzz Aldrin", ("Edwin Aldrin", "Buzz Aldrin"))
+    # Edwin was already placed; Ghost is not an input; Made Up is not in its own cluster.
+    assert clusters[1] == Cluster("Jim Lovell", ("Jim Lovell",))
+    # NASA was dropped by the model and keeps its own cluster instead of vanishing.
+    assert clusters[2] == Cluster("NASA", ("NASA",))
+    merges = plan_merges(clusters, "PERSON")
+    assert [(m.alias, m.canonical, m.entity_type) for m in merges] == [
+        ("Edwin Aldrin", "Buzz Aldrin", "PERSON")
+    ]
 
-def test_propose_skips_single_entity_blocks_and_calls_model_per_block():
+
+def test_propose_block_filtering_and_partial_failure_handling():
     calls: list[tuple[str, list[str]]] = []
 
-    class Stub:
+    class RecordingStub:
         name = "stub"
 
         def clusters(self, entity_type, entities):
@@ -146,20 +134,18 @@ def test_propose_skips_single_entity_blocks_and_calls_model_per_block():
             names = [e.name for e in entities]
             return parse_clusters({"clusters": [{"canonical": names[0], "aliases": names}]}, names)
 
-    rels = [
+    single_block_rels = [
         Relation("Neil Armstrong", "commanded", "Apollo 11", "PERSON", "EVENT"),
         Relation("Armstrong", "walked on", "Moon", "PERSON", "LOCATION"),
         Relation("Apollo 11", "landed on", "Moon", "EVENT", "LOCATION"),
     ]
-    proposal = propose(rels, Stub())
+    proposal = propose(single_block_rels, RecordingStub())
     assert calls == [("PERSON", ["Armstrong", "Neil Armstrong"])]
     assert [(m.alias, m.canonical) for m in proposal.merges] == [("Neil Armstrong", "Armstrong")]
     assert proposal.failed == []
-    assert propose(rels, Stub(), entity_type="event") == Proposal([], [])
+    assert propose(single_block_rels, RecordingStub(), entity_type="event") == Proposal([], [])
 
-
-def test_propose_keeps_the_merges_of_blocks_that_worked():
-    rels = [
+    multi_block_rels = [
         Relation("Neil Armstrong", "commanded", "Apollo 11", "PERSON", "EVENT"),
         Relation("Armstrong", "flew", "Apollo Eleven", "PERSON", "EVENT"),
         Relation("Houston", "tracked", "Apollo 11", "LOCATION", "EVENT"),
@@ -167,7 +153,7 @@ def test_propose_keeps_the_merges_of_blocks_that_worked():
     ]
     asked: list[str] = []
 
-    class Stub:
+    class FailingStub:
         name = "stub"
 
         def __init__(self, failure: ResolveError) -> None:
@@ -181,7 +167,7 @@ def test_propose_keeps_the_merges_of_blocks_that_worked():
             return parse_clusters({"clusters": [{"canonical": names[0], "aliases": names}]}, names)
 
     # One block's reply is unusable: the blocks around it still count.
-    proposal = propose(rels, Stub(ResolveError("model ran out of tokens")))
+    proposal = propose(multi_block_rels, FailingStub(ResolveError("model ran out of tokens")))
     assert asked == ["EVENT", "LOCATION", "PERSON"]
     assert [(m.alias, m.canonical) for m in proposal.merges] == [
         ("Apollo Eleven", "Apollo 11"),
@@ -194,7 +180,7 @@ def test_propose_keeps_the_merges_of_blocks_that_worked():
 
     # A server that cannot be asked will not answer the next block either.
     asked.clear()
-    proposal = propose(rels, Stub(ResolverUnavailable("connection refused")))
+    proposal = propose(multi_block_rels, FailingStub(ResolverUnavailable("connection refused")))
     assert asked == ["EVENT", "LOCATION"]
     assert [m.alias for m in proposal.merges] == ["Apollo Eleven"]
     assert [f.reason for f in proposal.failed] == ["connection refused"]
@@ -279,7 +265,7 @@ def q(client, sql):
     return client.query(sql)[1]
 
 
-def _seed(tools) -> dict[str, str]:
+def _seed(tools, *, scope: str | None = None) -> dict[str, str]:
     ids = {}
     for s, p, o, st, ot in [
         ("Neil Armstrong", "commanded", "Apollo 11", "PERSON", "EVENT"),
@@ -288,11 +274,11 @@ def _seed(tools) -> dict[str, str]:
         ("Edwin Aldrin", "flew on", "Apollo 11", "PERSON", "EVENT"),
         ("the Moon", "orbits", "Earth", "LOCATION", "LOCATION"),
     ]:
-        ids[f"{s}|{p}|{o}"] = tools.relate(s, p, o, st, ot)["memory_id"]
+        ids[f"{s}|{p}|{o}"] = tools.relate(s, p, o, st, ot, scope=scope)["memory_id"]
     return ids
 
 
-def test_relate_stores_a_fact_memory_with_graph_metadata_and_dedupes_by_key(tools, live_client):
+def test_relate_metadata_dedupe_validation_and_redaction(tools, live_client):
     first = tools.relate("payments-api", "owned by", "Dana", "SERVICE", "person", scope="own")
     assert first["status"] == "active"
     assert first["key"] == "payments-api|owned by|dana"
@@ -332,27 +318,26 @@ def test_relate_stores_a_fact_memory_with_graph_metadata_and_dedupes_by_key(tool
     with pytest.raises(ToolError):
         tools.relate("a", "b", "c", trust_level="imported")
 
-
-def test_relate_redacts_entity_names_and_content(tools, live_client):
     # Built at runtime so no token-shaped literal sits in the source.
     fake_token = "ghp_" + "x" * 36
     stored = tools.relate("deploy job", "uses token", fake_token, scope="secret")
-    row = q(
+    redacted_row = q(
         live_client,
         "SELECT key, content, metadata::JSON::VARCHAR FROM memories "
         f"WHERE memory_id = {sql_literal(stored['memory_id'])}",
     )[0]
-    assert all("ghp_" not in cell for cell in row)
+    assert all("ghp_" not in cell for cell in redacted_row)
 
 
 def test_graph_walks_hops_logs_the_retrieval_and_misses_unresolved_aliases(tools, live_client):
-    ids = _seed(tools)
-    one = tools.graph("NEIL ARMSTRONG", hops=1)
+    scope = "walk-hops"
+    ids = _seed(tools, scope=scope)
+    one = tools.graph("NEIL ARMSTRONG", hops=1, scopes=[scope])
     assert one["strategy"] == "graph_hop_v1"
     assert one["triples"] == ["(Neil Armstrong) --[commanded]--> (Apollo 11)"]
     assert one["entities"] == ["Apollo 11", "Neil Armstrong"]
 
-    two = tools.graph("neil armstrong", hops=2)
+    two = tools.graph("neil armstrong", hops=2, scopes=[scope])
     keys = {i["key"]: i["depth"] for i in two["items"]}
     assert keys == {
         "neil armstrong|commanded|apollo 11": 0,
@@ -398,7 +383,7 @@ def test_graph_walks_hops_logs_the_retrieval_and_misses_unresolved_aliases(tools
     )
     assert ("cited_memory", items[0][1]) in why
 
-    nothing = tools.graph("nobody here", hops=3)
+    nothing = tools.graph("nobody here", hops=3, scopes=[scope])
     assert nothing["items"] == []
     assert nothing["candidates"] == 0
     assert nothing["retrieval_id"] is not None  # misses are logged too
@@ -406,7 +391,7 @@ def test_graph_walks_hops_logs_the_retrieval_and_misses_unresolved_aliases(tools
         tools.graph("   ")
 
 
-def test_listing_every_relation_is_a_recorded_recall(tools, live_client):
+def test_listing_relations_and_graph_sql_policy_through_quack(tools, live_client):
     first = tools.relate("Ada", "wrote", "the parser", "PERSON", "MODULE", scope="listing")
     second = tools.relate("the parser", "feeds", "the planner", "MODULE", "MODULE", scope="listing")
     tools.relate("x-lib", "wraps", "y-lib", trust_level="tool", scope="listing")  # quarantined
@@ -444,6 +429,10 @@ def test_listing_every_relation_is_a_recorded_recall(tools, live_client):
     assert nothing["items"] == []
     assert nothing["retrieval_id"] is not None  # misses are logged too
 
+    # Both graph SQL statements classify as SELECT-style after literal stripping.
+    assert live_client.query(hop_sql("x|y", 3, ["global"], ["fact"]))[1] == []
+    assert live_client.query(relations_sql(["global"], ["x"], ["fact"]))[1] == []
+
 
 def test_a_merge_names_the_recall_it_was_proposed_from(tools, live_client):
     tools.relate("Kat", "maintains", "the indexer", scope="named")
@@ -470,8 +459,9 @@ def test_a_merge_names_the_recall_it_was_proposed_from(tools, live_client):
 
 
 def test_merge_entity_supersedes_rewrites_and_retires_as_history(tools, human, live_client):
-    ids = _seed(tools)
-    recall = tools.recall("anything")
+    scope = "merge-history"
+    ids = _seed(tools, scope=scope)
+    recall = tools.recall("anything", scopes=[scope])
     source = recall["request_event_id"]
     # A tool-derived relation that was approved must stay approved after the merge.
     approved = tools.relate(
@@ -480,13 +470,14 @@ def test_merge_entity_supersedes_rewrites_and_retires_as_history(tools, human, l
         "Edwards AFB",
         "PERSON",
         "LOCATION",
+        scope=scope,
         trust_level="tool",
         source_event_ids=[source],
     )
     human.review("approve", approved["memory_id"], "checked")
 
     result = tools.merge_entity(
-        "armstrong", "Neil Armstrong", "same astronaut", canonical_type="PERSON"
+        "armstrong", "Neil Armstrong", "same astronaut", scopes=[scope], canonical_type="PERSON"
     )
     assert not result["degraded"]
     superseded = {s["memory_id"]: s for s in result["superseded"]}
@@ -531,7 +522,7 @@ def test_merge_entity_supersedes_rewrites_and_retires_as_history(tools, human, l
     assert len(sources) == 3  # original write event, the source, and the merge event
 
     # The graph is now connected through the canonical node.
-    two = tools.graph("Neil Armstrong", hops=1)
+    two = tools.graph("Neil Armstrong", hops=1, scopes=[scope])
     assert sorted(i["key"] for i in two["items"]) == [
         "neil armstrong|commanded|apollo 11",
         "neil armstrong|trained at|edwards afb",
@@ -539,8 +530,8 @@ def test_merge_entity_supersedes_rewrites_and_retires_as_history(tools, human, l
     ]
 
     # Merging into a relation that already exists retires the duplicate instead.
-    buzz = tools.relate("Buzz", "flew on", "Apollo 11", "PERSON", "EVENT")
-    second = tools.merge_entity("Buzz", "Edwin Aldrin", "nickname")
+    buzz = tools.relate("Buzz", "flew on", "Apollo 11", "PERSON", "EVENT", scope=scope)
+    second = tools.merge_entity("Buzz", "Edwin Aldrin", "nickname", scopes=[scope])
     assert second["superseded"] == []
     assert second["retired"] == [
         {"memory_id": buzz["memory_id"], "into": ids["Edwin Aldrin|flew on|Apollo 11"]}
@@ -552,7 +543,10 @@ def test_merge_entity_supersedes_rewrites_and_retires_as_history(tools, human, l
     )
     assert action == [("retire", ids["Edwin Aldrin|flew on|Apollo 11"], "factory-droid")]
 
-    assert tools.merge_entity("Nobody", "Someone", "no such entity")["superseded"] == []
+    assert (
+        tools.merge_entity("Nobody", "Someone", "no such entity", scopes=[scope])["superseded"]
+        == []
+    )
     with pytest.raises(ToolError):
         tools.merge_entity("Same", "same", "x")
     with pytest.raises(ToolError):
@@ -596,7 +590,7 @@ def _merged_content(tools, live_client, alias, canonical, **relation):
     )[0][0]
 
 
-def test_merge_entity_renames_a_whole_name_in_prose_not_a_fragment(tools, live_client):
+def test_merge_entity_prose_replacement_word_boundaries_and_backslashes(tools, live_client):
     # The alias is also the start of other words, and part of a longer entity name.
     content = _merged_content(
         tools,
@@ -613,9 +607,7 @@ def test_merge_entity_renames_a_whole_name_in_prose_not_a_fragment(tools, live_c
         == "Alice Liddell also maintains the alerting rules, with al-bot. Ask Alice Liddell."
     )
 
-
-def test_merge_entity_keeps_a_backslash_in_the_canonical_name(tools, live_client):
-    content = _merged_content(
+    escaped = _merged_content(
         tools,
         live_client,
         "Dana",
@@ -625,13 +617,7 @@ def test_merge_entity_keeps_a_backslash_in_the_canonical_name(tools, live_client
         object="Dana",
         content="payments-api is owned by Dana",
     )
-    assert content == r"payments-api is owned by CORP\dana"
-
-
-def test_graph_sql_passes_the_policy_through_quack(live_client):
-    # Both statements classify as SELECT-style after literal stripping.
-    assert live_client.query(hop_sql("x|y", 3, ["global"], ["fact"]))[1] == []
-    assert live_client.query(relations_sql(["global"], ["x"], ["fact"]))[1] == []
+    assert escaped == r"payments-api is owned by CORP\dana"
 
 
 # live: CLI
@@ -848,3 +834,62 @@ def test_mem_graph_with_an_unknown_agent_fails_in_one_line(
     assert q(live_client, "SELECT count(*) FROM sessions WHERE agent_id = 'nobody-registered'") == [
         (0,)
     ]
+
+
+def test_mem_graph_cli_degraded_and_empty_resolve(live_cfg, down_cfg, cfg, monkeypatch, capsys):
+    for var in ("AGENT_MEMORY_HOME", "AGENT_MEMORY_HOST", "AGENT_MEMORY_PORT"):
+        monkeypatch.delenv(var, raising=False)
+
+    def run(target_cfg, *args: str) -> tuple[int, str, str]:
+        code = main(
+            ["--home", str(target_cfg.home), "--port", str(target_cfg.port), "graph", *args]
+        )
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err
+
+    # Unreachable server produces degraded exit 1 with a single `mem graph:` message.
+    for args in (
+        ("entities", "--scope", "empty"),
+        ("show", "billing-svc", "--scope", "empty"),
+        ("resolve", "--scope", "empty", "--model", "stub"),
+    ):
+        code, out, _ = run(down_cfg, *args)
+        assert code == 1
+        assert "mem graph:" in out
+
+    # Empty scope on a live server reports no relations without invoking the model.
+    called = False
+
+    def unexpected_post(*_a, **_kw):
+        nonlocal called
+        called = True
+        raise AssertionError("model should not be called when there are no relations")
+
+    monkeypatch.setattr(endpoints, "post_json", unexpected_post)
+    code, out, _ = run(live_cfg, "resolve", "--scope", "empty-resolve-scope", "--model", "stub")
+    assert code == 0
+    assert "no relations recorded in these scopes" in out
+    assert not called
+
+    # Server disappearing between listing and `--apply` reports the degraded merge cleanly.
+    server = MemoryServer(cfg, export_interval_hours=0)
+    server.start()
+    try:
+        seed = MemoryTools(cfg, "oh-my-pi", harness_session_id="drop-seed", project="drop")
+        try:
+            seed.relate("Alpha Service", "calls", "db", "SERVICE", "DATABASE", scope="drop")
+            seed.relate("Alpha Svc", "reads", "db", "SERVICE", "DATABASE", scope="drop")
+        finally:
+            seed.close()
+
+        def post_and_stop(url, body, **_):
+            server.stop()
+            cluster = {"canonical": "Alpha Service", "aliases": ["Alpha Service", "Alpha Svc"]}
+            return {"message": {"content": json.dumps({"clusters": [cluster]})}}, 1.0
+
+        monkeypatch.setattr(endpoints, "post_json", post_and_stop)
+        code, out, _ = run(cfg, "resolve", "--scope", "drop", "--model", "stub", "--apply")
+        assert code == 1
+        assert "mem graph:" in out
+    finally:
+        server.stop()

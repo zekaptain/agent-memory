@@ -12,8 +12,8 @@ import pytest
 
 from agent_memory import endpoints
 from agent_memory.judge import pipeline, report
+from agent_memory.judge.backends.jev import DEFAULT_MODEL as JEV_DEFAULT_MODEL
 from agent_memory.judge.backends.llm import ollama_judge
-from agent_memory.judge.backends.rules import RulesBackend
 from agent_memory.judge.drafter import Draft
 from agent_memory.judge.label_controller import Action, LabelController
 from agent_memory.judge.label_frontend import PlainFrontend
@@ -125,23 +125,21 @@ def test_true_claims_do_not_justify_an_unsupported_rule(monkeypatch, support, cu
         assert verdict["reasons"] == ["rule_supported: unanswered"]
 
 
-def test_absent_gate_never_writes_even_with_zero_threshold_and_band():
-    probabilities = dict.fromkeys(WRITE_GATES, 0.99)
-    probabilities.pop("rule_supported")
-    result = derive_action(probabilities, {"rule_supported": 0.0, "band": 0.0})
-    assert result.action == "discard"
-    assert result.reasons == ["rule_supported: no answer"]
-    for version in ("questions_v2", "questions_v3"):
-        assert derive_action(probabilities, gates=write_gates(version)).action == "write_lesson"
-
-
 def draft_eval(rows):
     return report.evaluate_drafts("rules", "ollama:m", rows, DEFAULT_THRESHOLDS, WRITE_GATES)
 
 
-def test_valuable_turn_with_bad_draft_is_not_a_correct_write(tmp_path):
-    store = synthetic_run(tmp_path, n=4)
-    _, scored = report.load_scored(store)
+def test_v4_admission_gates_scoring_and_unknown_denominators(tmp_path):
+    probabilities = dict.fromkeys(WRITE_GATES, 0.99)
+    probabilities.pop("rule_supported")
+    absent = derive_action(probabilities, {"rule_supported": 0.0, "band": 0.0})
+    assert absent.action == "discard"
+    assert absent.reasons == ["rule_supported: no answer"]
+    for version in ("questions_v2", "questions_v3"):
+        assert derive_action(probabilities, gates=write_gates(version)).action == "write_lesson"
+
+    bad_store = synthetic_run(tmp_path / "bad-draft", n=4)
+    _, scored = report.load_scored(bad_store)
     row = list(scored["rules"].values())[3]
     assert row.label["worth_remembering"] is True
     row.draft["store_exact"] = False
@@ -160,6 +158,33 @@ def test_valuable_turn_with_bad_draft_is_not_a_correct_write(tmp_path):
     row.label["worth_remembering"] = False
     row.draft["store_exact"] = True
     assert draft_eval([row]).write_precision == 1.0  # The labels have distinct subjects.
+
+    unknown_store = synthetic_run(tmp_path / "unknowns", n=4)
+    _, unknown_scored = report.load_scored(unknown_store)
+    rows = list(unknown_scored["rules"].values())
+    for r in rows:
+        r.draft["store_exact"] = None
+    rows[0].draft["store_exact"] = True  # Discard: a missed approved draft.
+    rows[1].draft["store_exact"] = False  # Write: an explicitly bad draft.
+    unknown_result = draft_eval(rows)
+    assert unknown_result.write_precision == 0.0
+    assert unknown_result.miss_rate == 1.0
+    assert unknown_result.admission_scored == 2
+    assert unknown_result.writes_scored == 1
+    assert unknown_result.unscored == 2
+
+    denom_store = synthetic_run(tmp_path / "denominators", n=2)
+    labels = {r["item_id"]: r for r in denom_store.read_jsonl(denom_store.labels_path)}
+    for label in labels.values():
+        entry = label["drafts"]["ollama:m"]
+        entry["rule_supported"] = entry["store_exact"] = entry["faithful"] = None
+    text = "\n".join(
+        report.drafter_notes(
+            labels, denom_store.drafts_by_item(), questions_version=QUESTIONS_VERSION
+        )
+    )
+    assert text.count("n/a (0 scored)") == 3
+    assert "unknown" not in text
 
 
 @pytest.mark.parametrize("missing", ["absent", "null", "unknown", "hash", "current_draft"])
@@ -194,23 +219,7 @@ def test_missing_or_stale_admission_is_unscored_not_correct_or_negative(tmp_path
     assert "admission scored | writes scored | unscored" in text
 
 
-def test_precision_and_misses_exclude_unknowns_but_costs_do_not(tmp_path):
-    store = synthetic_run(tmp_path, n=4)
-    _, scored = report.load_scored(store)
-    rows = list(scored["rules"].values())
-    for row in rows:
-        row.draft["store_exact"] = None
-    rows[0].draft["store_exact"] = True  # Discard: a missed approved draft.
-    rows[1].draft["store_exact"] = False  # Write: an explicitly bad draft.
-    result = draft_eval(rows)
-    assert result.write_precision == 0.0
-    assert result.miss_rate == 1.0
-    assert result.admission_scored == 2
-    assert result.writes_scored == 1
-    assert result.unscored == 2
-
-
-def test_rule_thresholds_fit_calibration_only_and_remain_frozen(tmp_path, monkeypatch):
+def test_rule_thresholds_fit_calibration_only_and_remain_frozen(tmp_path):
     store = synthetic_run(tmp_path)
     labels = store.read_jsonl(store.labels_path)
     verdicts = store.read_jsonl(store.verdicts_path("rules"))
@@ -232,16 +241,15 @@ def test_rule_thresholds_fit_calibration_only_and_remain_frozen(tmp_path, monkey
     report.build_report(store, freeze=True)
     frozen_bytes = store.run_json.read_bytes()
     assert store.read_run()["frozen"]["backends"]["rules"]["thresholds"]["rule_supported"] == 0.65
+    # Flip both calibration and held-out labels so refitting would move rule_supported off 0.65.
+    labels[0]["drafts"]["ollama:m"]["rule_supported"] = True
+    labels[1]["drafts"]["ollama:m"]["rule_supported"] = False
+    labels[2]["drafts"]["ollama:m"]["rule_supported"] = False
+    labels[2]["drafts"]["ollama:m"].pop("unknown", None)
     for label in labels[12:]:
         label["drafts"]["ollama:m"]["rule_supported"] = True
         label["drafts"]["ollama:m"]["store_exact"] = None
     store.write_jsonl(store.labels_path, labels)
-
-    def never(*args, **kwargs):
-        pytest.fail("frozen report must not refit")
-
-    monkeypatch.setattr(report, "best_threshold", never)
-    monkeypatch.setattr(report, "choose_gate", never)
     text = report.build_report(store)
     assert "Held-out split (8 items)" in text
     assert "rule_supported ≥ 0.65" in text
@@ -250,32 +258,58 @@ def test_rule_thresholds_fit_calibration_only_and_remain_frozen(tmp_path, monkey
 
 def test_multi_draft_costs_include_rule_question_and_charge_the_turn_once(tmp_path, monkeypatch):
     store = synthetic_run(tmp_path, n=1)
-    store.verdicts_path("rules").unlink()
     item = store.read_jsonl(store.items_path)[0]
     drafts = [structured_draft(item["item_id"], drafter=name).to_dict() for name in ("a", "b")]
     store.write_jsonl(store.drafts_path, drafts)
-    real = RulesBackend.decide
+    monkeypatch.setenv(endpoints.REMOTE_ENV, "1")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    backend_name = f"jev:{JEV_DEFAULT_MODEL}"
 
-    def paid(self, inp, questions):
-        return {
-            key: replace(a, latency_ms=10.0, cost_usd=0.01)
-            for key, a in real(self, inp, questions).items()
-        }
+    def post(url, body, **kwargs):
+        questions = body["questions"]
+        answers: dict[str, dict[str, object]] = {}
+        for qid, spec in questions.items():
+            if spec["type"] == "noul":
+                answers[qid] = {"type": "noul", "noul": 0.9}
+            elif spec["type"] == "score":
+                answers[qid] = {
+                    "type": "score",
+                    "probabilities": {"0": 0.1, "1": 0.8, "2": 0.1},
+                    "score": 1.0,
+                }
+            else:
+                options = list(spec["criteria"])
+                first = "none" if "none" in options else options[0]
+                rest = 0.1 / max(1, len(options) - 1)
+                answers[qid] = {
+                    "type": "choice",
+                    "probabilities": {o: (0.9 if o == first else rest) for o in options},
+                }
+        return (
+            {
+                "model": JEV_DEFAULT_MODEL,
+                "answers": answers,
+                "usage": {"cost": 0.01 * len(questions)},
+            },
+            10.0 * len(questions),
+        )
 
-    monkeypatch.setattr(RulesBackend, "decide", paid)
-    pipeline.decide_items(store.cfg, store.run_id, ["rules"], store=store, record_events=False)
-    rows = store.read_jsonl(store.verdicts_path("rules"))
+    monkeypatch.setattr(endpoints, "post_json", post)
+    pipeline.decide_items(store.cfg, store.run_id, ["jev"], store=store, record_events=False)
+    rows = store.read_jsonl(store.verdicts_path(backend_name))
     assert len(rows) == 2
     assert [r["stage_a_reused"] for r in rows] == [False, True]
     a_cost = len(TURN_QUESTIONS) * 0.01
     b_cost = 6 * 0.01  # One grounded/faithful pair plus four whole-draft questions.
     assert sum(r["cost_usd"] for r in rows) == pytest.approx(a_cost + 2 * b_cost)
-    assert all(r["answers"]["rule_supported"]["cost_usd"] == 0.01 for r in rows)
+    assert all(r["answers"]["rule_supported"]["cost_usd"] == pytest.approx(0.01) for r in rows)
     assert all(r["answers"]["grounded"]["cost_usd"] == 0.0 for r in rows)
     scored = {(r["item_id"], r["drafter"]): report.Scored(item, {}, Verdict(r)) for r in rows}
     unique = list(report.per_item(scored).values())
-    a = report.evaluate_turns("rules", unique, DEFAULT_THRESHOLDS, category_on_failed=True)
-    b = draft_eval(list(scored.values()))
+    a = report.evaluate_turns(backend_name, unique, DEFAULT_THRESHOLDS, category_on_failed=True)
+    b = report.evaluate_drafts(
+        backend_name, "a", list(scored.values()), DEFAULT_THRESHOLDS, WRITE_GATES
+    )
     assert a.total_cost_usd == pytest.approx(a_cost + 2 * b_cost)
     assert b.total_cost_usd == pytest.approx(2 * b_cost)
     assert b.admission_scored == 0
@@ -432,7 +466,7 @@ def test_a_correction_away_from_unclear_is_kept_in_the_history(tmp_path):
     assert len(back["history"]) == 2
 
 
-def test_unknown_label_hash_invalidation_and_mid_label_draft_change(tmp_path):
+def test_draft_hash_invalidation_reasks_exact_and_comparison_and_blocks_mid_label_change(tmp_path):
     store = synthetic_run(tmp_path, n=1)
     rows = store.read_jsonl(store.drafts_path)
     views = order_drafts(rows[0]["item_id"], rows, 1)
@@ -454,32 +488,19 @@ def test_unknown_label_hash_invalidation_and_mid_label_draft_change(tmp_path):
         controller.apply(Action("answer", "save"))
     assert store.labels_path.read_bytes() == before
 
-
-def test_drafter_unknown_ratings_have_independent_denominators(tmp_path):
-    store = synthetic_run(tmp_path, n=2)
-    labels = {r["item_id"]: r for r in store.read_jsonl(store.labels_path)}
-    for label in labels.values():
-        entry = label["drafts"]["ollama:m"]
-        entry["rule_supported"] = entry["store_exact"] = entry["faithful"] = None
-    text = "\n".join(
-        report.drafter_notes(labels, store.drafts_by_item(), questions_version=QUESTIONS_VERSION)
-    )
-    assert text.count("n/a (0 scored)") == 3
-    assert "unknown" not in text
-
-
-@pytest.mark.parametrize("change", ["text", "added", "removed"])
-def test_hash_backfill_reasks_comparison_instead_of_reendorsing_old_preference(change):
-    rows = [{"item_id": "i", "drafter": name, "lesson": name.upper()} for name in ("a", "b", "c")]
-    views = order_drafts("i", rows, 1)
-    label = assemble({"preferred": "same", "A.store_exact": "y"}, views, False)
-    assert raw_answers(label, views)["preferred"] == "same"
-    if change == "text":
-        rows[0]["lesson"] = "A different exact rule."
-    elif change == "added":
-        rows.append({"item_id": "i", "drafter": "d", "lesson": "D"})
-    else:
-        rows.pop()
-    current = order_drafts("i", rows, 1)
-    assert "preferred" not in raw_answers(label, current)
-    assert "preferred" in missing_steps(label, current, False)
+    for change in ("text", "added", "removed"):
+        comp_rows = [
+            {"item_id": "i", "drafter": name, "lesson": name.upper()} for name in ("a", "b", "c")
+        ]
+        comp_views = order_drafts("i", comp_rows, 1)
+        comp_label = assemble({"preferred": "same", "A.store_exact": "y"}, comp_views, False)
+        assert raw_answers(comp_label, comp_views)["preferred"] == "same"
+        if change == "text":
+            comp_rows[0]["lesson"] = "A different exact rule."
+        elif change == "added":
+            comp_rows.append({"item_id": "i", "drafter": "d", "lesson": "D"})
+        else:
+            comp_rows.pop()
+        current = order_drafts("i", comp_rows, 1)
+        assert "preferred" not in raw_answers(comp_label, current)
+        assert "preferred" in missing_steps(comp_label, current, False)

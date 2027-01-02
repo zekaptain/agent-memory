@@ -11,7 +11,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any, TextIO, TypedDict
+from typing import Any, Protocol, TextIO, TypedDict
 
 from .adapters.base import project_of
 from .adapters.droid import _NEW_SESSION as DROID_NEW_SESSION
@@ -534,6 +534,19 @@ def _error_response(req_id: Any, code: str, message: str) -> dict[str, Any]:
     return {"id": req_id, "ok": False, "error": {"code": code, "message": message}}
 
 
+class _ToolsFactory(Protocol):
+    def __call__(
+        self,
+        cfg: Config,
+        agent_id: str,
+        *,
+        harness_session_id: str | None = None,
+        project: str | None = None,
+        cwd: str | None = None,
+        observed: Observed = ...,
+    ) -> MemoryTools: ...
+
+
 class BridgeServer:
     """Stateful NDJSON request handler with an LRU cache of MemoryTools instances."""
 
@@ -545,11 +558,13 @@ class BridgeServer:
         cache_size: int = DEFAULT_CACHE_SIZE,
         stderr: TextIO | None = None,
         extractor: ExtractionQueue | None = None,
+        tools_factory: _ToolsFactory = MemoryTools,
     ) -> None:
         self.cfg = cfg
         self.agent_id = resolve_bridge_agent(agent_id)
         self.cache_size = max(1, cache_size)
         self._stderr = stderr
+        self._tools_factory = tools_factory
         self._cache: OrderedDict[tuple[str, str | None, str | None], MemoryTools] = OrderedDict()
         self._extractor = extractor or ExtractionQueue(cfg, self.agent_id, stderr=stderr)
 
@@ -572,7 +587,7 @@ class BridgeServer:
             _, evicted = self._cache.popitem(last=False)
             with contextlib.suppress(Exception):
                 evicted.close()
-        tools = MemoryTools(
+        tools = self._tools_factory(
             self.cfg,
             self.agent_id,
             harness_session_id=harness_session_id,

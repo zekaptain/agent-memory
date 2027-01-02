@@ -9,13 +9,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import pytest
 from rich.console import Console
 
 from agent_memory import endpoints
 from agent_memory.admission import run
 from agent_memory.admission.review import ReviewController
-from agent_memory.admission.store import AdmissionStore, write_jsonl
 from agent_memory.admission.yield_audit import (
     YIELD_AUDIT_VERSION,
     classify_missing_value_kind,
@@ -23,12 +23,13 @@ from agent_memory.admission.yield_audit import (
     render_yield_audit,
     yield_audit,
 )
+from agent_memory.capture import blobs
 from agent_memory.capture.pipeline import make_redactor
 from agent_memory.capture.record import Record, SessionInfo
 from agent_memory.capture.writer import Writer
 from agent_memory.cli import main
+from agent_memory.config import Config
 from agent_memory.db import MemoryClient, MemoryServer, open_direct
-from agent_memory.judge.backends.base import answer_from_probabilities
 from agent_memory.judge.drafter import Draft
 from agent_memory.judge.label_controller import Action
 from agent_memory.judge.lesson import Claim, Lesson
@@ -46,9 +47,11 @@ from agent_memory.judge.projection import (
     diagnose_projection,
     diagnose_projection_text,
 )
-from agent_memory.judge.questions import DEFAULT_THRESHOLDS
+from agent_memory.judge.store import RunStore
 from agent_memory.judge.triggers import Candidate
 from agent_memory.lifecycle import HUMAN_AGENT, LifecyclePlan, stable_id
+from tests.support import insert_rows, seed_migrations_through
+from tests.test_admission import fit_synthetic_approver, judge_reply_for_prompt
 
 
 def _candidate(
@@ -381,17 +384,7 @@ def test_end_to_end_yield_audit_clipping_exact_values_reasons_and_no_leaks(
     server = MemoryServer(cfg, export_interval_hours=0)
     server.start()
     try:
-        store = AdmissionStore(cfg)
-        store.write_approver(
-            {
-                "version": "synthetic-v1",
-                "backend": "llm:synthetic",
-                "embedder": "ollama:synthetic",
-                "thresholds": dict(DEFAULT_THRESHOLDS),
-                "metrics": {"held_out": {"precision": 1.0, "scored_writes": 20}},
-            }
-        )
-        write_jsonl(store.examples_path, [])
+        fit_synthetic_approver(cfg)
         _capture_synthetic_turns(cfg)
 
         lessons_by_marker = {
@@ -437,56 +430,27 @@ def test_end_to_end_yield_audit_clipping_exact_values_reasons_and_no_leaks(
             ),
         }
 
-        class TimedDrafter:
-            def draft(self, item_id: str, state: str) -> Draft:
-                lesson = next(v for k, v in lessons_by_marker.items() if k in state)
-                return Draft.from_lesson(
-                    item_id,
-                    lesson,
-                    drafter="ollama:synthetic",
-                    model_snapshot="test",
-                    latency_ms=2500.0,
-                )
+        def post_http(
+            url: str, body: dict[str, Any], **kwargs: Any
+        ) -> tuple[dict[str, Any], float]:
+            if url.endswith("/api/embed"):
+                return {"embeddings": [[1.0, 0.0, 0.0]]}, 1.0
+            system = body["messages"][0]["content"]
+            prompt = body["messages"][1]["content"]
+            if "You write one lesson" in system:
+                lesson = next(v for k, v in lessons_by_marker.items() if k in prompt)
+                content: dict[str, Any] = {
+                    "lesson": {
+                        "rule": lesson.rule,
+                        "kind": lesson.kind,
+                        "claims": [claim.model_dump(mode="json") for claim in lesson.claims],
+                    }
+                }
+            else:
+                content = judge_reply_for_prompt(prompt, pass_gates=True)
+            return {"message": {"content": json.dumps(content)}, "model": "synthetic"}, 2500.0
 
-        class TimedBackend:
-            name = "llm:synthetic"
-            local = True
-
-            def decide(self, inp, questions):
-                per_q = 2500.0 / max(1, len(questions))
-                answers = {}
-                for q in questions:
-                    selected = (
-                        "none"
-                        if q.id in ("enforced", "category")
-                        else "1"
-                        if q.type == "score"
-                        else "yes"
-                    )
-                    probs = {o: 0.01 for o in q.options()}
-                    probs[selected] = 0.99
-                    answers[q.id] = answer_from_probabilities(
-                        q, probs, method="synthetic", model_snapshot="test", latency_ms=per_q
-                    )
-                return answers
-
-        monkeypatch.setattr(run, "make_drafter", lambda spec: TimedDrafter())
-        monkeypatch.setattr(run, "make_backend", lambda spec: TimedBackend())
-        monkeypatch.setattr(run.approver, "validate_examples", lambda m, ex: ex)
-        monkeypatch.setattr(
-            endpoints, "post_json", lambda url, body: ({"embeddings": [[1.0, 0.0]]}, 1.0)
-        )
-        monkeypatch.setattr(
-            run.approver,
-            "score",
-            lambda *args: {
-                "action": "write",
-                "score": 0.95,
-                "reasons": ["synthetic"],
-                "neighbor_vote": 1.0,
-                "max_similarity": 1.0,
-            },
-        )
+        monkeypatch.setattr(endpoints, "post_json", post_http)
 
         result = run.run_day(cfg, day="2026-11-10", drafter="ollama:synthetic")
         assert result["processed"] == 8
@@ -1001,9 +965,8 @@ def test_standalone_judge_run_no_ledger_and_cli_option_guards(cfg, tmp_path, cap
 
 
 def test_fetch_captured_candidates_supports_summary_and_legacy_sessions_tables(
-    live_cfg, live_client, monkeypatch
+    live_cfg, live_client, tmp_path
 ):
-    from agent_memory.admission import yield_audit as ya
     from agent_memory.capture.pipeline import deliver
 
     t0 = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
@@ -1096,17 +1059,406 @@ def test_fetch_captured_candidates_supports_summary_and_legacy_sessions_tables(
     ]
     assert deliver(live_cfg, records).written is not None
 
-    summary_candidates, summary_events = ya._fetch_captured_candidates(live_cfg, live_client.query)
-    assert summary_events >= len(records)
-    # oh-my-pi human prompt "interrupted" becomes a T0 candidate; Droid's "interrupted" is harness.
-    assert [(c.agent_id, c.stratum, c.outcome_reason) for c in summary_candidates] == [
-        ("oh-my-pi", "T0", "stop"),
-    ]
+    # Summary table path (migration 0009+): oh-my-pi "interrupted" yields 1 candidate; Droid 0.
+    summary_report = yield_audit(live_cfg)
+    summary_base = summary_report["yield_and_cost"]["zero_llm_capture_baseline"]
+    assert summary_base["captured_turns"] == 1
+    assert summary_base["captured_events"] == len(records)
+    assert summary_report["projection_clipping"]["total_turns"] == 1
 
-    # Legacy table path (before migration 0009): uses events_sql(sessions_table="sessions").
-    monkeypatch.setattr(ya, "_has_summary_migration", lambda _q: False)
-    legacy_candidates, legacy_events = ya._fetch_captured_candidates(live_cfg, live_client.query)
-    assert legacy_events == summary_events
-    assert [(c.agent_id, c.stratum, c.outcome_reason) for c in legacy_candidates] == [
-        ("oh-my-pi", "T0", "stop"),
-    ]
+    # Legacy table path: a real pre-0009 database seeded via migrations 1..8 only.
+    legacy_cfg = Config(home=tmp_path / "legacy-yield")
+    legacy_cfg.home.mkdir(mode=0o700)
+    legacy_cfg.blob_dir.mkdir(mode=0o700)
+    _, sess_rows = live_client.query(
+        "SELECT session_id::VARCHAR, agent_id, harness_session_id, model, scope, project, "
+        "started_at, capture_completeness, metadata::JSON::VARCHAR "
+        "FROM sessions WHERE harness_session_id IN ('yield-omp-1', 'yield-droid-1')"
+    )
+    _, ev_rows = live_client.query(
+        "SELECT e.event_id::VARCHAR, e.session_id::VARCHAR, e.ts, e.seq, e.kind, e.role, "
+        "e.content, e.payload::JSON::VARCHAR, e.parent_event_id::VARCHAR, "
+        "e.truncated, e.blob_ref "
+        "FROM events e JOIN sessions s USING (session_id) "
+        "WHERE s.harness_session_id IN ('yield-omp-1', 'yield-droid-1') ORDER BY e.ts, e.seq"
+    )
+    con = duckdb.connect(str(legacy_cfg.db_path))
+    try:
+        seed_migrations_through(con, 8)
+        assert con.execute("SELECT max(version) FROM schema_migrations").fetchone() == (8,)
+        insert_rows(
+            con,
+            {
+                "sessions": [
+                    {
+                        "session_id": r[0],
+                        "agent_id": r[1],
+                        "harness_session_id": r[2],
+                        "model": r[3],
+                        "scope": r[4],
+                        "project": r[5],
+                        "started_at": r[6],
+                        "capture_completeness": r[7],
+                        "metadata": json.loads(r[8]) if r[8] is not None else None,
+                    }
+                    for r in sess_rows
+                ],
+                "events": [
+                    {
+                        "event_id": r[0],
+                        "session_id": r[1],
+                        "ts": r[2],
+                        "seq": r[3],
+                        "kind": r[4],
+                        "role": r[5],
+                        "content": r[6],
+                        "payload": json.loads(r[7]) if r[7] is not None else None,
+                        "parent_event_id": r[8],
+                        "truncated": r[9],
+                        "blob_ref": r[10],
+                    }
+                    for r in ev_rows
+                ],
+            },
+        )
+    finally:
+        con.close()
+
+    legacy_report = yield_audit(legacy_cfg, direct=True)
+    legacy_base = legacy_report["yield_and_cost"]["zero_llm_capture_baseline"]
+    assert legacy_base["captured_turns"] == 1
+    assert legacy_base["captured_events"] == len(records)
+    assert legacy_report["projection_clipping"]["total_turns"] == 1
+
+
+def test_yield_audit_auto_mode_duplicates_declined_discards_unclear_near_limit_and_no_ledger(
+    cfg, monkeypatch
+):
+    server = MemoryServer(cfg, export_interval_hours=0)
+    server.start()
+    try:
+        fit_synthetic_approver(cfg, auto_eligible=True)
+        assert (
+            main(["--home", str(cfg.home), "--port", str(cfg.port), "admit", "enable", "--auto"])
+            == 0
+        )
+
+        base = datetime(2026, 11, 12, 12, 0, 0, tzinfo=UTC)
+        records: list[Record] = []
+        seq = 0
+
+        def add_turn(session: str, user_text: str, asst_text: str) -> None:
+            nonlocal seq
+            for kind, content in (
+                ("user_msg", user_text),
+                ("assistant_msg", asst_text),
+                ("outcome", "completed"),
+            ):
+                seq += 1
+                records.append(
+                    Record(
+                        agent_id="factory-droid",
+                        harness_session_id=session,
+                        kind=kind,
+                        source_key=f"{session}-{seq}-{kind}",
+                        content=content,
+                        ts=base + timedelta(seconds=seq),
+                        seq=seq,
+                        session=SessionInfo(project="auto-yield", started_at=base),
+                    )
+                )
+
+        # 1. Duplicate pair (same rule drafted twice -> 1 unique memory + 1 duplicate confirmation).
+        add_turn("d1", "DUP_ONE setup", "Use port 9494.")
+        add_turn("d2", "DUP_TWO setup", "Use port 9494.")
+        # 2. Declined draft ({"lesson": null}).
+        add_turn("dec", "DECLINED_TURN routine", "Everything succeeded.")
+        # 3. Judge-discarded turn.
+        add_turn("disc", "DISCARD_TURN low quality", "Minor edit.")
+        # 4. Near-limit (>=270 chars) rule that will be retired in human review.
+        add_turn("long", "LONG_RULE_TURN check", "Port 9494 confirmed.")
+        # 5. Clipped turn with exact-value failure that human approves.
+        add_turn("clip_app", "CLIP_APPROVE_TURN " + ("u" * (USER_CHARS + 40)), "Uses port 9494.")
+        # 6. Unclear human review (leaves ledger active/auto-approved or quarantined).
+        add_turn("unc", "UNCLEAR_TURN check", "Port 9494 noted.")
+        # 7. Unreviewed review-band/low-similarity turn (stays quarantined even in auto mode).
+        add_turn("quar", "QUAR_TURN check", "Port 9494 noted.")
+
+        with MemoryClient.from_config(cfg) as client:
+            Writer(client, cfg.blob_dir, make_redactor(cfg)).write(records)
+
+        long_rule = (
+            "Always verify port 9494 and confirm every local service constraint carefully before "
+            "starting any migration or running background database maintenance because repeated "
+            "retries against an unmigrated database leave partial state and require manual "
+            "intervention across sessions."
+        )
+        assert len(long_rule) >= 270
+        dup_rule = "Use port 9494 for the local memory daemon."
+        clip_fail_rule = "Connect via port 8888 when checking the local memory daemon."
+        unclear_rule = "Prefer explicit port 9494 checks before starting jobs."
+        quar_rule = "Keep port 9494 dedicated to local Quack traffic."
+
+        def post_http(
+            url: str, body: dict[str, Any], **kwargs: Any
+        ) -> tuple[dict[str, Any], float]:
+            if url.endswith("/api/embed"):
+                emb = [0.0, 0.0, 1.0] if quar_rule in body["input"] else [1.0, 0.0, 0.0]
+                return {"embeddings": [emb]}, 1.0
+            system = body["messages"][0]["content"]
+            prompt = body["messages"][1]["content"]
+            if "You write one lesson" in system:
+                if "DECLINED_TURN" in prompt:
+                    content: dict[str, Any] = {"lesson": None}
+                elif "DUP_ONE" in prompt or "DUP_TWO" in prompt:
+                    content = {
+                        "lesson": {
+                            "rule": dup_rule,
+                            "kind": "environment",
+                            "claims": [{"text": "Port 9494 is used.", "cited": [2]}],
+                        }
+                    }
+                elif "DISCARD_TURN" in prompt:
+                    content = {
+                        "lesson": {
+                            "rule": "Discardable trivial note.",
+                            "kind": "process",
+                            "claims": [{"text": "Minor edit.", "cited": [2]}],
+                        }
+                    }
+                elif "LONG_RULE_TURN" in prompt:
+                    content = {
+                        "lesson": {
+                            "rule": long_rule,
+                            "kind": "process",
+                            "claims": [{"text": "Port 9494 confirmed.", "cited": [2]}],
+                        }
+                    }
+                elif "CLIP_APPROVE_TURN" in prompt:
+                    content = {
+                        "lesson": {
+                            "rule": clip_fail_rule,
+                            "kind": "environment",
+                            "claims": [{"text": "Uses port 9494.", "cited": [2]}],
+                        }
+                    }
+                elif "UNCLEAR_TURN" in prompt:
+                    content = {
+                        "lesson": {
+                            "rule": unclear_rule,
+                            "kind": "environment",
+                            "claims": [{"text": "Port 9494 noted.", "cited": [2]}],
+                        }
+                    }
+                elif "QUAR_TURN" in prompt:
+                    content = {
+                        "lesson": {
+                            "rule": quar_rule,
+                            "kind": "environment",
+                            "claims": [{"text": "Port 9494 noted.", "cited": [2]}],
+                        }
+                    }
+                else:
+                    raise AssertionError(f"unexpected prompt: {prompt!r}")
+            else:
+                pass_gates = "DISCARD_TURN" not in prompt
+                content = judge_reply_for_prompt(prompt, pass_gates=pass_gates)
+            return {"message": {"content": json.dumps(content)}, "model": "synthetic"}, 100.0
+
+        monkeypatch.setattr(endpoints, "post_json", post_http)
+        res = run.run_day(cfg, day="2026-11-12", drafter="ollama:synthetic")
+        assert res["processed"] == 8
+        assert res["mode"] == "auto"
+
+        # Review 3 items: approve clipped exact-value-failing item, retire >=270-char item,
+        # mark one unclear, and leave the duplicate auto-approved + quarantined item unreviewed.
+        decisions = {
+            "port 8888": ("y", ""),
+            "manual intervention across sessions": ("n", "Too verbose and single-sentence cramped"),
+            "explicit port 9494 checks": ("u", ""),
+        }
+        controller = ReviewController(cfg, "2026-11-12", discards=0)
+        while not controller.done:
+            lesson_text = controller.screen().drafts[0].lesson
+            matched = next((v for k, v in decisions.items() if k in lesson_text), None)
+            if matched is None:
+                controller.apply(Action("skip"))
+                continue
+            choice, note = matched
+            controller.apply(Action("answer", choice))
+            if note:
+                controller.apply(Action("note", note))
+            controller.apply(Action("answer", "continue"))
+            controller.apply(Action("answer", "save"))
+
+        ledger_report = yield_audit(cfg, day="2026-11-12")
+        noleg_report = yield_audit(cfg, day="2026-11-12", no_ledger=True)
+
+        for rep in (ledger_report, noleg_report):
+            assert rep["exact_values"]["declined"] == 1
+            mem = rep["yield_and_cost"]["memories"]
+            assert mem["duplicate_confirmations"] == 1
+            assert mem["discarded_turns"] == 2  # declined + judge discard
+            assert mem["admitted_unique"] == 5
+            assert mem["approved_active"] == 3  # dup_rule (auto), clip_fail (y), unclear (auto)
+            assert mem["retired"] == 1  # long_rule (n)
+            assert mem["quarantined"] == 1  # quar_rule (review action -> not auto-approved)
+
+            hr = rep["human_review"]
+            assert hr["approved"] == 1
+            assert hr["retired_or_rejected"] == 1
+            assert hr["unclear"] == 1
+            corr = hr["structural_correlates"]
+            assert corr["approved_with_exact_value_failure"] == {
+                "count": 1,
+                "total": 1,
+                "fraction": 1.0,
+            }
+            assert corr["approved_on_clipped_turn"] == {
+                "count": 1,
+                "total": 1,
+                "fraction": 1.0,
+            }
+            assert corr["retired_near_rule_char_limit"] == {
+                "count": 1,
+                "total": 1,
+                "fraction": 1.0,
+            }
+
+        assert ledger_report["yield_and_cost"]["memories"]["status_source"] == "ledger"
+        assert noleg_report["yield_and_cost"]["memories"]["status_source"] == "run_files"
+    finally:
+        server.stop()
+
+
+def test_yield_audit_run_dir_resolves_ledger_event_ids_and_blobs(cfg, tmp_path):
+    # Create a turn with BOTH a blob-backed user_msg and a blob-backed tool_result (>16 KiB).
+    server = MemoryServer(cfg, export_interval_hours=0)
+    server.start()
+    try:
+        base = datetime(2026, 11, 13, 10, 0, 0, tzinfo=UTC)
+        big_user = "BLOB_USER_PREFIX " + ("u" * (blobs.BLOB_THRESHOLD + 256))
+        big_result = ("o" * (blobs.BLOB_THRESHOLD + 256)) + " BLOB_TOKEN_9876"
+        records = [
+            Record(
+                agent_id="factory-droid",
+                harness_session_id="blob-sess",
+                kind="user_msg",
+                source_key="u1",
+                content=big_user,
+                ts=base,
+                seq=1,
+                session=SessionInfo(project="blob-proj", started_at=base),
+            ),
+            Record(
+                agent_id="factory-droid",
+                harness_session_id="blob-sess",
+                kind="tool_call",
+                source_key="tc1",
+                content="inspect",
+                payload={"tool_name": "Execute"},
+                ts=base + timedelta(seconds=1),
+                seq=2,
+                session=SessionInfo(project="blob-proj", started_at=base),
+            ),
+            Record(
+                agent_id="factory-droid",
+                harness_session_id="blob-sess",
+                kind="tool_result",
+                source_key="tr1",
+                parent_key="tc1",
+                content=big_result,
+                payload={"is_error": False},
+                ts=base + timedelta(seconds=2),
+                seq=3,
+                session=SessionInfo(project="blob-proj", started_at=base),
+            ),
+            Record(
+                agent_id="factory-droid",
+                harness_session_id="blob-sess",
+                kind="assistant_msg",
+                source_key="a1",
+                content="Inspected output.",
+                ts=base + timedelta(seconds=3),
+                seq=4,
+                session=SessionInfo(project="blob-proj", started_at=base),
+            ),
+            Record(
+                agent_id="factory-droid",
+                harness_session_id="blob-sess",
+                kind="outcome",
+                source_key="o1",
+                content="completed",
+                ts=base + timedelta(seconds=4),
+                seq=5,
+                session=SessionInfo(project="blob-proj", started_at=base),
+            ),
+        ]
+        with MemoryClient.from_config(cfg) as client:
+            Writer(client, cfg.blob_dir, make_redactor(cfg)).write(records)
+            _, ev_rows = client.query(
+                "SELECT event_id::VARCHAR, session_id::VARCHAR, kind, truncated, blob_ref "
+                "FROM events ORDER BY seq"
+            )
+    finally:
+        server.stop()
+
+    event_ids = [str(r[0]) for r in ev_rows]
+    session_id = str(ev_rows[0][1])
+    by_kind = {str(r[2]): (bool(r[3]), r[4]) for r in ev_rows}
+    assert by_kind["user_msg"][0] is True
+    assert by_kind["user_msg"][1] is not None
+    assert by_kind["tool_result"][0] is True
+    assert by_kind["tool_result"][1] is not None
+
+    # Build a standalone --run judge directory whose item_id does NOT match the ledger candidate's
+    # deterministic item_id, forcing yield_audit to resolve raw events + blobs via item event_ids.
+    exp = RunStore(Config(home=tmp_path / "ext-home"), "ext-blob-run")
+    exp.create({"questions_version": "questions_v4"})
+    ext_iid = "external-run-item-blob-1"
+    exp.write_jsonl(
+        exp.items_path,
+        [
+            {
+                "item_id": ext_iid,
+                "session_id": session_id,
+                "project": "blob-proj",
+                "turn_event_id": event_ids[0],
+                "event_ids": event_ids,
+                "outcome_reason": "completed",
+                "flags": ["T0"],
+                "stratum": "T0",
+            }
+        ],
+    )
+    exp.write_projection(
+        ext_iid,
+        "Coding-agent turn. tool_calls=1 tool_errors=0\n"
+        "[1] REQUEST (human): BLOB_USER_PREFIX uuuu…\n"
+        "[2] TOOL CALL Execute: inspect\n"
+        "[3] TOOL RESULT (ok): oooo…\n"
+        "[4] ASSISTANT (final): Inspected output.\n",
+    )
+    draft = Draft.from_lesson(
+        ext_iid,
+        Lesson(
+            rule="Check BLOB_TOKEN_9876 in the inspect output.",
+            kind="tool_quirk",
+            claims=[Claim(text="Tool result held the token.", cited=(3,))],
+        ),
+        drafter="ollama:m",
+        model_snapshot="m",
+        latency_ms=500.0,
+    ).to_dict()
+    exp.write_jsonl(exp.drafts_path, [draft])
+
+    report = yield_audit(cfg, run_dir=exp.root, direct=True)
+    ev = report["exact_values"]
+    assert ev["failed"] == 1
+    assert ev["missing_values_total"] == 1
+    # BLOB_TOKEN_9876 was past the 16 KiB blob threshold in tool_result, so only blob lookup
+    # via the missing_run_items event_ids path can classify it as clipped_from_raw_turn.
+    assert ev["missing_value_origin"]["clipped_from_raw_turn"] == 1
+    assert ev["missing_value_origin"]["absent_from_raw_turn"] == 0
+    assert ev["clipping_correlation"]["failed_by_bound"]["user_chars"] == 1
+    assert ev["clipping_correlation"]["failed_by_bound"]["ok_result_chars"] == 1

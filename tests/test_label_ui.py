@@ -28,6 +28,7 @@ from agent_memory.judge.label_questions import GUIDE, display_safe
 from agent_memory.judge.labeling import SLOTS, missing_steps, order_drafts
 from agent_memory.judge.report import build_report
 from agent_memory.judge.store import JudgeError
+from tests.support import Terminal
 from tests.test_judge import structured_draft, synthetic_run
 
 
@@ -161,17 +162,39 @@ def test_back_comparison_highlights_and_branch_cleanup(tmp_path):
     assert row["preferred"] == controller.drafts[0].drafter
 
 
-@pytest.mark.parametrize("value", ["q", "b", "p", "s", "?", "[bold]note [/dim]"])
-def test_notes_are_literal(tmp_path, value):
-    controller = LabelController(fresh(tmp_path, 1, two=False))
+def test_notes_are_literal_and_tabs_never_reach_a_screen(tmp_path):
+    for idx, value in enumerate(("q", "b", "p", "s", "?", "[bold]note [/dim]")):
+        controller = LabelController(fresh(tmp_path / f"literal-{idx}", 1, two=False))
+        to_summary(controller)
+        controller.apply(Action("back"))
+        controller.apply(Action("note", value))
+        assert controller.screen().selected == "continue"
+        answer(controller, "continue")
+        answer(controller, "save")
+        row = controller.store.read_jsonl(controller.store.labels_path)[0]
+        assert row["note"] == value
+
+    store = fresh(tmp_path / "tab", 1, two=False)
+    controller = LabelController(store)
     to_summary(controller)
     controller.apply(Action("back"))
-    controller.apply(Action("note", value))
-    assert controller.screen().selected == "continue"
+    plain = PlainFrontend(io.StringIO("1\nseen\tin plain mode\n"), io.StringIO())
+    typed = plain.exchange(controller.screen())
+    assert typed == Action("note", "seen in plain mode")
+    controller.apply(typed)
     answer(controller, "continue")
     answer(controller, "save")
-    row = controller.store.read_jsonl(controller.store.labels_path)[0]
-    assert row["note"] == value
+
+    # A note saved by an earlier version can hold a tab, and the Go helper refuses a
+    # screen whose note is not one clean line.
+    (row,) = store.read_jsonl(store.labels_path)
+    store.write_jsonl(store.labels_path, [{**row, "note": "kept\tfrom before"}])
+    review = LabelController(store, item_ids=[row["item_id"]], review=True)
+    answer(review, "redo")
+    assert review.screen().note == "kept from before"
+    to_summary(review)
+    answer(review, "save")
+    assert store.read_jsonl(store.labels_path)[0]["note"] == "kept\tfrom before"
 
 
 def test_save_failure_retry_and_redo_preserve_earlier_items(tmp_path, monkeypatch):
@@ -212,65 +235,65 @@ def test_save_failure_retry_and_redo_preserve_earlier_items(tmp_path, monkeypatc
     assert len(resumed.todo) == 1
 
 
-def test_two_sittings_on_one_run_keep_each_others_saves(tmp_path):
-    """Each sitting used to write the labels it had read when it opened plus its own, so the
-    sitting that saved second erased what the first had saved meanwhile."""
-    store = fresh(tmp_path, 3, two=False)
-    first_id, second_id, _ = (item["item_id"] for item in store.read_jsonl(store.items_path))
-    first = LabelController(store, item_ids=[first_id])
-    second = LabelController(store, item_ids=[second_id])
+def test_concurrent_sittings_keep_disjoint_saves_skip_completed_and_refuse_clashes(tmp_path):
+    """Disjoint sittings keep each other's saves, skip items completed meanwhile, and refuse
+    same-item initial or relabel clashes."""
+    disjoint_store = fresh(tmp_path / "disjoint", 3, two=False)
+    first_id, second_id, _ = (
+        item["item_id"] for item in disjoint_store.read_jsonl(disjoint_store.items_path)
+    )
+    first = LabelController(disjoint_store, item_ids=[first_id])
+    second = LabelController(disjoint_store, item_ids=[second_id])
     to_summary(first)
     answer(first, "save")
     to_summary(second)
     answer(second, "save")
-    assert [row["item_id"] for row in store.read_jsonl(store.labels_path)] == [first_id, second_id]
+    assert [row["item_id"] for row in disjoint_store.read_jsonl(disjoint_store.labels_path)] == [
+        first_id,
+        second_id,
+    ]
     assert second.summary().remaining == 1
-    assert len(LabelController(store).todo) == 1
+    assert len(LabelController(disjoint_store).todo) == 1
 
-
-def test_a_label_another_sitting_saved_is_not_overwritten(tmp_path):
-    store = fresh(tmp_path, 1, two=False)
-    first, second = LabelController(store), LabelController(store)
-    to_summary(first)
-    answer(first, "save")
-    saved = store.labels_path.read_bytes()
-    to_summary(second)
+    clash_store = fresh(tmp_path / "clash", 1, two=False)
+    clash_a, clash_b = LabelController(clash_store), LabelController(clash_store)
+    to_summary(clash_a)
+    answer(clash_a, "save")
+    saved = clash_store.labels_path.read_bytes()
+    to_summary(clash_b)
     with pytest.raises(JudgeError, match="Another sitting has saved"):
-        answer(second, "save")
-    assert store.labels_path.read_bytes() == saved
-    assert second.labeled == 0
+        answer(clash_b, "save")
+    assert clash_store.labels_path.read_bytes() == saved
+    assert clash_b.labeled == 0
 
-
-def test_a_relabel_does_not_overwrite_a_newer_relabel(tmp_path):
-    store = fresh(tmp_path, 1, two=False)
-    opening = LabelController(store)
+    relabel_store = fresh(tmp_path / "relabel", 1, two=False)
+    opening = LabelController(relabel_store)
     to_summary(opening)
     answer(opening, "save")
-    item_id = store.read_jsonl(store.labels_path)[0]["item_id"]
-    first = LabelController(store, item_ids=[item_id])
-    second = LabelController(store, item_ids=[item_id])
-    answer(first, "y")  # The first relabel changes `failed`, which goes into the edit history.
-    to_summary(first)
-    answer(first, "save")
-    saved = store.labels_path.read_bytes()
+    item_id = relabel_store.read_jsonl(relabel_store.labels_path)[0]["item_id"]
+    relabel_a = LabelController(relabel_store, item_ids=[item_id])
+    relabel_b = LabelController(relabel_store, item_ids=[item_id])
+    answer(relabel_a, "y")  # The first relabel changes `failed`, which goes into the edit history.
+    to_summary(relabel_a)
+    answer(relabel_a, "save")
+    relabel_saved = relabel_store.labels_path.read_bytes()
     # The edit history keeps the answer the relabel replaced.
-    assert store.read_jsonl(store.labels_path)[0]["history"][0]["changed"]["failed"] is False
-    to_summary(second)
+    assert (
+        relabel_store.read_jsonl(relabel_store.labels_path)[0]["history"][0]["changed"]["failed"]
+        is False
+    )
+    to_summary(relabel_b)
     with pytest.raises(JudgeError, match="Another sitting has saved"):
-        answer(second, "save")
-    assert store.labels_path.read_bytes() == saved
+        answer(relabel_b, "save")
+    assert relabel_store.labels_path.read_bytes() == relabel_saved
 
-
-def test_a_sitting_leaves_out_an_item_another_sitting_labeled_meanwhile(tmp_path):
-    """The sitting read the other one's label back with its own save, and then opened that
-    item on a summary of answers its labeler never gave."""
-    store = fresh(tmp_path, 3, two=False)
-    mine = LabelController(store)
+    skip_store = fresh(tmp_path / "skip-completed", 3, two=False)
+    mine = LabelController(skip_store)
     first_id, theirs_id, last_id = (item["item_id"] for item in mine.todo)
-    theirs = LabelController(store, item_ids=[theirs_id])
+    theirs = LabelController(skip_store, item_ids=[theirs_id])
     to_summary(theirs)
     answer(theirs, "save")
-    kept = store.labels()[theirs_id]
+    kept = skip_store.labels()[theirs_id]
     to_summary(mine)
     answer(mine, "save")
     assert mine.item["item_id"] == last_id
@@ -281,50 +304,8 @@ def test_a_sitting_leaves_out_an_item_another_sitting_labeled_meanwhile(tmp_path
     answer(mine, "save")
     assert mine.done
     assert (mine.labeled, mine.skipped, mine.summary().remaining) == (2, 0, 0)
-    assert store.labels()[theirs_id] == kept
-    assert list(store.labels()) == [theirs_id, first_id, last_id]
-
-
-def test_a_sitting_refused_over_a_same_item_clash_closes_its_frontend(
-    tmp_path, monkeypatch, capsys
-):
-    store = fresh(tmp_path, 1, two=False)
-    closed = []
-
-    class Frontend:
-        def __init__(self, _binary):
-            pass
-
-        def exchange(self, screen):
-            key = screen.key.partition(":")[2]
-            if key == "summary":
-                # A second sitting labels the item while this one is on its last screen.
-                other = LabelController(store)
-                to_summary(other)
-                answer(other, "save")
-            value = {
-                "failed": "n",
-                "worth_remembering": "n",
-                "note": "continue",
-                "summary": "save",
-            }.get(key, screen.selected)
-            return Action("answer", value)
-
-        def finish(self, message):
-            raise AssertionError("should not reach completion")
-
-        def close(self):
-            closed.append(True)
-
-    monkeypatch.setattr(label_frontend, "GoFrontend", Frontend)
-    monkeypatch.setattr(label_frontend, "automatic_plain", lambda: False)
-    monkeypatch.setattr(label_frontend, "frontend_binary", lambda **kwargs: tmp_path / "unused")
-    with pytest.raises(JudgeError, match="Another sitting has saved"):
-        label_frontend.label_session(store)
-    assert closed == [True]
-    assert "Saved" not in capsys.readouterr().out
-    [label] = store.labels().values()
-    assert "relabeled_at" not in label
+    assert skip_store.labels()[theirs_id] == kept
+    assert list(skip_store.labels()) == [theirs_id, first_id, last_id]
 
 
 def test_backfill_declines_review_history_and_reports(tmp_path):
@@ -384,13 +365,16 @@ def test_backfill_declines_review_history_and_reports(tmp_path):
     assert "4 value(s) changed on 1 item(s)" in build_report(store)
 
 
-def test_skip_quit_invalid_actions_and_note_validation(tmp_path):
+def test_controller_invalid_actions_skip_quit_and_note_validation(tmp_path):
     controller = LabelController(fresh(tmp_path, 3))
     for invalid in (Action("back"), Action("redo"), Action("answer", "bad"), Action("unknown")):
         with pytest.raises(JudgeError):
             controller.apply(invalid)
     controller.apply(Action("skip"))
     controller.apply(Action("quit"))
+    assert controller.done
+    with pytest.raises(JudgeError, match="this sitting has ended"):
+        controller.screen()
     assert controller.summary().skipped == 1
     assert not controller.store.labels_path.exists()
     controller = LabelController(controller.store)
@@ -401,30 +385,6 @@ def test_skip_quit_invalid_actions_and_note_validation(tmp_path):
             controller.apply(Action("note", invalid))
     with pytest.raises(JudgeError):
         controller.apply(Action("answer", "edit"))
-
-
-def test_a_tab_in_a_note_never_reaches_a_screen(tmp_path):
-    store = fresh(tmp_path, 1, two=False)
-    controller = LabelController(store)
-    to_summary(controller)
-    controller.apply(Action("back"))
-    plain = PlainFrontend(io.StringIO("1\nseen\tin plain mode\n"), io.StringIO())
-    typed = plain.exchange(controller.screen())
-    assert typed == Action("note", "seen in plain mode")
-    controller.apply(typed)
-    answer(controller, "continue")
-    answer(controller, "save")
-
-    # A note saved by an earlier version can hold a tab, and the Go helper refuses a
-    # screen whose note is not one clean line.
-    (row,) = store.read_jsonl(store.labels_path)
-    store.write_jsonl(store.labels_path, [{**row, "note": "kept\tfrom before"}])
-    review = LabelController(store, item_ids=[row["item_id"]], review=True)
-    answer(review, "redo")
-    assert review.screen().note == "kept from before"
-    to_summary(review)
-    answer(review, "save")
-    assert store.read_jsonl(store.labels_path)[0]["note"] == "kept\tfrom before"
 
 
 def frame(**overrides):
@@ -466,13 +426,12 @@ def test_reject_protocol_without_echoing_payload(data):
     assert "not json" not in str(error.value)
 
 
-def test_frame_limit_and_one_action_per_request(monkeypatch):
+def test_frame_limit_and_one_action_per_request():
     assert read_action(io.BytesIO(frame()), 3) == Action("answer", "y")
-    monkeypatch.setattr(label_frontend, "MAX_FRAME", 10)
     with pytest.raises(JudgeError, match="limit"):
-        encode_frame({"text": "x" * 11})
+        encode_frame({"text": "x" * label_build.MAX_FRAME})
     with pytest.raises(JudgeError, match="size"):
-        read_action(io.BytesIO(b"x" * 11 + b"\n"), 3)
+        read_action(io.BytesIO(b"x" * (label_build.MAX_FRAME + 1) + b"\n"), 3)
 
 
 def test_plain_commands_notes_brackets_and_control_safety(tmp_path):
@@ -499,14 +458,6 @@ def test_plain_commands_notes_brackets_and_control_safety(tmp_path):
     assert display_safe("\x1b]52;c;attack\x07\r\u009b2J\u202eevil") == (
         "\\u001b]52;c;attack\\u0007\\u000d\\u009b2J\\u202eevil"
     )
-
-
-def test_a_controller_that_is_done_says_its_sitting_has_ended(tmp_path):
-    controller = LabelController(fresh(tmp_path, 1, two=False))
-    controller.apply(Action("quit"))
-    assert controller.done
-    with pytest.raises(JudgeError, match="this sitting has ended"):
-        controller.screen()
 
 
 def test_protocol_two_and_plain_claim_focus(tmp_path):
@@ -634,17 +585,14 @@ def test_three_four_drafts_plain_navigation_and_blinded_frames(tmp_path, count):
     assert LabelController(store).done
 
 
-def test_order_drafts_refuses_overflow_instead_of_truncating():
+def test_draft_slot_overflow_and_screen_validation(tmp_path, monkeypatch):
     rows = [{"drafter": f"PRIVATE_DRAFTER_{i}", "lesson": None} for i in range(5)]
     with pytest.raises(JudgeError, match="at most 4 drafts") as error:
         order_drafts("private item", rows, 1)
     assert "PRIVATE" not in str(error.value)
     assert "private item" not in str(error.value)
 
-
-@pytest.mark.parametrize("plain", [False, True])
-def test_draft_overflow_fails_before_opening_either_frontend(tmp_path, monkeypatch, plain):
-    store = fresh(tmp_path, 2, two=False)
+    store = fresh(tmp_path / "overflow", 2, two=False)
     items = store.read_jsonl(store.items_path)
     ids = [item["item_id"] for item in items]
     store.write_jsonl(
@@ -657,25 +605,33 @@ def test_draft_overflow_fails_before_opening_either_frontend(tmp_path, monkeypat
     def unexpected(*args, **kwargs):
         pytest.fail("all selected items must be checked before opening a frontend")
 
-    monkeypatch.setattr(label_frontend, "automatic_plain", lambda: False)
-    monkeypatch.setattr(label_frontend, "frontend_binary", unexpected)
-    monkeypatch.setattr(label_frontend, "PlainFrontend", unexpected)
-    with pytest.raises(JudgeError, match="at most 4 drafts"):
-        label_frontend.label_session(store, plain=plain, item_ids=tuple(ids))
-    assert store.drafts_path.read_bytes() == before
-    assert not store.labels_path.exists()
+    class UnusedTerminal(Terminal):
+        def readline(self, *args, **kwargs):
+            unexpected()
 
+        def write(self, *args, **kwargs):
+            unexpected()
 
-@pytest.mark.parametrize("slots", [[""], ["AB"], ["E"], ["a"], ["A", "A"], list("ABCDE")])
-def test_screen_producer_rejects_invalid_draft_slots(tmp_path, slots):
-    screen = LabelController(fresh(tmp_path, 1, two=False)).screen()
-    drafts = [label_controller.DisplayDraft(slot, "lesson", "evidence") for slot in slots]
-    with pytest.raises(JudgeError):
-        replace(screen, drafts=drafts)
+    with monkeypatch.context() as mp:
+        mp.delenv("TERM", raising=False)
+        for plain in (False, True):
+            with pytest.raises(JudgeError, match="at most 4 drafts"):
+                label_frontend.label_session(
+                    store,
+                    plain=plain,
+                    item_ids=tuple(ids),
+                    stdin=UnusedTerminal(""),
+                    stdout=UnusedTerminal(""),
+                    open_go=unexpected,
+                )
+            assert store.drafts_path.read_bytes() == before
+            assert not store.labels_path.exists()
 
-
-def test_screen_producer_rejects_unknown_draft_subject(tmp_path):
-    screen = LabelController(fresh(tmp_path, 1, two=False)).screen()
+    screen = LabelController(fresh(tmp_path / "screen", 1, two=False)).screen()
+    for slots in ([""], ["AB"], ["E"], ["a"], ["A", "A"], list("ABCDE")):
+        drafts = [label_controller.DisplayDraft(slot, "lesson", "evidence") for slot in slots]
+        with pytest.raises(JudgeError):
+            replace(screen, drafts=drafts)
     with pytest.raises(JudgeError):
         replace(screen, subject="Draft E")
 
@@ -842,7 +798,7 @@ print("ROUNDTRIP_OK", flush=True)
         os.close(master)
 
 
-def fake_go(tmp_path: Path, monkeypatch):
+def fake_go(tmp_path: Path):
     source = tmp_path / "source"
     source.mkdir()
     for name in ("main.go", "go.mod", "go.sum"):
@@ -860,19 +816,18 @@ def fake_go(tmp_path: Path, monkeypatch):
         " pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text('binary')\n"
     )
     go.chmod(0o700)
-    monkeypatch.setattr(label_build.shutil, "which", lambda _: str(go))
-    return source, counter
+    return source, counter, go
 
 
-def test_cold_cache_concurrent_launch_and_source_invalidation(tmp_path, monkeypatch):
-    source, counter = fake_go(tmp_path, monkeypatch)
+def test_cold_cache_concurrent_launch_and_source_invalidation(tmp_path):
+    source, counter, go = fake_go(tmp_path)
     root = tmp_path / "cache" / "ui"
     progress = []
     with ThreadPoolExecutor(max_workers=4) as pool:
         paths = list(
             pool.map(
                 lambda _: label_build.frontend_binary(
-                    source=source, root=root, progress=progress.append
+                    source=source, root=root, progress=progress.append, go_binary=go
                 ),
                 range(4),
             )
@@ -881,31 +836,67 @@ def test_cold_cache_concurrent_launch_and_source_invalidation(tmp_path, monkeypa
     assert counter.read_text() == "build\n"
     assert len(progress) == 1
     assert stat.S_IMODE(paths[0].stat().st_mode) == 0o700
-    label_build.frontend_binary(source=source, root=root)
+    label_build.frontend_binary(source=source, root=root, go_binary=go)
     assert counter.read_text() == "build\n"
     (source / "main.go").write_text("changed")
-    assert label_build.frontend_binary(source=source, root=root) != paths[0]
+    assert label_build.frontend_binary(source=source, root=root, go_binary=go) != paths[0]
     assert counter.read_text() == "build\nbuild\n"
     before = label_build.source_key(source, "go1")
-    monkeypatch.setattr(label_build, "PROTOCOL_VERSION", 3)
-    assert label_build.source_key(source, "go1") != before
     assert label_build.source_key(source, "go2") != before
+    assert label_build.source_key(source, "go1", protocol_version=3) != before
 
 
-def test_missing_go_build_failure_and_empty_run(tmp_path, monkeypatch):
-    monkeypatch.setattr(label_build.shutil, "which", lambda _: None)
-    with pytest.raises(JudgeError, match="--plain"):
-        label_build.frontend_binary()
-    store = synthetic_run(tmp_path, n=1)
-    assert label_frontend.label_session(store).labeled == 0
-    source, _ = fake_go(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        label_build.subprocess,
-        "run",
-        lambda *a, **k: (_ for _ in ()).throw(subprocess.CalledProcessError(1, "go")),
+def test_go_build_failures_symlink_refusal_and_empty_run(tmp_path, monkeypatch):
+    with monkeypatch.context() as mp:
+        mp.setenv("PATH", "")
+        mp.delenv("TERM", raising=False)
+        with pytest.raises(JudgeError, match="--plain"):
+            label_build.frontend_binary()
+        empty_store = synthetic_run(tmp_path / "empty", n=1)
+        assert (
+            label_frontend.label_session(
+                empty_store, stdin=Terminal(""), stdout=Terminal("")
+            ).labeled
+            == 0
+        )
+
+        fallback_store = fresh(tmp_path / "fallback", 1)
+        with pytest.raises(JudgeError, match="--plain"):
+            label_frontend.label_session(fallback_store, stdin=Terminal(""), stdout=Terminal(""))
+        assert not fallback_store.labels_path.exists()
+
+    fail_dir = tmp_path / "fail-build"
+    fail_dir.mkdir()
+    source, _, _ = fake_go(fail_dir)
+    failing_go = fail_dir / "failing-go"
+    failing_go.write_text(
+        "#!" + sys.executable + "\n"
+        "import pathlib, sys\n"
+        "if sys.argv[1] == 'version':\n"
+        "    print('go version go1.test test/arch')\n"
+        "else:\n"
+        "    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('partial')\n"
+        "    sys.exit(1)\n"
     )
+    failing_go.chmod(0o700)
+    cache_root = fail_dir / "cache" / "ui"
     with pytest.raises(JudgeError, match="--plain"):
-        label_build.frontend_binary(source=source, root=tmp_path / "cache" / "ui")
+        label_build.frontend_binary(source=source, root=cache_root, go_binary=failing_go)
+    assert not list(cache_root.rglob(".build-*"))
+    assert not list(cache_root.rglob("label-ui"))
+
+    sym_dir = tmp_path / "symlink"
+    sym_dir.mkdir()
+    sym_source, _, sym_go = fake_go(sym_dir)
+    before = {path.name: path.read_bytes() for path in sym_source.iterdir()}
+    root = sym_dir / "cache" / "ui"
+    root.parent.mkdir()
+    target = sym_dir / "target"
+    target.mkdir()
+    root.symlink_to(target, target_is_directory=True)
+    with pytest.raises(JudgeError, match="Unsafe"):
+        label_build.frontend_binary(source=sym_source, root=root, go_binary=sym_go)
+    assert {path.name: path.read_bytes() for path in sym_source.iterdir()} == before
 
 
 def helper_script(tmp_path: Path, body: str) -> Path:
@@ -946,56 +937,25 @@ def test_transport_crashes_and_out_of_order_actions(tmp_path, response):
     assert frontend.process.poll() is not None
 
 
-def test_transport_closes_when_frontend_ignores_eof(tmp_path):
-    binary = helper_script(tmp_path, "import time\nwhile True: time.sleep(1)")
-    frontend = label_frontend.GoFrontend(binary)
-    frontend.close()
-    assert frontend.process.poll() is not None
-
-
-def test_no_silent_fallback_on_build_failure(tmp_path, monkeypatch):
-    store = fresh(tmp_path, 1)
-    monkeypatch.setattr(label_frontend, "automatic_plain", lambda: False)
-    monkeypatch.setattr(
-        label_frontend,
-        "frontend_binary",
-        lambda **kwargs: (_ for _ in ()).throw(JudgeError("Missing Go. Use --plain.")),
-    )
-    with pytest.raises(JudgeError, match="--plain"):
-        label_frontend.label_session(store)
-    assert not store.labels_path.exists()
-
-
-def test_cache_refuses_symlink_and_preserves_dependency_files(tmp_path, monkeypatch):
-    source, _ = fake_go(tmp_path, monkeypatch)
-    before = {path.name: path.read_bytes() for path in source.iterdir()}
-    root = tmp_path / "cache" / "ui"
-    root.parent.mkdir()
-    target = tmp_path / "target"
-    target.mkdir()
-    root.symlink_to(target, target_is_directory=True)
-    with pytest.raises(JudgeError, match="Unsafe"):
-        label_build.frontend_binary(source=source, root=root)
-    assert {path.name: path.read_bytes() for path in source.iterdir()} == before
-
-
-@pytest.mark.parametrize("when", ["before_save", "after_save", "interrupt"])
-def test_session_cleanup_around_save_acknowledgement(tmp_path, monkeypatch, capsys, when):
-    store = fresh(tmp_path, 2, two=False)
+@pytest.mark.parametrize("when", ["before_save", "after_save", "interrupt", "clash"])
+def test_session_cleanup_on_disconnect_interrupt_and_clash(tmp_path, monkeypatch, capsys, when):
+    store = fresh(tmp_path, 1 if when == "clash" else 2, two=False)
     closed = []
 
     class FailingFrontend:
-        def __init__(self, _binary):
-            pass
-
         def exchange(self, screen):
+            key = screen.key.partition(":")[2]
             if when == "before_save" and screen.key.endswith(":summary"):
                 raise JudgeError("Frontend disconnected before save.")
             if when == "after_save" and screen.notice == "Saved.":
                 raise JudgeError("Frontend disconnected after save.")
             if when == "interrupt":
                 raise KeyboardInterrupt
-            key = screen.key.partition(":")[2]
+            if when == "clash" and key == "summary":
+                # A second sitting labels the item while this one is on its last screen.
+                other = LabelController(store)
+                to_summary(other)
+                answer(other, "save")
             value = {
                 "failed": "n",
                 "worth_remembering": "n",
@@ -1010,18 +970,32 @@ def test_session_cleanup_around_save_acknowledgement(tmp_path, monkeypatch, caps
         def close(self):
             closed.append(True)
 
-    monkeypatch.setattr(label_frontend, "GoFrontend", FailingFrontend)
-    monkeypatch.setattr(label_frontend, "automatic_plain", lambda: False)
-    monkeypatch.setattr(label_frontend, "frontend_binary", lambda **kwargs: tmp_path / "unused")
+    monkeypatch.delenv("TERM", raising=False)
+    out = Terminal()
+
+    def open_go(_progress):
+        return FailingFrontend()
+
     if when == "interrupt":
-        assert label_frontend.label_session(store).labeled == 0
-        assert "Stopped" in capsys.readouterr().out
+        assert (
+            label_frontend.label_session(
+                store, stdin=Terminal(""), stdout=out, open_go=open_go
+            ).labeled
+            == 0
+        )
+        assert "Stopped" in out.getvalue()
+    elif when == "clash":
+        with pytest.raises(JudgeError, match="Another sitting has saved"):
+            label_frontend.label_session(store, stdin=Terminal(""), stdout=out, open_go=open_go)
+        assert "Saved" not in out.getvalue()
+        [label] = store.labels().values()
+        assert "relabeled_at" not in label
     else:
         with pytest.raises(JudgeError, match="disconnected"):
-            label_frontend.label_session(store)
-        assert "Saved" not in capsys.readouterr().out
+            label_frontend.label_session(store, stdin=Terminal(""), stdout=out, open_go=open_go)
+        assert "Saved" not in out.getvalue()
     assert closed == [True]
-    assert len(store.read_jsonl(store.labels_path)) == (1 if when == "after_save" else 0)
+    assert len(store.read_jsonl(store.labels_path)) == (1 if when in ("after_save", "clash") else 0)
 
 
 class Steps:
@@ -1047,77 +1021,183 @@ class Steps:
         return f"Applied {len(self.applied)}."
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_drive_shows_any_controllers_screens_until_it_is_done(monkeypatch, interrupted):
-    calls: list[tuple[object, ...]] = []
-
-    class Frontend:
-        def __init__(self, binary):
-            calls.append(("open", binary))
-
-        def exchange(self, screen):
-            if interrupted and screen.key == "step:1":
-                raise KeyboardInterrupt
-            calls.append(("screen", screen.key))
-            return Action("answer", "y")
-
-        def finish(self, message):
-            calls.append(("finish", message))
-
-        def close(self):
-            calls.append(("close",))
-
-    def binary(**kwargs):
-        calls.append(("build", kwargs))
-        return Path("/helper")
-
+def test_drive_loop_go_plain_interrupt_and_done_controller(monkeypatch):
     def say(text: str) -> None:
         pytest.fail("the helper is not built here, so there is no progress to report")
 
-    monkeypatch.setattr(label_frontend, "GoFrontend", Frontend)
-    monkeypatch.setattr(label_frontend, "automatic_plain", lambda: False)
-    monkeypatch.setattr(label_frontend, "frontend_binary", binary)
-    controller = Steps(2)
-    label_frontend.drive(controller, progress=say)
-    # The helper's build reports its progress to whoever asked for the sitting.
-    assert calls.pop(0) == ("build", {"progress": say})
-    if interrupted:
-        # What was applied stays applied, and the helper is closed without a last message.
-        assert calls == [("open", Path("/helper")), ("screen", "step:2"), ("close",)]
-        assert (controller.applied, controller.stopped) == ([Action("answer", "y")], True)
-    else:
-        assert calls == [
-            ("open", Path("/helper")),
-            ("screen", "step:2"),
-            ("screen", "step:1"),
-            ("finish", "Applied 2."),
-            ("close",),
-        ]
-        assert (controller.applied, controller.stopped) == ([Action("answer", "y")] * 2, False)
+    def run_go(interrupted: bool) -> None:
+        calls: list[tuple[object, ...]] = []
 
+        class Frontend:
+            def __init__(self) -> None:
+                calls.append(("open",))
 
-@pytest.mark.parametrize("plain", [False, True])
-def test_drive_opens_nothing_for_a_controller_that_starts_done(monkeypatch, plain):
+            def exchange(self, screen):
+                if interrupted and screen.key == "step:1":
+                    raise KeyboardInterrupt
+                calls.append(("screen", screen.key))
+                return Action("answer", "y")
+
+            def finish(self, message):
+                calls.append(("finish", message))
+
+            def close(self):
+                calls.append(("close",))
+
+        def open_frontend(progress):
+            calls.append(("build", {"progress": progress}))
+            return Frontend()
+
+        with monkeypatch.context() as mp:
+            mp.delenv("TERM", raising=False)
+            controller = Steps(2)
+            label_frontend.drive(
+                controller,
+                progress=say,
+                stdin=Terminal(""),
+                stdout=Terminal(""),
+                open_go=open_frontend,
+            )
+        # The helper's build reports its progress to whoever asked for the sitting.
+        assert calls.pop(0) == ("build", {"progress": say})
+        if interrupted:
+            # What was applied stays applied, and the helper is closed without a last message.
+            assert calls == [("open",), ("screen", "step:2"), ("close",)]
+            assert (controller.applied, controller.stopped) == ([Action("answer", "y")], True)
+        else:
+            assert calls == [
+                ("open",),
+                ("screen", "step:2"),
+                ("screen", "step:1"),
+                ("finish", "Applied 2."),
+                ("close",),
+            ]
+            assert (controller.applied, controller.stopped) == ([Action("answer", "y")] * 2, False)
+
+    for interrupted in (False, True):
+        run_go(interrupted)
+
     def unexpected(*args, **kwargs):
         pytest.fail("a controller with nothing to ask needs neither a terminal nor the helper")
 
-    monkeypatch.setattr(label_frontend, "automatic_plain", unexpected)
-    monkeypatch.setattr(label_frontend, "frontend_binary", unexpected)
-    monkeypatch.setattr(label_frontend, "PlainFrontend", unexpected)
-    controller = Steps(0)
-    label_frontend.drive(controller, plain=plain)
-    assert not controller.stopped
+    class ExplodingStream(io.StringIO):
+        def isatty(self) -> bool:
+            unexpected()
+
+        def readline(self, *args, **kwargs) -> str:
+            unexpected()
+
+        def write(self, *args, **kwargs) -> int:
+            unexpected()
+
+    for plain in (False, True):
+        controller = Steps(0)
+        label_frontend.drive(
+            controller,
+            plain=plain,
+            stdin=ExplodingStream(),
+            stdout=ExplodingStream(),
+            open_go=unexpected,
+        )
+        assert not controller.stopped
+
+    for plain in (True, False):
+        with monkeypatch.context() as mp:
+            mp.delenv("TERM", raising=False)
+            # plain=True forces PlainFrontend even on a TTY; plain=False falls back when not a TTY.
+            source = Terminal("skip\n") if plain else io.StringIO("skip\n")
+            output = Terminal() if plain else io.StringIO()
+            controller = Steps(2)
+            label_frontend.drive(
+                controller,
+                plain=plain,
+                stdin=source,
+                stdout=output,
+                open_go=lambda _p: pytest.fail("no Go"),
+            )
+        # One answer, then the input ends: that reads as quit, which the controller is handed.
+        assert controller.applied == [Action("skip"), Action("quit")]
+        assert "Go on?" in output.getvalue()
 
 
-@pytest.mark.parametrize("plain", [True, False])
-def test_drive_asks_in_plain_text_when_told_to_or_without_a_terminal(monkeypatch, plain):
-    monkeypatch.setattr(label_frontend, "automatic_plain", lambda: not plain)
-    monkeypatch.setattr(label_frontend, "frontend_binary", lambda **kwargs: pytest.fail("no Go"))
-    monkeypatch.setattr(sys, "stdin", io.StringIO("skip\n"))
-    output = io.StringIO()
-    monkeypatch.setattr(sys, "stdout", output)
-    controller = Steps(2)
-    label_frontend.drive(controller, plain=plain)
-    # One answer, then the input ends: that reads as quit, which the controller is handed.
-    assert controller.applied == [Action("skip"), Action("quit")]
-    assert "Go on?" in output.getvalue()
+def test_controller_unknown_item_id_review_all_limit_and_summary_redo(tmp_path):
+    store = fresh(tmp_path, 4, two=False)
+    with pytest.raises(JudgeError, match="no such item in this run"):
+        LabelController(store, item_ids=["00000000-0000-0000-0000-000000009999"])
+
+    capped = LabelController(store, limit=2)
+    assert len(capped.todo) == 2
+
+    # Redo via the summary screen's "redo" option resets answers for re-entry.
+    to_summary(capped)
+    assert capped.step == "summary"
+    answer(capped, "redo")
+    assert capped.step == "failed"
+    assert capped.notice == "Review each answer, then save."
+    to_summary(capped)
+    answer(capped, "save")
+    to_summary(capped)
+    answer(capped, "save")
+    assert capped.done
+    assert capped.labeled == 2
+
+    # Review mode without explicit item_ids shuffles all labeled items and opens on review.
+    review = LabelController(store, review=True, seed=3)
+    assert len(review.todo) == 2
+    assert review.step == "review"
+    assert review.screen().subject == "Review"
+    answer(review, "keep")
+    answer(review, "keep")
+    assert review.done
+    assert review.labeled == 0
+
+
+def test_go_frontend_lifecycle_errors_and_plain_eof_or_invalid_note(tmp_path):
+    with pytest.raises(JudgeError, match="Could not launch label UI"):
+        label_frontend.GoFrontend(tmp_path / "does-not-exist-helper")
+
+    eof_dir = tmp_path / "ignore-eof"
+    eof_dir.mkdir()
+    ignoring_binary = helper_script(eof_dir, "import time\nwhile True: time.sleep(1)")
+    ignoring_frontend = label_frontend.GoFrontend(ignoring_binary)
+    ignoring_frontend.close()
+    assert ignoring_frontend.process.poll() is not None
+
+    bad_dir = tmp_path / "bad-finish"
+    bad_dir.mkdir()
+    exit_bad = helper_script(
+        bad_dir,
+        "import json, sys\n"
+        "frame = json.loads(sys.stdin.readline())\n"
+        "if frame['type'] == 'done':\n"
+        "    sys.exit(2)\n",
+    )
+    frontend = label_frontend.GoFrontend(exit_bad)
+    try:
+        with pytest.raises(JudgeError, match="failed while closing"):
+            frontend.finish("Done.")
+    finally:
+        frontend.close()
+    assert frontend.process.poll() == 2
+
+    # PlainFrontend: invalid note rejected with guidance, then EOF inside note quits cleanly.
+    controller = LabelController(fresh(tmp_path / "plain", 1, two=False))
+    to_summary(controller)
+    summary_screen = controller.screen()
+    assert PlainFrontend(io.StringIO("r\n"), io.StringIO()).exchange(summary_screen) == Action(
+        "redo"
+    )
+    assert PlainFrontend(io.StringIO("b\n"), io.StringIO()).exchange(summary_screen) == Action(
+        "back"
+    )
+    assert PlainFrontend(io.StringIO("s\n"), io.StringIO()).exchange(summary_screen) == Action(
+        "skip"
+    )
+    assert PlainFrontend(io.StringIO(""), io.StringIO()).exchange(summary_screen) == Action("quit")
+
+    controller.apply(Action("back"))
+    note_screen = controller.screen()
+    out = io.StringIO()
+    action = PlainFrontend(io.StringIO("1\nbad\x1bnote\n1\n"), out).exchange(note_screen)
+    assert "Use one line of plain text, at most 4096 bytes." in out.getvalue()
+    assert action == Action("quit")

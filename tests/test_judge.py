@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import stat
 from collections.abc import Sequence
 from pathlib import Path
@@ -126,7 +127,7 @@ def full_events(records, turn):
 # Triggers
 
 
-def test_segmentation_and_triggers_on_fixture():
+def test_segmentation_triggers_and_closed_by_classification():
     _, rows = fixture_rows()
     turns = segment_turns(rows)
     assert len(turns) == 4
@@ -152,8 +153,6 @@ def test_segmentation_and_triggers_on_fixture():
     assert [t.closed_by for t in turns] == ["outcome"] * 4
     assert all(c.closed_by == "outcome" and c.facts["closed_by"] == "outcome" for c in candidates)
 
-
-def test_closed_by_distinguishes_outcome_next_message_and_session_end():
     script = [
         ("user_msg", "Do A"),
         ("tool_call", None),
@@ -165,9 +164,9 @@ def test_closed_by_distinguishes_outcome_next_message_and_session_end():
         ("tool_call", None),
         ("tool_result", "error"),
     ]
-    turns = segment_turns(_rows("s", script))
-    assert [t.closed_by for t in turns] == ["next_message", "outcome", "session_end"]
-    cands = candidates_from_turns(turns)
+    synth_turns = segment_turns(_rows("s", script))
+    assert [t.closed_by for t in synth_turns] == ["next_message", "outcome", "session_end"]
+    cands = candidates_from_turns(synth_turns)
     assert [c.stratum for c in cands] == ["T3", "T0", "T3"]
     assert [c.closed_by for c in cands] == ["next_message", "outcome", "session_end"]
     # A clean turn only counts as a control when it completed.
@@ -191,9 +190,9 @@ def test_closed_by_distinguishes_outcome_next_message_and_session_end():
     assert closed_by_of({"closed_by": "next_message", "outcome_reason": "x"}) == "next_message"
     events = [
         FullEvent(e.event_id, e.kind, e.snippet or "", e.payload, e.parent_event_id)
-        for e in turns[0].events
+        for e in synth_turns[0].events
     ]
-    nxt = FullEvent(turns[1].turn_id, "user_msg", "Now do B instead", None, None)
+    nxt = FullEvent(synth_turns[1].turn_id, "user_msg", "Now do B instead", None, None)
     proj = build_projection(cands[0], events, nxt)
     assert "closed_by=next_message outcome=none" in proj.text
     assert "NEXT MESSAGE (human): Now do B instead" in proj.text
@@ -439,20 +438,6 @@ def test_canonical_outcome_status_takes_precedence_and_events_sql_validates_tabl
         events_sql(sessions_table="other")  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        ("No, that's wrong. Revert it.", True),
-        ("why did you delete the tests?", True),
-        ("Thanks! Now add the docs.", False),
-        ("Notice how this is fine", False),
-        (None, False),
-    ],
-)
-def test_correction_lexicon(text, expected):
-    assert is_correction(text) is expected
-
-
 def make_candidate(i: int, stratum: str, caller: str = "human") -> Candidate:
     return Candidate(
         item_id=f"{i:08d}-0000-0000-0000-000000000000",
@@ -470,7 +455,7 @@ def make_candidate(i: int, stratum: str, caller: str = "human") -> Candidate:
     )
 
 
-def test_sampling_splits_the_budget_between_human_and_agent_sessions():
+def test_sampling_is_seeded_stratified_and_balanced_by_caller():
     human = [make_candidate(i, "T3") for i in range(60)]
     agent = [make_candidate(1000 + i, "T3" if i % 3 else "T0", "agent") for i in range(300)]
     chosen = sample_candidates(human + agent, n=40, seed=1)
@@ -492,6 +477,27 @@ def test_sampling_splits_the_budget_between_human_and_agent_sessions():
     assert len(sample_candidates(mostly_clean, n=20, seed=1)) == 20
     splits = assign_splits(chosen, seed=1)
     assert set(splits) == {c.item_id for c in chosen}
+
+    pool = (
+        [make_candidate(i, "T2") for i in range(5)]
+        + [make_candidate(100 + i, "T1") for i in range(40)]
+        + [make_candidate(200 + i, "T3") for i in range(40)]
+        + [make_candidate(300 + i, "T4") for i in range(3)]
+        + [make_candidate(400 + i, "T0") for i in range(100)]
+    )
+    stratified = sample_candidates(pool, n=40, seed=3)
+    strata = [c.stratum for c in stratified]
+    assert len(stratified) == 40
+    assert strata.count("T2") == 5  # every T2
+    assert strata.count("T0") == 10  # clean share
+    assert strata.count("T4") == 3  # short stratum back-filled by the others
+    assert strata.count("T1") + strata.count("T3") == 22
+    assert stratified == sample_candidates(pool, n=40, seed=3)
+    assert stratified != sample_candidates(pool, n=40, seed=4)
+    strat_splits = assign_splits(stratified, seed=3)
+    assert set(strat_splits.values()) == {"calibration", "held_out"}
+    assert abs(sum(v == "calibration" for v in strat_splits.values()) - 24) <= 2
+    assert strat_splits == assign_splits(stratified, seed=3)
 
 
 # Provenance
@@ -531,13 +537,22 @@ def test_message_provenance(text, caller, expected):
     assert message_provenance(text, caller) == expected
 
 
-def test_strip_harness_blocks_and_callers():
+def test_provenance_helpers_callers_and_correction_lexicon():
     from agent_memory.judge.provenance import (
         caller_from_start,
         role_from_title,
         strip_harness_blocks,
     )
     from agent_memory.judge.triggers import _needs_blob, user_snippet
+
+    for text, expected in (
+        ("No, that's wrong. Revert it.", True),
+        ("why did you delete the tests?", True),
+        ("Thanks! Now add the docs.", False),
+        ("Notice how this is fine", False),
+        (None, False),
+    ):
+        assert is_correction(text) is expected
 
     body, n = strip_harness_blocks(
         "<system-reminder>a</system-reminder>\n<system-notification>b</system-notification>\n"
@@ -594,7 +609,7 @@ def _rows(session: str, script: Sequence[tuple[str, Any]]):
     return rows
 
 
-def test_segmentation_tags_provenance_and_splits_corrections_by_author():
+def test_provenance_segmentation_corrections_and_projection():
     from agent_memory.judge.provenance import Caller
 
     script = [
@@ -647,11 +662,7 @@ def test_segmentation_tags_provenance_and_splits_corrections_by_author():
     assert candidates[0].next_provenance == "parent_agent"
     assert candidates[2].next_provenance == "human"
 
-
-def test_projection_shows_who_is_speaking_and_strips_harness_blocks():
-    from agent_memory.judge.provenance import Caller
-
-    script = [
+    proj_script = [
         ("user_msg", "<system-reminder>long reminder</system-reminder>\nAdd the parser."),
         ("tool_call", None),
         ("tool_result", "error"),
@@ -660,12 +671,13 @@ def test_projection_shows_who_is_speaking_and_strips_harness_blocks():
         ("assistant_msg", None),
         ("outcome", "completed"),
     ]
-    rows = _rows("w", script)
-    turns = segment_turns(rows, {"w": Caller("agent", "worker", "parent-1")})
-    cand = candidates_from_turns(turns)[0]
+    proj_turns = segment_turns(
+        _rows("w", proj_script), {"w": Caller("agent", "worker", "parent-1")}
+    )
+    cand = candidates_from_turns(proj_turns)[0]
     events = [
         FullEvent(e.event_id, e.kind, e.snippet or "", e.payload, e.parent_event_id)
-        for e in turns[0].events
+        for e in proj_turns[0].events
     ]
     events[0] = FullEvent(
         events[0].event_id,
@@ -675,36 +687,13 @@ def test_projection_shows_who_is_speaking_and_strips_harness_blocks():
         None,
     )
     nxt = FullEvent(
-        turns[1].turn_id, "user_msg", "# Follow-up Instructions\nNo, that's wrong.", None, None
+        proj_turns[1].turn_id, "user_msg", "# Follow-up Instructions\nNo, that's wrong.", None, None
     )
     proj = build_projection(cand, events, nxt)
     assert "session_started_by=agent:worker" in proj.text
     assert "[1] REQUEST (parent agent): Add the parser. [1 harness block(s) removed]" in proj.text
     assert "long reminder" not in proj.text
     assert "NEXT MESSAGE (parent agent): # Follow-up Instructions" in proj.text
-
-
-def test_sampling_is_seeded_and_stratified():
-    pool = (
-        [make_candidate(i, "T2") for i in range(5)]
-        + [make_candidate(100 + i, "T1") for i in range(40)]
-        + [make_candidate(200 + i, "T3") for i in range(40)]
-        + [make_candidate(300 + i, "T4") for i in range(3)]
-        + [make_candidate(400 + i, "T0") for i in range(100)]
-    )
-    chosen = sample_candidates(pool, n=40, seed=3)
-    strata = [c.stratum for c in chosen]
-    assert len(chosen) == 40
-    assert strata.count("T2") == 5  # every T2
-    assert strata.count("T0") == 10  # clean share
-    assert strata.count("T4") == 3  # short stratum back-filled by the others
-    assert strata.count("T1") + strata.count("T3") == 22
-    assert chosen == sample_candidates(pool, n=40, seed=3)
-    assert chosen != sample_candidates(pool, n=40, seed=4)
-    splits = assign_splits(chosen, seed=3)
-    assert set(splits.values()) == {"calibration", "held_out"}
-    assert abs(sum(v == "calibration" for v in splits.values()) - 24) <= 2  # per-stratum rounding
-    assert splits == assign_splits(chosen, seed=3)
 
 
 # Projection
@@ -764,7 +753,19 @@ def test_projection_is_deterministic_and_bounded_and_redacted():
 # Questions
 
 
-def test_question_set_shape_and_run_thresholds():
+def check_contract(answers: dict[str, Answer], questions) -> None:
+    assert set(answers) == {q.id for q in questions}
+    for q in questions:
+        a = answers[q.id]
+        assert set(a.probabilities) == set(q.options())
+        assert abs(sum(a.probabilities.values()) - 1) < 1e-9
+        assert 0 <= a.confidence <= 1
+        if q.type != "score":
+            assert a.value in q.options()
+            assert a.probabilities[str(a.value)] == a.confidence
+
+
+def test_question_set_thresholds_and_rules_backend_contract():
     assert [q.id for q in TURN_QUESTIONS] == [
         "failed",
         "incomplete",
@@ -792,23 +793,6 @@ def test_question_set_shape_and_run_thresholds():
     assert thresholds_from_run(run, "other")["failed"] == 0.4
     assert thresholds_from_run(run)["band"] == 0.15
 
-
-# Backends
-
-
-def check_contract(answers: dict[str, Answer], questions) -> None:
-    assert set(answers) == {q.id for q in questions}
-    for q in questions:
-        a = answers[q.id]
-        assert set(a.probabilities) == set(q.options())
-        assert abs(sum(a.probabilities.values()) - 1) < 1e-9
-        assert 0 <= a.confidence <= 1
-        if q.type != "score":
-            assert a.value in q.options()
-            assert a.probabilities[str(a.value)] == a.confidence
-
-
-def test_rules_backend_contract_and_direction():
     inp = JudgeInput(
         item_id="i",
         state="TOOL CALL Execute: uv run mem migrate\nTOOL RESULT (error): locked",
@@ -899,7 +883,7 @@ JEV_RESPONSE = {
 }
 
 
-def test_jev_request_and_response_shapes(monkeypatch):
+def test_jev_backend_request_parsing_errors_and_opt_in(monkeypatch):
     questions = [BY_ID["failed"], BY_ID["category"], BY_ID["generalizable"]]
     body = request_body("typesafe/jev-1.14", "STATE", questions)
     assert body["model"] == "typesafe/jev-1.14"
@@ -921,49 +905,39 @@ def test_jev_request_and_response_shapes(monkeypatch):
     with pytest.raises(JudgeError, match="lacks an answer"):
         parse_answers({"answers": {}}, questions, latency_ms=1)
 
-
-@pytest.mark.parametrize(
-    ("question", "entry"),
-    [
+    for question, entry in (
         ("failed", {"type": "noul", "noul": "likely"}),
         ("failed", {"type": "noul", "noul": 0.9, "confidence": "high"}),
         ("category", {"type": "choice", "probabilities": {"none": "most"}}),
         ("category", {"type": "choice", "probabilities": 3}),
         ("generalizable", {"type": "score", "score": "two"}),
         ("generalizable", {"type": "score", "probabilities": [0.1, None]}),
-    ],
-)
-def test_jev_answer_in_another_shape_is_a_judge_error(question, entry):
-    with pytest.raises(JudgeError) as info:
-        parse_answers({"answers": {question: entry}}, [BY_ID[question]], latency_ms=1)
-    assert str(info.value) == f"Jev answer for '{question}' is malformed"
+    ):
+        with pytest.raises(JudgeError) as info:
+            parse_answers({"answers": {question: entry}}, [BY_ID[question]], latency_ms=1)
+        assert str(info.value) == f"Jev answer for '{question}' is malformed"
 
-
-def test_jev_usage_in_another_shape_is_a_judge_error():
-    response = {"answers": {"failed": {"type": "noul", "noul": 0.9}}, "usage": "free"}
+    bad_usage = {"answers": {"failed": {"type": "noul", "noul": 0.9}}, "usage": "free"}
     with pytest.raises(JudgeError, match="usage"):
-        parse_answers(response, [BY_ID["failed"]], latency_ms=1)
+        parse_answers(bad_usage, [BY_ID["failed"]], latency_ms=1)
 
-
-def test_jev_refuses_without_opt_in_and_key(monkeypatch):
-    monkeypatch.delenv(REMOTE_ENV, raising=False)
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    calls = []
-    monkeypatch.setattr(
-        endpoints, "post_json", lambda *a, **k: calls.append(a) or (JEV_RESPONSE, 1.0)
-    )
-    inp = JudgeInput(item_id="i", state="S", facts={}, flags=())
-    with pytest.raises(ServerUnreachable, match=REMOTE_ENV):
-        JevBackend().decide(inp, [BY_ID["failed"]])
-    monkeypatch.setenv(REMOTE_ENV, "1")
-    with pytest.raises(ServerUnreachable, match="OPENROUTER_API_KEY"):
-        JevBackend().decide(inp, [BY_ID["failed"]])
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
-    answers = JevBackend().decide(inp, [BY_ID["failed"]])
-    assert answers["failed"].p_true == pytest.approx(0.91)
-    assert calls
-    assert calls[0][0] == "https://openrouter.ai/api/alpha/decisions"
-    assert not JevBackend().local
+    with monkeypatch.context() as mp:
+        mp.delenv(REMOTE_ENV, raising=False)
+        mp.delenv("OPENROUTER_API_KEY", raising=False)
+        calls: list[Any] = []
+        mp.setattr(endpoints, "post_json", lambda *a, **k: calls.append(a) or (JEV_RESPONSE, 1.0))
+        inp = JudgeInput(item_id="i", state="S", facts={}, flags=())
+        with pytest.raises(ServerUnreachable, match=REMOTE_ENV):
+            JevBackend().decide(inp, [BY_ID["failed"]])
+        mp.setenv(REMOTE_ENV, "1")
+        with pytest.raises(ServerUnreachable, match="OPENROUTER_API_KEY"):
+            JevBackend().decide(inp, [BY_ID["failed"]])
+        mp.setenv("OPENROUTER_API_KEY", "sk-or-test")
+        jev_answers = JevBackend().decide(inp, [BY_ID["failed"]])
+        assert jev_answers["failed"].p_true == pytest.approx(0.91)
+        assert calls
+        assert calls[0][0] == "https://openrouter.ai/api/alpha/decisions"
+        assert not JevBackend().local
 
 
 def test_llm_judge_truncated_json_is_judge_error_and_falls_back_without_thinking(monkeypatch):
@@ -1614,9 +1588,14 @@ def test_drafter_retries_a_cut_off_draft_with_more_room(monkeypatch):
     assert draft.schema_enforced
 
 
-@pytest.mark.parametrize(
-    ("change", "location"),
-    [
+def structured_draft(item_id="i", *, claims=None, drafter="ollama:m"):
+    lesson = parse_lesson(lesson_reply(claims=claims))
+    assert lesson is not None
+    return Draft.from_lesson(item_id, lesson, drafter=drafter, model_snapshot="m", latency_ms=12.0)
+
+
+def test_lesson_parsing_validation_coercion_and_privacy():
+    for change, location in (
         ({"kind": "PRIVATE_BAD_KIND"}, "lesson.kind"),
         ({"claims": []}, "lesson.claims"),
         ({"claims": [{"text": "PRIVATE_TEXT", "cited": []}] * 5}, "lesson.claims"),
@@ -1627,22 +1606,18 @@ def test_drafter_retries_a_cut_off_draft_with_more_room(monkeypatch):
             {"claims": [{"text": "PRIVATE_TEXT", "cited": [], "PRIVATE_KEY": 1}]},
             "lesson.claims.0.[unexpected key]: Extra inputs",
         ),
-    ],
-)
-def test_structured_reply_rejects_invalid_content_without_echoing(change, location):
-    data = lesson_reply("PRIVATE_RULE")
-    data["lesson"].update(change)
-    with pytest.raises(JudgeError, match="drafter reply rejected:") as error:
-        parse_lesson(data)
-    assert location in str(error.value)
-    assert "PRIVATE_" not in str(error.value)
-
-
-def test_structured_reply_coercion_bounds_declines_and_frozen_models():
-    assert parse_lesson({"lesson": None}) is None
-    for data in ({"lesson": None, "extra": "PRIVATE"}, {"lesson": "PRIVATE"}):
-        with pytest.raises(JudgeError) as error:
+    ):
+        data = lesson_reply("PRIVATE_RULE")
+        data["lesson"].update(change)
+        with pytest.raises(JudgeError, match="drafter reply rejected:") as error:
             parse_lesson(data)
+        assert location in str(error.value)
+        assert "PRIVATE_" not in str(error.value)
+
+    assert parse_lesson({"lesson": None}) is None
+    for invalid in ({"lesson": None, "extra": "PRIVATE"}, {"lesson": "PRIVATE"}):
+        with pytest.raises(JudgeError) as error:
+            parse_lesson(invalid)
         assert "PRIVATE" not in str(error.value)
     lesson = parse_lesson(
         lesson_reply(
@@ -1670,9 +1645,23 @@ def test_structured_reply_coercion_bounds_declines_and_frozen_models():
         with pytest.raises(ValueError, match="frozen"):
             setattr(model, field, None)
 
+    bad_row = {
+        "item_id": "i",
+        "drafter": "ollama:m",
+        "lesson": "x",
+        "rule": "r",
+        "kind": "PRIVATE_KIND",
+        "claims": [{"text": "PRIVATE_TEXT", "cited": [], "PRIVATE_KEY": 1}],
+    }
+    with pytest.raises(JudgeError, match="draft row for item 'i' by 'ollama:m'") as error:
+        lesson_from_row(bad_row)
+    assert "kind: Input should be" in str(error.value)
+    assert "claims.0.[unexpected key]: Extra inputs" in str(error.value)
+    assert "PRIVATE" not in str(error.value)
 
-def test_sampler_schema_keyword_set_is_grammar_safe():
-    keywords = set()
+
+def test_lesson_schema_rendering_and_hash_invariants():
+    keywords: set[str] = set()
 
     def visit(schema):
         keywords.update(schema)
@@ -1706,14 +1695,6 @@ def test_sampler_schema_keyword_set_is_grammar_safe():
         assert LESSON_SCHEMA["$defs"][name]["additionalProperties"] is False
     assert LESSON_SCHEMA["additionalProperties"] is False
 
-
-def structured_draft(item_id="i", *, claims=None, drafter="ollama:m"):
-    lesson = parse_lesson(lesson_reply(claims=claims))
-    assert lesson is not None
-    return Draft.from_lesson(item_id, lesson, drafter=drafter, model_snapshot="m", latency_ms=12.0)
-
-
-def test_render_lesson_and_hash_cover_each_structured_field():
     lesson = Lesson(
         rule="Stop `mem serve` before running migrations on the same home.",
         kind="project_fact",
@@ -1750,51 +1731,67 @@ def test_render_lesson_and_hash_cover_each_structured_field():
     assert draft_hash(render_lesson(changed)) != draft_hash(expected)
 
 
-@pytest.mark.parametrize("code", [400, 422])
-def test_openrouter_schema_fallback_once_and_validates_reply(monkeypatch, code):
-    monkeypatch.setenv(REMOTE_ENV, "1")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    bodies = []
+def test_drafter_schema_fallback_and_non_fallback_errors(monkeypatch):
+    def check_fallback(code: int) -> None:
+        bodies: list[Any] = []
 
-    def post(url, body, **kwargs):
-        bodies.append(copy.deepcopy(body))
-        if len(bodies) == 1:
-            raise endpoints.HttpStatusError("schema unsupported", code, latency_ms=7.0)
-        return {"choices": [{"message": {"content": json.dumps(lesson_reply())}}]}, 20.0
+        def post(url, body, **kwargs):
+            bodies.append(copy.deepcopy(body))
+            if len(bodies) == 1:
+                raise endpoints.HttpStatusError("schema unsupported", code, latency_ms=7.0)
+            return {"choices": [{"message": {"content": json.dumps(lesson_reply())}}]}, 20.0
 
-    monkeypatch.setattr(endpoints, "post_json", post)
-    draft = make_drafter("openrouter:m").draft("i", "state")
-    assert bodies[0]["response_format"] == {
-        "type": "json_schema",
-        "json_schema": {
-            "name": "lesson",
-            "schema": LESSON_SCHEMA,
-            "strict": True,
-        },
-    }
-    assert bodies[1]["response_format"] == {"type": "json_object"}
-    assert len(bodies) == 2
-    assert draft.schema_enforced is False
-    assert draft.to_dict()["schema_enforced"] is False
-    assert draft.to_dict()["drafter_version"] == "drafter_v3"
-    assert draft.cited == [3, 5]
-    assert draft.latency_ms == 27.0
+        def rejected(url, body, **kwargs):
+            bodies.append(copy.deepcopy(body))
+            if body["response_format"]["type"] == "json_schema":
+                raise endpoints.HttpStatusError("unsupported", code)
+            return {"choices": [{"message": {"content": '{"lesson":"PRIVATE_INVALID"}'}}]}, 10.0
 
-    def rejected(url, body, **kwargs):
-        bodies.append(copy.deepcopy(body))
-        if body["response_format"]["type"] == "json_schema":
-            raise endpoints.HttpStatusError("unsupported", code)
-        return {"choices": [{"message": {"content": '{"lesson":"PRIVATE_INVALID"}'}}]}, 10.0
+        with monkeypatch.context() as mp:
+            mp.setenv(REMOTE_ENV, "1")
+            mp.setenv("OPENROUTER_API_KEY", "test-key")
+            mp.setattr(endpoints, "post_json", post)
+            draft = make_drafter("openrouter:m").draft("i", "state")
+            assert bodies[0]["response_format"] == {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "lesson",
+                    "schema": LESSON_SCHEMA,
+                    "strict": True,
+                },
+            }
+            assert bodies[1]["response_format"] == {"type": "json_object"}
+            assert len(bodies) == 2
+            assert draft.schema_enforced is False
+            assert draft.to_dict()["schema_enforced"] is False
+            assert draft.to_dict()["drafter_version"] == "drafter_v3"
+            assert draft.cited == [3, 5]
+            assert draft.latency_ms == 27.0
 
-    monkeypatch.setattr(endpoints, "post_json", rejected)
-    with pytest.raises(JudgeError, match="drafter reply rejected") as error:
-        make_drafter("openrouter:m").draft("i", "state")
-    assert "PRIVATE_INVALID" not in str(error.value)
+            mp.setattr(endpoints, "post_json", rejected)
+            with pytest.raises(JudgeError, match="drafter reply rejected") as error:
+                make_drafter("openrouter:m").draft("i", "state")
+            assert "PRIVATE_INVALID" not in str(error.value)
 
+    for code in (400, 422):
+        check_fallback(code)
 
-@pytest.mark.parametrize(
-    ("spec", "code"),
-    [
+    def check_error(spec: str, code: int) -> None:
+        calls: list[int] = []
+
+        def post(*args, **kwargs):
+            calls.append(1)
+            raise endpoints.HttpStatusError("rejected", code)
+
+        with monkeypatch.context() as mp:
+            mp.setenv(REMOTE_ENV, "1")
+            mp.setenv("OPENROUTER_API_KEY", "test-key")
+            mp.setattr(endpoints, "post_json", post)
+            with pytest.raises(JudgeError, match="rejected"):
+                make_drafter(spec).draft("i", "state")
+            assert len(calls) == (2 if spec == "openrouter:m" and code == 400 else 1)
+
+    for spec, code in (
         ("openrouter:m", 500),
         ("openrouter:m", 503),
         ("openrouter:m", 401),
@@ -1802,21 +1799,8 @@ def test_openrouter_schema_fallback_once_and_validates_reply(monkeypatch, code):
         ("openrouter:m", 429),
         ("llamacpp:m", 400),
         ("openrouter:m", 400),
-    ],
-)
-def test_schema_fallback_does_not_swallow_server_or_repeated_errors(monkeypatch, spec, code):
-    monkeypatch.setenv(REMOTE_ENV, "1")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-    calls = []
-
-    def post(*args, **kwargs):
-        calls.append(1)
-        raise endpoints.HttpStatusError("rejected", code)
-
-    monkeypatch.setattr(endpoints, "post_json", post)
-    with pytest.raises(JudgeError, match="rejected"):
-        make_drafter(spec).draft("i", "state")
-    assert len(calls) == (2 if spec == "openrouter:m" and code == 400 else 1)
+    ):
+        check_error(spec, code)
 
 
 def test_claim_questions_aggregation_and_rules():
@@ -1872,7 +1856,7 @@ def test_claim_questions_aggregation_and_rules():
 # Metrics
 
 
-def test_metrics_known_values():
+def test_metrics_known_values_and_cascade_gate_choice():
     assert metrics.auroc([0.9, 0.8, 0.2, 0.1], [True, True, False, False]) == 1.0
     assert metrics.auroc([0.1, 0.2, 0.8, 0.9], [True, True, False, False]) == 0.0
     assert metrics.auroc([0.5, 0.5, 0.5], [True, False, True]) == 0.5
@@ -1888,8 +1872,6 @@ def test_metrics_known_values():
     assert metrics.paired_discrimination([(0.9, 0.1), (0.5, 0.5), (0.1, 0.9)]) == 0.5
     assert metrics.accuracy([], []) is None
 
-
-def test_cascade_and_gate_choice():
     conf = [0.9, 0.9, 0.6, 0.6]
     cheap_ok = [True, True, False, True]
     exp_ok = [True, True, True, True]
@@ -1946,6 +1928,7 @@ def _verdict(
     drafter: str | None = "ollama:m",
     *,
     v1: bool = False,
+    run_id: str = "syn",
 ) -> dict:
     def ans(value, probs, confidence):
         return {
@@ -1982,7 +1965,7 @@ def _verdict(
             "none", {"none": 0.7, "harness": 0.1, "project_docs": 0.1, "tooling": 0.1}, 0.7
         )
     row: dict[str, Any] = {
-        "run_id": "syn",
+        "run_id": run_id,
         "item_id": item_id,
         "backend": backend,
         "projection_hash": f"h{i}",
@@ -2002,12 +1985,19 @@ def _verdict(
     return row
 
 
-def synthetic_run(tmp_path: Path, *, n: int = 20, v1: bool = False) -> RunStore:
+def synthetic_run(
+    tmp_path: Path,
+    *,
+    n: int = 20,
+    v1: bool = False,
+    cfg: Config | None = None,
+    run_id: str = "syn",
+) -> RunStore:
     """A current run with legacy-shaped drafts and labels, exercising the draft-label fallback.
     `v1` builds an exp2-shaped run: no drafter on verdicts,
     `supported`/`generalizable`/`enforced_by` on the item."""
-    cfg = Config(home=tmp_path / "exp")
-    store = RunStore(cfg, "syn")
+    cfg = cfg or Config(home=tmp_path / "exp")
+    store = RunStore(cfg, run_id)
     store.create(
         {"questions_version": "questions_v1" if v1 else QUESTIONS_VERSION, "thresholds": {}}
     )
@@ -2091,9 +2081,23 @@ def synthetic_run(tmp_path: Path, *, n: int = 20, v1: bool = False) -> RunStore:
         # rules: right except on items 3 and 8, with low confidence when wrong
         wrong = i in (3, 8)
         p = (0.3 if failed else 0.6) if wrong else (0.85 if failed else 0.15)
-        rules.append(_verdict(item_id, i, failed, "rules", p, 0.55 if wrong else 0.85, 2.0, v1=v1))
+        rules.append(
+            _verdict(
+                item_id, i, failed, "rules", p, 0.55 if wrong else 0.85, 2.0, v1=v1, run_id=run_id
+            )
+        )
         llm.append(
-            _verdict(item_id, i, failed, "llm:ref", 0.95 if failed else 0.05, 0.95, 4000.0, v1=v1)
+            _verdict(
+                item_id,
+                i,
+                failed,
+                "llm:ref",
+                0.95 if failed else 0.05,
+                0.95,
+                4000.0,
+                v1=v1,
+                run_id=run_id,
+            )
         )
     store.write_jsonl(store.items_path, items)
     store.write_jsonl(store.labels_path, labels)
@@ -2158,10 +2162,13 @@ def split_ids(store: RunStore, split: str) -> list[str]:
     return [i["item_id"] for i in store.items() if i["split"] == split]
 
 
-def test_freeze_refuses_while_calibration_items_are_unlabeled(tmp_path):
-    """Thresholds are chosen once. Chosen on part of the calibration split, they stayed
-    chosen, and nothing said how much of it they were chosen on."""
-    store = synthetic_run(tmp_path)
+def test_freeze_enforces_complete_calibration_labels_and_partial_flag(
+    tmp_path, monkeypatch, capsys
+):
+    """Thresholds freeze only when calibration labels are complete unless --partial is passed."""
+    from agent_memory.cli import main
+
+    store = synthetic_run(tmp_path / "unlabeled")
     calibration = split_ids(store, "calibration")
     drop_labels(store, calibration[0], calibration[5])
     before = store.run_json.read_bytes()
@@ -2180,22 +2187,18 @@ def test_freeze_refuses_while_calibration_items_are_unlabeled(tmp_path):
     assert said in text
     assert said in build_report(store)
 
-
-def test_a_complete_freeze_is_stored_as_before(tmp_path):
-    store = synthetic_run(tmp_path)
+    complete = synthetic_run(tmp_path / "complete")
     # A held-out item without a label takes nothing from the thresholds.
-    drop_labels(store, split_ids(store, "held_out")[0])
+    drop_labels(complete, split_ids(complete, "held_out")[0])
     # Allowing a partial freeze does not make one.
-    text = build_report(store, freeze=True, partial=True)
-    assert set(store.read_run()["frozen"]) == {"frozen_at", "reference", "backends"}
-    assert "not fully labeled" not in text
+    complete_text = build_report(complete, freeze=True, partial=True)
+    assert set(complete.read_run()["frozen"]) == {"frozen_at", "reference", "backends"}
+    assert "not fully labeled" not in complete_text
 
-
-def test_freeze_counts_a_label_with_questions_left(tmp_path):
-    store = synthetic_run(tmp_path)
-    first = split_ids(store, "calibration")[0]
+    questions_left = synthetic_run(tmp_path / "questions-left")
+    first = split_ids(questions_left, "calibration")[0]
     # A second drafter came after the labels, so nobody has answered for its draft.
-    store.add_draft(
+    questions_left.add_draft(
         {
             "item_id": first,
             "lesson": "Another lesson.",
@@ -2208,50 +2211,45 @@ def test_freeze_counts_a_label_with_questions_left(tmp_path):
         }
     )
     with pytest.raises(JudgeError, match="1 of 12 calibration items are not fully labeled") as no:
-        build_report(store, freeze=True)
+        build_report(questions_left, freeze=True)
     assert "(0 without a label, 1 with questions left)" in str(no.value)
     # It is the one item a labeling session would open, so `mem judge label` finishes it.
-    assert [item["item_id"] for item in LabelController(store).todo] == [first]
+    assert [item["item_id"] for item in LabelController(questions_left).todo] == [first]
     # The same draft on a held-out item is not the freeze's concern.
-    store.write_jsonl(
-        store.drafts_path,
+    questions_left.write_jsonl(
+        questions_left.drafts_path,
         [
-            {**row, "item_id": split_ids(store, "held_out")[0]}
+            {**row, "item_id": split_ids(questions_left, "held_out")[0]}
             if row["drafter"] == "llamacpp:x"
             else row
-            for row in store.read_jsonl(store.drafts_path)
+            for row in questions_left.read_jsonl(questions_left.drafts_path)
         ],
     )
-    build_report(store, freeze=True)
+    build_report(questions_left, freeze=True)
 
-
-def test_an_older_run_is_complete_when_every_calibration_item_has_a_label(tmp_path):
-    """Its labels answer the questions of their day, and the labeler no longer opens it."""
-    store = synthetic_run(tmp_path, v1=True)
-    drop_labels(store, split_ids(store, "calibration")[0])
+    older = synthetic_run(tmp_path / "older-v1", v1=True)
+    drop_labels(older, split_ids(older, "calibration")[0])
     with pytest.raises(JudgeError, match="1 of 12 calibration items have no label") as no:
-        build_report(store, freeze=True)
+        build_report(older, freeze=True)
     assert "can no longer be labeled" in str(no.value)
     assert "--partial" in str(no.value)
-    build_report(store, freeze=True, partial=True)
-    assert store.read_run()["frozen"]["partial"] == {"calibration": 12, "unlabeled": 1}
+    build_report(older, freeze=True, partial=True)
+    assert older.read_run()["frozen"]["partial"] == {"calibration": 12, "unlabeled": 1}
 
-
-def test_report_freeze_needs_partial_said_on_the_command_line(tmp_path, monkeypatch, capsys):
-    from agent_memory.cli import main
-
-    monkeypatch.delenv("AGENT_MEMORY_HOME", raising=False)
-    store = synthetic_run(tmp_path)
-    drop_labels(store, split_ids(store, "calibration")[0])
-    report = ["--home", str(tmp_path / "exp"), "judge", "report", "--run", "syn", "--raw"]
-    assert main([*report, "--freeze"]) == 1
-    assert "1 of 12 calibration items are not fully labeled" in capsys.readouterr().err
-    assert not store.read_run().get("frozen")
-    # Without --freeze there is nothing for --partial to allow.
-    assert main([*report, "--partial"]) == 2
-    assert not store.read_run().get("frozen")
-    assert main([*report, "--freeze", "--partial"]) == 0
-    assert store.read_run()["frozen"]["partial"]["unlabeled"] == 1
+    with monkeypatch.context() as mp:
+        mp.delenv("AGENT_MEMORY_HOME", raising=False)
+        cli_dir = tmp_path / "cli-partial"
+        cli_store = synthetic_run(cli_dir)
+        drop_labels(cli_store, split_ids(cli_store, "calibration")[0])
+        report = ["--home", str(cli_dir / "exp"), "judge", "report", "--run", "syn", "--raw"]
+        assert main([*report, "--freeze"]) == 1
+        assert "1 of 12 calibration items are not fully labeled" in capsys.readouterr().err
+        assert not cli_store.read_run().get("frozen")
+        # Without --freeze there is nothing for --partial to allow.
+        assert main([*report, "--partial"]) == 2
+        assert not cli_store.read_run().get("frozen")
+        assert main([*report, "--freeze", "--partial"]) == 0
+        assert cli_store.read_run()["frozen"]["partial"]["unlabeled"] == 1
 
 
 def test_report_still_reads_a_questions_v1_run(tmp_path):
@@ -2308,8 +2306,16 @@ def test_report_cli_keeps_raw_stdout_clean_and_warns_about_width(tmp_path, capsy
     assert "Versions: unknown, unknown, questions_v4" in out
 
 
-def test_labeling_shows_rubric_cited_evidence_and_incomplete(tmp_path):
-    from agent_memory.judge.labeling import cited_entries
+def test_labeling_cited_entries_and_per_claim_round_trip():
+    from agent_memory.judge.labeling import (
+        assemble,
+        changed_values,
+        cited_entries,
+        missing_steps,
+        order_drafts,
+        raw_answers,
+        steps_for,
+    )
 
     projection = (
         "Coding-agent turn. project=p closed_by=next_message\n[1] USER: please run the tests\n"
@@ -2321,6 +2327,57 @@ def test_labeling_shows_rubric_cited_evidence_and_incomplete(tmp_path):
     assert entries[0][1] == "[2] TOOL Execute: uv run pytest\n  result: 3 failed"
     long = "[1] USER: " + "x" * 1000
     assert cited_entries(long, [1])[0][1].endswith("…")
+
+    draft = structured_draft(
+        claims=[
+            {"text": "First claim.", "cited": [1]},
+            {"text": "Second claim.", "cited": []},
+        ]
+    )
+    views = order_drafts("i", [draft.to_dict()], 1)
+    assert len(views[0].claims) == 2
+    raw = {
+        "failed": "n",
+        "worth_remembering": "n",
+        "A.c1.grounded": "y",
+        "A.c1.faithful": "y",
+        "A.c2.grounded": "n",
+        "A.c2.faithful": "n",
+        "A.rule_supported": "n",
+        "A.generalizable": "1",
+        "A.enforced_by": "1",
+        "A.store_exact": "n",
+        "note": "",
+    }
+    assert steps_for(raw, views, False) == list(raw)
+    row = assemble(raw, views, False)
+    entry = row["drafts"]["ollama:m"]
+    assert entry == {
+        "slot": "A",
+        "draft_hash": draft_hash(draft.lesson),
+        "declined": False,
+        "claims": [{"grounded": True, "faithful": True}, {"grounded": False, "faithful": False}],
+        "grounded": False,
+        "faithful": False,
+        "rule_supported": False,
+        "store_exact": False,
+        "generalizable": 1,
+        "enforced_by": "none",
+    }
+    assert raw_answers(row, views) == raw
+    assert missing_steps(row, views, False) == []
+    edited = assemble({**raw, "A.c1.grounded": "n"}, views, False)
+    assert changed_values(row, edited) == {"drafts.ollama:m.claims.1.grounded": True}
+    partial = assemble(
+        {key: value for key, value in raw.items() if not key.startswith("A.c2")}, views, False
+    )
+    assert partial["drafts"]["ollama:m"]["grounded"] is None
+    assert missing_steps(partial, views, False) == ["A.c2.grounded", "A.c2.faithful"]
+    partial = assemble({"A.c1.grounded": "n"}, views, False)
+    assert partial["drafts"]["ollama:m"]["grounded"] is False
+    complete = assemble({**raw, "A.c2.grounded": "y", "A.c2.faithful": "y"}, views, False)
+    assert complete["drafts"]["ollama:m"]["grounded"] is True
+    assert complete["drafts"]["ollama:m"]["faithful"] is True
 
 
 def test_post_json_retries_one_timeout(monkeypatch):
@@ -2469,10 +2526,10 @@ def test_drafter_caps_output_and_draft_items_skips_bad_items(tmp_path, monkeypat
     assert len(unanswered) == 3
 
 
-def test_draft_stops_after_three_failures_and_keeps_what_it_wrote(tmp_path, monkeypatch):
+def test_draft_early_stop_on_server_or_unstarted_faults_but_not_slow_items(tmp_path, monkeypatch):
     from agent_memory.judge import pipeline
 
-    store = synthetic_run(tmp_path, n=6)
+    store = synthetic_run(tmp_path / "stops", n=6)
     store.drafts_path.unlink()
     bodies: list[Any] = []
 
@@ -2483,13 +2540,14 @@ def test_draft_stops_after_three_failures_and_keeps_what_it_wrote(tmp_path, monk
         reply = json.dumps(lesson_reply("Run tests first.", cited=(1,)))
         return {"model": "m", "message": {"content": reply}}, 12.0
 
-    monkeypatch.setattr(endpoints, "post_json", one_then_down)
-    warnings: list[str] = []
-    with pytest.raises(
-        JudgeError,
-        match="ollama:m: stopped, the model server could not be reached 3 times in a row",
-    ):
-        pipeline.draft_items(store.cfg, "syn", "ollama:m", store=store, warn=warnings.append)
+    with monkeypatch.context() as mp:
+        mp.setattr(endpoints, "post_json", one_then_down)
+        warnings: list[str] = []
+        with pytest.raises(
+            JudgeError,
+            match="ollama:m: stopped, the model server could not be reached 3 times in a row",
+        ):
+            pipeline.draft_items(store.cfg, "syn", "ollama:m", store=store, warn=warnings.append)
     assert len(bodies) == 4  # Two of the six items were never asked for.
     assert len(warnings) == 3
     assert len(store.read_jsonl(store.drafts_path)) == 1
@@ -2505,10 +2563,42 @@ def test_draft_stops_after_three_failures_and_keeps_what_it_wrote(tmp_path, monk
         bodies.append(body)
         return {"model": "m", "message": {"content": "{"}, "done_reason": "length"}, 5.0
 
-    monkeypatch.setattr(endpoints, "post_json", cut_off)
-    with pytest.raises(JudgeError, match="3 failures in a row and nothing written yet"):
-        pipeline.draft_items(store.cfg, "syn", "ollama:m", store=store)
+    with monkeypatch.context() as mp:
+        mp.setattr(endpoints, "post_json", cut_off)
+        with pytest.raises(JudgeError, match="3 failures in a row and nothing written yet"):
+            pipeline.draft_items(store.cfg, "syn", "ollama:m", store=store)
     assert [b["options"]["num_predict"] for b in bodies] == [700, 2100] * 3
+
+    # Timeouts may be the item's doing: three slow items do not stop the drafts behind them.
+    slow_store = synthetic_run(tmp_path / "slow", n=6)
+    slow_store.drafts_path.unlink()
+
+    def timing_out(*slow: int):
+        calls: list[Any] = []
+
+        def post(url, body, **kwargs):
+            calls.append(body)
+            if len(calls) in slow:
+                raise endpoints.EgressError("http://x: timed out after 300s")
+            reply = json.dumps(lesson_reply("Run tests first.", cited=(1,)))
+            return {"model": "m", "message": {"content": reply}}, 12.0
+
+        return post
+
+    def draft(**more: Any):
+        return pipeline.draft_items(slow_store.cfg, "syn", "ollama:m", store=slow_store, **more)
+
+    # The first command is cut short after the three slow items.
+    with monkeypatch.context() as mp:
+        mp.setattr(endpoints, "post_json", timing_out(2, 3, 4))
+        first = draft(limit=4)
+    assert (first.written, first.failed) == (1, 3)
+    # The next one meets them first, skips them again, and drafts the two behind them.
+    with monkeypatch.context() as mp:
+        mp.setattr(endpoints, "post_json", timing_out(1, 2, 3))
+        second = draft()
+    assert (second.written, second.failed) == (2, 3)
+    assert slow_store.read_run()["drafters"]["ollama:m"]["drafts"] == 3
 
 
 def _raising(fault: Exception):
@@ -2553,61 +2643,45 @@ def test_only_a_server_that_was_not_reached_counts_against_the_server(monkeypatc
         assert not isinstance(raised.value, ServerUnreachable), fault
 
 
-def test_three_slow_items_do_not_stop_the_drafts_behind_them(tmp_path, monkeypatch):
-    """A timeout may be the item's doing, a long turn. Counted against the model server,
-    three such items at the head of a run's unfinished work stopped every rerun there."""
-    from agent_memory.judge import pipeline
-
-    store = synthetic_run(tmp_path, n=6)
-    store.drafts_path.unlink()
-
-    def timing_out(*slow: int):
-        calls: list[Any] = []
-
-        def post(url, body, **kwargs):
-            calls.append(body)
-            if len(calls) in slow:
-                raise endpoints.EgressError("http://x: timed out after 300s")
-            reply = json.dumps(lesson_reply("Run tests first.", cited=(1,)))
-            return {"model": "m", "message": {"content": reply}}, 12.0
-
-        return post
-
-    def draft(**more: Any):
-        return pipeline.draft_items(store.cfg, "syn", "ollama:m", store=store, **more)
-
-    # The first command is cut short after the three slow items.
-    monkeypatch.setattr(endpoints, "post_json", timing_out(2, 3, 4))
-    first = draft(limit=4)
-    assert (first.written, first.failed) == (1, 3)
-    # The next one meets them first, skips them again, and drafts the two behind them.
-    monkeypatch.setattr(endpoints, "post_json", timing_out(1, 2, 3))
-    second = draft()
-    assert (second.written, second.failed) == (2, 3)
-    assert store.read_run()["drafters"]["ollama:m"]["drafts"] == 3
+_LLM_DEFAULTS = {
+    "failed": "no",
+    "incomplete": "no",
+    "category": "none",
+    "generalizable": "1",
+    "enforced": "none",
+}
 
 
-REAL_RULES_DECIDE = RulesBackend.decide
+def _llm_json_reply(prompt: str, model: str = "m", latency_ms: float = 10.0) -> tuple[dict, float]:
+    data = {
+        qid: {"answer": _LLM_DEFAULTS.get(qid, "yes"), "probability": 0.9}
+        for qid in re.findall(r'- id "([^"]+)"', prompt)
+    }
+    return {"model": model, "message": {"content": json.dumps(data)}}, latency_ms
 
 
-def scripted_rules(monkeypatch, store: RunStore, script: str) -> list[str]:
-    """Make the rules backend treat the run's items, in order, as the script says: `ok`
-    answers, `own` fails for a reason of the item's own, and `down` cannot reach the model
-    server. Returns the ids of the items it is asked about, once each and in order."""
-    plan = dict(zip([i["item_id"] for i in store.items()], script.split(), strict=True))
+def scripted_llm(monkeypatch, store: RunStore, script: str) -> list[str]:
+    """Make `llm:*` treat the run's items, in order, as the script says over the HTTP
+    transport boundary: `ok` answers with valid JSON, `own` fails with HTTP 500, and `down`
+    raises endpoints.Unreachable. Returns the ids of the items asked, once each in order."""
+    entries = [
+        (item["item_id"], store.read_projection(item["item_id"]), outcome)
+        for item, outcome in zip(store.items(), script.split(), strict=True)
+    ]
     asked: list[str] = []
 
-    def decide(self, inp, questions):
-        if inp.item_id not in asked:
-            asked.append(inp.item_id)
-        outcome = plan[inp.item_id]
+    def post(url, body, **kwargs):
+        prompt = body["messages"][-1]["content"]
+        item_id, outcome = next((iid, out) for iid, proj, out in entries if proj in prompt)
+        if item_id not in asked:
+            asked.append(item_id)
         if outcome == "down":
-            raise ServerUnreachable("http://x: connection refused")
+            raise endpoints.Unreachable("http://x: connection refused")
         if outcome == "own":
-            raise JudgeError("judge ran out of tokens; JSON incomplete: ''")
-        return REAL_RULES_DECIDE(self, inp, questions)
+            raise endpoints.HttpStatusError("http://x: HTTP 500", 500)
+        return _llm_json_reply(prompt, model=body["model"])
 
-    monkeypatch.setattr(RulesBackend, "decide", decide)
+    monkeypatch.setattr(endpoints, "post_json", post)
     return asked
 
 
@@ -2615,39 +2689,38 @@ def test_decide_skips_an_item_that_fails_and_says_so(tmp_path, monkeypatch):
     from agent_memory.judge import pipeline
 
     store = synthetic_run(tmp_path, n=3)
-    store.verdicts_path("rules").unlink()
     cfg = Config(home=tmp_path / "exp")
     items = store.read_jsonl(store.items_path)
     bad = items[0]["item_id"]
     # The first item of a fresh run fails for a reason of its own. That used to end the
     # command, and every rerun after it at the same item.
-    scripted_rules(monkeypatch, store, "own ok ok")
+    scripted_llm(monkeypatch, store, "own ok ok")
     logs: list[str] = []
     warnings: list[str] = []
     summary = pipeline.decide_items(
         cfg,
         "syn",
-        ["rules"],
+        ["llm:m"],
         store=store,
         record_events=False,
         log=logs.append,
         warn=warnings.append,
     )
-    assert summary.written == {"rules": 2}
-    assert summary.failed == {"rules": 1}
+    assert summary.written == {"llm:m": 2}
+    assert summary.failed == {"llm:m": 1}
     assert any(f"item {bad} failed" in line for line in warnings)
     assert any("1 verdict(s) failed" in line for line in warnings)
     assert not any("failed" in line for line in logs)
-    verdicts = store.read_jsonl(store.verdicts_path("rules"))
+    verdicts = store.read_jsonl(store.verdicts_path("llm:m"))
     assert [v["item_id"] for v in verdicts] == [items[1]["item_id"], items[2]["item_id"]]
     last = verdicts[-1]
     assert last["drafter"] == "ollama:m"
     assert last["draft_hash"] == draft_hash("Lesson 2.")
     assert set(last["answers"]) == {q.id for q in ALL_QUESTIONS}
     # The next command asks the skipped item again, and only that one.
-    asked = scripted_rules(monkeypatch, store, "ok ok ok")
-    again = pipeline.decide_items(cfg, "syn", ["rules"], store=store, record_events=False)
-    assert (again.written, again.failed) == ({"rules": 1}, {"rules": 0})
+    asked = scripted_llm(monkeypatch, store, "ok ok ok")
+    again = pipeline.decide_items(cfg, "syn", ["llm:m"], store=store, record_events=False)
+    assert (again.written, again.failed) == ({"llm:m": 1}, {"llm:m": 0})
     assert asked == [bad]
 
 
@@ -2676,38 +2749,92 @@ def test_decide_stops_only_when_the_fault_is_not_the_items(
     from agent_memory.judge import pipeline
 
     store = synthetic_run(tmp_path, n=len(script.split()))
-    store.verdicts_path("rules").unlink()
-    seen = scripted_rules(monkeypatch, store, script)
+    seen = scripted_llm(monkeypatch, store, script)
 
     def decide():
-        return pipeline.decide_items(store.cfg, "syn", ["rules"], store=store, record_events=False)
+        return pipeline.decide_items(store.cfg, "syn", ["llm:m"], store=store, record_events=False)
 
     if stops is None:
         summary = decide()
-        assert summary.written == {"rules": written}
-        assert summary.failed == {"rules": len(script.split()) - written}
+        assert summary.written == {"llm:m": written}
+        assert summary.failed == {"llm:m": len(script.split()) - written}
     else:
         with pytest.raises(JudgeError, match=stops) as stopped:
             decide()
-        assert str(stopped.value).startswith("rules: stopped, ")
+        assert str(stopped.value).startswith("llm:m: stopped, ")
     # No item after the one that stopped the run is asked, and what was written stays.
     assert len(seen) == asked
-    assert len(store.read_jsonl(store.verdicts_path("rules"))) == written
+    assert len(store.read_jsonl(store.verdicts_path("llm:m"))) == written
 
 
-def test_a_stopped_decide_still_records_the_verdicts_it_wrote(tmp_path, monkeypatch):
+def test_stopped_decide_and_skipped_live_record_written_decision_events(
+    live_cfg, live_client, tmp_path, monkeypatch, capsys
+):
+    from agent_memory.cli import main
+    from agent_memory.db import sql_literal
     from agent_memory.judge import pipeline
 
-    store = synthetic_run(tmp_path, n=5)
-    store.verdicts_path("rules").unlink()
-    scripted_rules(monkeypatch, store, "ok ok down down down")
-    records: list[Any] = []
-    monkeypatch.setattr(pipeline, "_record", lambda cfg, batch, warn: records.extend(batch))
-    monkeypatch.setattr(pipeline, "require_judge_agent", lambda cfg: None)
-    with pytest.raises(JudgeError, match="rules: stopped"):
-        pipeline.decide_items(store.cfg, "syn", ["rules"], store=store)
-    # A decision event for each verdict on disk, though the command ended in an error.
-    assert len(records) == len(store.read_jsonl(store.verdicts_path("rules"))) == 2
+    run_id = "stopped-records"
+    store = synthetic_run(tmp_path / "stopped", n=5, cfg=live_cfg, run_id=run_id)
+    with monkeypatch.context() as mp:
+        scripted_llm(mp, store, "ok ok down down down")
+        with pytest.raises(JudgeError, match="llm:m: stopped"):
+            pipeline.decide_items(live_cfg, run_id, ["llm:m"], store=store)
+    # A decision event in DuckDB for each verdict on disk, though the command ended in an error.
+    assert len(store.read_jsonl(store.verdicts_path("llm:m"))) == 2
+    _, rows = live_client.query(
+        "SELECT e.event_id::VARCHAR, CAST(e.payload AS JSON)::VARCHAR "
+        "FROM events e JOIN sessions s USING (session_id) "
+        f"WHERE e.kind = 'decision' AND s.harness_session_id = {sql_literal(f'judge-{run_id}')}"
+    )
+    assert len(rows) == 2
+    assert {json.loads(raw)["judge"]["backend"] for _, raw in rows} == {"llm:m"}
+
+    live_run_id = "live-skip"
+    live_store = synthetic_run(tmp_path / "live-skip", cfg=live_cfg, run_id=live_run_id)
+    build_report(live_store, freeze=True)
+    day = live_store.live_day("2026-01-02")
+    day.create(
+        {
+            "parent_run": live_run_id,
+            "live_day": "2026-01-02",
+            "frozen": live_store.read_run()["frozen"],
+            "questions_version": QUESTIONS_VERSION,
+        }
+    )
+    items = live_store.items()[:3]
+    day.write_items(items)
+    for item in items:
+        day.write_projection(item["item_id"], live_store.read_projection(item["item_id"]))
+    empty_sessions = tmp_path / "empty-sessions"
+    empty_sessions.mkdir()
+    with monkeypatch.context() as mp:
+        mp.delenv("AGENT_MEMORY_HOME", raising=False)
+        scripted_llm(mp, day, "ok own ok")
+        live = [
+            "judge",
+            "live",
+            "--run",
+            live_run_id,
+            "--since",
+            "2026-01-01",
+            "--day",
+            "2026-01-02",
+            "--sessions-dir",
+            str(empty_sessions),
+            "--backend",
+            "llm:m",
+        ]
+        assert main(["--home", str(live_cfg.home), "--port", str(live_cfg.port), *live]) == 1
+    out = " ".join(capsys.readouterr().out.split())
+    assert "verdicts {'llm:m': 2}; 1 failed, rerun to retry" in out
+    assert len(day.read_jsonl(day.verdicts_path("llm:m"))) == 2
+    live_session = sql_literal(f"judge-{live_run_id}")
+    _, live_rows = live_client.query(
+        "SELECT count(*) FROM events e JOIN sessions s USING (session_id) "
+        f"WHERE e.kind = 'decision' AND s.harness_session_id = {live_session}"
+    )
+    assert live_rows[0][0] == 2
 
 
 def test_judge_commands_exit_1_when_an_item_was_skipped(tmp_path, monkeypatch, capsys):
@@ -2715,19 +2842,18 @@ def test_judge_commands_exit_1_when_an_item_was_skipped(tmp_path, monkeypatch, c
 
     monkeypatch.delenv("AGENT_MEMORY_HOME", raising=False)
     store = synthetic_run(tmp_path, n=3)
-    store.verdicts_path("rules").unlink()
     home = str(tmp_path / "exp")
-    decide = ["--home", home, "judge", "decide", "--run", "syn", "--backend", "rules"]
-    scripted_rules(monkeypatch, store, "ok own ok")
+    decide = ["--home", home, "judge", "decide", "--run", "syn", "--backend", "llm:m"]
+    scripted_llm(monkeypatch, store, "ok own ok")
     assert main([*decide, "--no-events"]) == 1
     out, err = capsys.readouterr()
     # The run was not cut short: the items either side of the failed one have verdicts.
-    assert len(store.read_jsonl(store.verdicts_path("rules"))) == 2
+    assert len(store.read_jsonl(store.verdicts_path("llm:m"))) == 2
     assert "new verdicts" in out
     assert "1 verdict(s) failed" in err
-    scripted_rules(monkeypatch, store, "ok ok ok")
+    scripted_llm(monkeypatch, store, "ok ok ok")
     assert main([*decide, "--no-events"]) == 0
-    assert len(store.read_jsonl(store.verdicts_path("rules"))) == 3
+    assert len(store.read_jsonl(store.verdicts_path("llm:m"))) == 3
 
     store.drafts_path.unlink()
     bodies: list[Any] = []
@@ -2748,37 +2874,6 @@ def test_judge_commands_exit_1_when_an_item_was_skipped(tmp_path, monkeypatch, c
     assert len(store.read_jsonl(store.drafts_path)) == 3
 
 
-def test_live_exits_1_when_an_item_was_skipped(tmp_path, monkeypatch, capsys):
-    from agent_memory.cli import main
-    from agent_memory.judge import pipeline
-
-    monkeypatch.delenv("AGENT_MEMORY_HOME", raising=False)
-    store = synthetic_run(tmp_path)
-    build_report(store, freeze=True)
-    day = store.live_day("2026-01-02")
-    day.create(
-        {
-            "parent_run": "syn",
-            "live_day": "2026-01-02",
-            "frozen": store.read_run()["frozen"],
-            "questions_version": QUESTIONS_VERSION,
-        }
-    )
-    items = store.items()[:3]
-    day.write_items(items)
-    for item in items:
-        day.write_projection(item["item_id"], store.read_projection(item["item_id"]))
-    monkeypatch.setattr(pipeline, "import_sessions", lambda *a, **k: pipeline.ImportSummary())
-    monkeypatch.setattr(pipeline, "require_judge_agent", lambda cfg: None)
-    monkeypatch.setattr(pipeline, "_record", lambda cfg, batch, warn: None)
-    scripted_rules(monkeypatch, day, "ok own ok")
-    live = ["judge", "live", "--run", "syn", "--since", "2026-01-01", "--day", "2026-01-02"]
-    assert main(["--home", str(tmp_path / "exp"), *live]) == 1
-    out = " ".join(capsys.readouterr().out.split())
-    assert "verdicts {'rules': 2}; 1 failed, rerun to retry" in out
-    assert len(day.read_jsonl(day.verdicts_path("rules"))) == 2
-
-
 def test_decide_items_judges_each_draft_and_reuses_turn_answers(tmp_path, monkeypatch):
     from agent_memory.judge import pipeline
 
@@ -2787,6 +2882,7 @@ def test_decide_items_judges_each_draft_and_reuses_turn_answers(tmp_path, monkey
     store.verdicts_path("llm:ref").unlink()
     cfg = Config(home=tmp_path / "exp")
     ids = [i["item_id"] for i in store.read_jsonl(store.items_path)]
+    projections = [(iid, store.read_projection(iid)) for iid in ids]
     # ollama:m drafted everything; llamacpp:x drafted item 0, declined item 1, skipped item 2.
     store.write_jsonl(
         store.drafts_path,
@@ -2797,18 +2893,24 @@ def test_decide_items_judges_each_draft_and_reuses_turn_answers(tmp_path, monkey
         append=True,
     )
     turn_calls: list[str] = []
-    real_decide = RulesBackend.decide
+    draft_calls: list[str] = []
 
-    def counting(self, inp, questions):
-        if questions is TURN_QUESTIONS:
-            turn_calls.append(inp.item_id)
-        return real_decide(self, inp, questions)
+    def post(url, body, **kwargs):
+        prompt = body["messages"][-1]["content"]
+        item_id = next(iid for iid, proj in projections if proj in prompt)
+        qids = set(re.findall(r'- id "([^"]+)"', prompt))
+        if qids == {q.id for q in TURN_QUESTIONS}:
+            turn_calls.append(item_id)
+        else:
+            draft_calls.append(item_id)
+        return _llm_json_reply(prompt, model=body["model"], latency_ms=12.0)
 
-    monkeypatch.setattr(RulesBackend, "decide", counting)
-    summary = pipeline.decide_items(cfg, "syn", ["rules"], store=store, record_events=False)
-    assert summary.written == {"rules": 5}
+    monkeypatch.setattr(endpoints, "post_json", post)
+    summary = pipeline.decide_items(cfg, "syn", ["llm:m"], store=store, record_events=False)
+    assert summary.written == {"llm:m": 5}
     assert sorted(turn_calls) == sorted(ids)  # once per item, not per draft
-    rows = store.read_jsonl(store.verdicts_path("rules"))
+    assert len(draft_calls) == 4  # declined item 1 skips Stage B
+    rows = store.read_jsonl(store.verdicts_path("llm:m"))
     by_key = {(r["item_id"], r["drafter"]): r for r in rows}
     assert set(by_key) == {
         (ids[0], "llamacpp:x"),
@@ -2856,33 +2958,39 @@ def test_decide_items_judges_each_draft_and_reuses_turn_answers(tmp_path, monkey
 
     # Resume: a late draft on item 2 gets one new row, with turn answers copied from the stored one.
     turn_calls.clear()
+    draft_calls.clear()
     store.write_jsonl(
         store.drafts_path,
         [{"item_id": ids[2], "lesson": "Late.", "drafter": "llamacpp:x"}],
         append=True,
     )
-    again = pipeline.decide_items(cfg, "syn", ["rules"], store=store, record_events=False)
-    assert again.written == {"rules": 1}
+    again = pipeline.decide_items(cfg, "syn", ["llm:m"], store=store, record_events=False)
+    assert again.written == {"llm:m": 1}
     assert turn_calls == []
-    rows = store.read_jsonl(store.verdicts_path("rules"))
+    assert draft_calls == [ids[2]]
+    rows = store.read_jsonl(store.verdicts_path("llm:m"))
     assert len(rows) == 6
     late = next(r for r in rows if (r["item_id"], r["drafter"]) == (ids[2], "llamacpp:x"))
     assert late["stage_a_reused"] is True
     assert late["draft_hash"] == draft_hash("Late.")
     # A changed lesson supersedes only its own row.
+    turn_calls.clear()
+    draft_calls.clear()
     drafts = store.read_jsonl(store.drafts_path)
     for d in drafts:
         if d["item_id"] == ids[0] and d["drafter"] == "ollama:m":
             d["lesson"] = "Rewritten."
     store.write_jsonl(store.drafts_path, drafts)
-    again = pipeline.decide_items(cfg, "syn", ["rules"], store=store, record_events=False)
-    assert again.written == {"rules": 1}
-    rows = store.read_jsonl(store.verdicts_path("rules"))
+    again = pipeline.decide_items(cfg, "syn", ["llm:m"], store=store, record_events=False)
+    assert again.written == {"llm:m": 1}
+    assert turn_calls == []
+    assert draft_calls == [ids[0]]
+    rows = store.read_jsonl(store.verdicts_path("llm:m"))
     assert len(rows) == 6
     redone = next(r for r in rows if (r["item_id"], r["drafter"]) == (ids[0], "ollama:m"))
     assert redone["draft_hash"] == draft_hash("Rewritten.")
-    again = pipeline.decide_items(cfg, "syn", ["rules"], store=store, record_events=False)
-    assert again.written == {"rules": 0}
+    again = pipeline.decide_items(cfg, "syn", ["llm:m"], store=store, record_events=False)
+    assert again.written == {"llm:m": 0}
 
 
 def test_draft_refuses_mixed_versions_before_request_or_write(tmp_path, monkeypatch):
@@ -2894,10 +3002,10 @@ def test_draft_refuses_mixed_versions_before_request_or_write(tmp_path, monkeypa
     store.write_jsonl(store.drafts_path, rows)
     before = (store.run_json.read_bytes(), store.drafts_path.read_bytes())
 
-    def unexpected(*args):
-        pytest.fail("mixed-version guard must run before constructing a drafter")
+    def unexpected(*args, **kwargs):
+        pytest.fail("mixed-version guard must refuse before sending any HTTP request")
 
-    monkeypatch.setattr(pipeline, "make_drafter", unexpected)
+    monkeypatch.setattr(endpoints, "post_json", unexpected)
     with pytest.raises(
         JudgeError,
         match=(
@@ -2909,106 +3017,119 @@ def test_draft_refuses_mixed_versions_before_request_or_write(tmp_path, monkeypa
     assert (store.run_json.read_bytes(), store.drafts_path.read_bytes()) == before
 
 
-def test_questions_v2_reports_but_mutating_commands_are_read_only(tmp_path):
-    from agent_memory.judge import pipeline
+def test_tool_error_facts_tracks_recovery_after_error():
+    def seq_turn(sid: str, events: list[TurnEvent]):
+        rows = [(sid, "demo", "2026-10-26T09:00:00+00:00", ev) for ev in events]
+        (turn,) = segment_turns(rows)
+        return turn
 
-    store = synthetic_run(tmp_path)
-    as_questions_version(store, "questions_v2")
-    assert "## Claims" not in build_report(store)
-    assert "questions_v2" in build_report(store, freeze=True)
-    assert "criterion 6" in build_report(store)
-    paths = [store.run_json, store.drafts_path, store.labels_path, store.verdicts_path("rules")]
-    before = [path.read_bytes() for path in paths]
-    for call in (
-        lambda: pipeline.draft_items(store.cfg, store.run_id, "ollama:m", store=store),
-        lambda: pipeline.decide_items(store.cfg, store.run_id, ["rules"], store=store),
-        lambda: LabelController(store),
-        lambda: LabelController(store, review=True),
-    ):
-        with pytest.raises(JudgeError, match="questions_v2"):
-            call()
-    assert [path.read_bytes() for path in paths] == before
+    recovered = seq_turn(
+        "s-recovered",
+        [
+            TurnEvent("u1", "user_msg", 1, "2026-10-26T09:00:01Z", "Run tests", None, None),
+            TurnEvent(
+                "c1", "tool_call", 2, "2026-10-26T09:00:02Z", None, {"tool_name": "Execute"}, None
+            ),
+            TurnEvent(
+                "r1", "tool_result", 3, "2026-10-26T09:00:03Z", None, {"is_error": True}, "c1"
+            ),
+            TurnEvent(
+                "c2", "tool_call", 4, "2026-10-26T09:00:04Z", None, {"tool_name": "Execute"}, None
+            ),
+            TurnEvent(
+                "r2", "tool_result", 5, "2026-10-26T09:00:05Z", None, {"is_error": False}, "c2"
+            ),
+            TurnEvent("o1", "outcome", 6, "2026-10-26T09:00:06Z", "completed", None, None),
+        ],
+    )
+    facts = tool_error_facts(recovered)
+    assert facts["tool_error_count"] == 1
+    assert facts["recovered_after_error"] is True
+    assert facts["last_result_ok"] is True
+    assert facts["repeated_tool_error"] is False
+    (cand,) = candidates_from_turns([recovered])
+    assert cand.facts["recovered_after_error"] is True
+
+    # A second error after an intervening success resets recovered_after_error back to False.
+    relapsed = seq_turn(
+        "s-relapsed",
+        [
+            TurnEvent("u1", "user_msg", 1, "2026-10-26T09:00:01Z", "Run tests", None, None),
+            TurnEvent(
+                "c1", "tool_call", 2, "2026-10-26T09:00:02Z", None, {"tool_name": "Execute"}, None
+            ),
+            TurnEvent(
+                "r1", "tool_result", 3, "2026-10-26T09:00:03Z", None, {"is_error": True}, "c1"
+            ),
+            TurnEvent(
+                "c2", "tool_call", 4, "2026-10-26T09:00:04Z", None, {"tool_name": "Execute"}, None
+            ),
+            TurnEvent(
+                "r2", "tool_result", 5, "2026-10-26T09:00:05Z", None, {"is_error": False}, "c2"
+            ),
+            TurnEvent(
+                "c3", "tool_call", 6, "2026-10-26T09:00:06Z", None, {"tool_name": "Execute"}, None
+            ),
+            TurnEvent(
+                "r3", "tool_result", 7, "2026-10-26T09:00:07Z", None, {"is_error": True}, "c3"
+            ),
+            TurnEvent("o1", "outcome", 8, "2026-10-26T09:00:08Z", "completed", None, None),
+        ],
+    )
+    relapsed_facts = tool_error_facts(relapsed)
+    assert relapsed_facts["tool_error_count"] == 2
+    assert relapsed_facts["recovered_after_error"] is False
+    assert relapsed_facts["last_result_ok"] is False
+    assert relapsed_facts["repeated_tool_error"] is True
 
 
-def test_report_refuses_verdicts_judged_with_another_question_set(tmp_path):
-    """Each question set has its own write gates, so one report cannot score two as one."""
-    store = synthetic_run(tmp_path)
-    path = store.verdicts_path("rules")
-    rows = store.read_jsonl(path)
+def test_report_filters_stale_verdicts_splits_callers_and_refuses_empty_or_mismatched_sets(
+    tmp_path,
+):
+    from agent_memory.judge import report
+
+    # (a) Stale projection_hash verdicts are skipped by load_scored.
+    store = synthetic_run(tmp_path / "stale", n=6)
+    verdicts = store.read_jsonl(store.verdicts_path("rules"))
+    stale_id = verdicts[0]["item_id"]
+    verdicts[0]["projection_hash"] = "stale-projection-hash"
+    store.write_jsonl(store.verdicts_path("rules"), verdicts)
+    _, scored = report.load_scored(store)
+    assert (stale_id, "ollama:m") not in scored["rules"]
+    assert len(scored["rules"]) == 5
+
+    # (b) Mixed human + agent callers emit per-caller calibration sections.
+    caller_store = synthetic_run(tmp_path / "callers", n=12)
+    items = caller_store.read_jsonl(caller_store.items_path)
+    for idx, item in enumerate(items):
+        item["caller"] = "agent" if idx % 2 else "human"
+    caller_store.write_jsonl(caller_store.items_path, items)
+    text = build_report(caller_store)
+    assert "## Calibration split, sessions started by agent (6 items)" in text
+    assert "## Calibration split, sessions started by human (6 items)" in text
+
+    # (c) Zero labeled verdicts raises a clear JudgeError.
+    empty_store = synthetic_run(tmp_path / "unlabeled", n=4)
+    empty_store.labels_path.unlink()
+    with pytest.raises(JudgeError, match="no labeled verdicts yet"):
+        build_report(empty_store)
+
+    # (d) Mismatched or missing questions_version in verdicts is refused without freezing.
+    mismatch_store = synthetic_run(tmp_path / "mismatched")
+    path = mismatch_store.verdicts_path("rules")
+    rows = mismatch_store.read_jsonl(path)
     rows[-1]["questions_version"] = "questions_v2"
-    store.write_jsonl(path, rows)
-    run_before = store.run_json.read_bytes()
+    mismatch_store.write_jsonl(path, rows)
+    run_before = mismatch_store.run_json.read_bytes()
     for freeze in (False, True):
         with pytest.raises(JudgeError, match=r"rules\.jsonl.*questions_v2.*questions_v4"):
-            build_report(store, freeze=freeze)
-    assert store.run_json.read_bytes() == run_before  # Nothing was frozen on the way out.
-    assert not store.report_path.exists()
+            build_report(mismatch_store, freeze=freeze)
+    assert mismatch_store.run_json.read_bytes() == run_before  # Nothing was frozen on the way out.
+    assert not mismatch_store.report_path.exists()
     rows[-1].pop("questions_version")
-    store.write_jsonl(path, rows)
+    mismatch_store.write_jsonl(path, rows)
     with pytest.raises(JudgeError, match="no question set"):
-        build_report(store)
-
-
-def test_per_claim_labels_round_trip_partial_backfill_and_changes():
-    from agent_memory.judge.labeling import (
-        assemble,
-        changed_values,
-        missing_steps,
-        order_drafts,
-        raw_answers,
-        steps_for,
-    )
-
-    draft = structured_draft(
-        claims=[
-            {"text": "First claim.", "cited": [1]},
-            {"text": "Second claim.", "cited": []},
-        ]
-    )
-    views = order_drafts("i", [draft.to_dict()], 1)
-    assert len(views[0].claims) == 2
-    raw = {
-        "failed": "n",
-        "worth_remembering": "n",
-        "A.c1.grounded": "y",
-        "A.c1.faithful": "y",
-        "A.c2.grounded": "n",
-        "A.c2.faithful": "n",
-        "A.rule_supported": "n",
-        "A.generalizable": "1",
-        "A.enforced_by": "1",
-        "A.store_exact": "n",
-        "note": "",
-    }
-    assert steps_for(raw, views, False) == list(raw)
-    row = assemble(raw, views, False)
-    entry = row["drafts"]["ollama:m"]
-    assert entry == {
-        "slot": "A",
-        "draft_hash": draft_hash(draft.lesson),
-        "declined": False,
-        "claims": [{"grounded": True, "faithful": True}, {"grounded": False, "faithful": False}],
-        "grounded": False,
-        "faithful": False,
-        "rule_supported": False,
-        "store_exact": False,
-        "generalizable": 1,
-        "enforced_by": "none",
-    }
-    assert raw_answers(row, views) == raw
-    assert missing_steps(row, views, False) == []
-    edited = assemble({**raw, "A.c1.grounded": "n"}, views, False)
-    assert changed_values(row, edited) == {"drafts.ollama:m.claims.1.grounded": True}
-    partial = assemble(
-        {key: value for key, value in raw.items() if not key.startswith("A.c2")}, views, False
-    )
-    assert partial["drafts"]["ollama:m"]["grounded"] is None
-    assert missing_steps(partial, views, False) == ["A.c2.grounded", "A.c2.faithful"]
-    partial = assemble({"A.c1.grounded": "n"}, views, False)
-    assert partial["drafts"]["ollama:m"]["grounded"] is False
-    complete = assemble({**raw, "A.c2.grounded": "y", "A.c2.faithful": "y"}, views, False)
-    assert complete["drafts"]["ollama:m"]["grounded"] is True
-    assert complete["drafts"]["ollama:m"]["faithful"] is True
+        build_report(mismatch_store)
 
 
 def test_claim_controller_focus_evidence_summary_navigation_and_history(tmp_path):
@@ -3115,22 +3236,6 @@ def test_claim_focus_survives_a_lesson_text_that_is_not_the_rendering(tmp_path):
     assert screen.drafts[0].focus == "Claim 1 of 1"
     assert screen.drafts[0].lesson == "Edited by hand"
     assert "[1] Evidence." in screen.drafts[0].cited_evidence
-
-
-def test_lesson_from_row_reports_a_bad_row_without_echoing_it():
-    row = {
-        "item_id": "i",
-        "drafter": "ollama:m",
-        "lesson": "x",
-        "rule": "r",
-        "kind": "PRIVATE_KIND",
-        "claims": [{"text": "PRIVATE_TEXT", "cited": [], "PRIVATE_KEY": 1}],
-    }
-    with pytest.raises(JudgeError, match="draft row for item 'i' by 'ollama:m'") as error:
-        lesson_from_row(row)
-    assert "kind: Input should be" in str(error.value)
-    assert "claims.0.[unexpected key]: Extra inputs" in str(error.value)
-    assert "PRIVATE" not in str(error.value)
 
 
 def test_claim_report_rates_metrics_kind_and_legacy_absence(tmp_path):

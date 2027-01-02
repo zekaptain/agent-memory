@@ -63,7 +63,7 @@ def judge_like(server: model_call.Server, ask: Ask = ASK) -> model_call.Result:
 # The attempts
 
 
-def test_a_usable_reply_is_one_attempt():
+def test_attempt_progression_for_usable_cutoff_and_no_json_replies():
     server = FakeServer(reply())
     result = judge_like(server)
     assert result.data == {"answer": "no"}
@@ -71,8 +71,6 @@ def test_a_usable_reply_is_one_attempt():
     assert (result.thinking_dropped, result.latency_ms, result.snapshot) == (False, 10.0, "m:1")
     assert result.shape_enforced
 
-
-def test_a_cut_off_reply_gets_room_and_keeps_thinking():
     server = FakeServer(reply("{", cut_off=True), reply())
     result = judge_like(server)
     assert server.seen("budget") == [100, 300]
@@ -81,8 +79,6 @@ def test_a_cut_off_reply_gets_room_and_keeps_thinking():
     assert not result.thinking_dropped
     assert result.latency_ms == 20.0  # both attempts billed
 
-
-def test_still_cut_off_with_room_the_last_attempt_drops_thinking_and_the_grammar():
     server = FakeServer(reply("{", cut_off=True), reply("", cut_off=True), reply())
     result = judge_like(server)
     # Off is said outright: a server that thinks by default would think again otherwise.
@@ -93,16 +89,24 @@ def test_still_cut_off_with_room_the_last_attempt_drops_thinking_and_the_grammar
     assert not result.shape_enforced
     assert result.latency_ms == 30.0
 
-
-def test_a_reply_with_no_json_object_skips_the_wider_budget():
     server = FakeServer(reply(""), reply())
     result = judge_like(server)
     assert server.seen("budget") == [100, 100]
     assert server.seen("think") == [True, False]
     assert result.thinking_dropped
 
+    # Words like "http" in reply text must not cause the thinking switch to be omitted.
+    server = FakeServer(reply("See https://example.test/docs first."), reply())
+    assert judge_like(server).thinking_dropped
+    assert server.seen("think") == [True, False]
 
-def test_a_refused_thinking_switch_is_left_out_and_the_refusal_is_billed():
+    tail = '{"answer": "see http://x.test'
+    server = FakeServer(reply(tail, cut_off=True), reply(tail, cut_off=True), reply())
+    judge_like(server)
+    assert server.seen("think") == [True, True, False]
+
+
+def test_caller_fallback_policies_for_thinking_and_schema():
     refusal = ThinkingRefused("m does not support thinking", 400, latency_ms=50.0)
     server = FakeServer(refusal, reply())
     result = judge_like(server)
@@ -121,66 +125,6 @@ def test_a_refused_thinking_switch_is_left_out_and_the_refusal_is_billed():
         judge_like(server)
     assert server.seen("think") == [True, None]
 
-
-def test_what_happened_chooses_the_next_attempt_not_the_words_in_a_reply():
-    """A failure whose text mentioned "http" used to make the last attempt leave the
-    thinking switch out, so a model that thinks by default thought again."""
-    server = FakeServer(reply("See https://example.test/docs first."), reply())
-    assert judge_like(server).thinking_dropped
-    assert server.seen("think") == [True, False]
-
-    tail = '{"answer": "see http://x.test'
-    server = FakeServer(reply(tail, cut_off=True), reply(tail, cut_off=True), reply())
-    judge_like(server)
-    assert server.seen("think") == [True, True, False]
-
-
-@pytest.mark.parametrize(
-    "fault",
-    [
-        endpoints.HttpStatusError("u: HTTP 404: model 'qwen3-thinking:8b' not found", 404),
-        endpoints.HttpStatusError("u: HTTP 500: unexpected end of JSON input", 500),
-        endpoints.HttpStatusError("u: HTTP 400: context too long", 400),
-        endpoints.EgressError("http://u/api/chat: response is not JSON"),
-        endpoints.EgressError("http://thinkpad.local: timed out after 300s"),
-    ],
-)
-def test_a_fault_that_another_attempt_cannot_change_ends_the_call(fault):
-    server = FakeServer(fault)
-    with pytest.raises(ModelUnavailable, match=str(fault).split(":")[-1].strip()) as raised:
-        judge_like(server)
-    assert len(server.asked) == 1
-    # The server was reached: the fault may be the doing of what was asked.
-    assert not isinstance(raised.value, ModelUnreachable)
-
-
-def test_a_server_that_was_not_reached_is_told_apart():
-    server = FakeServer(endpoints.Unreachable("http://u: <urlopen error Connection refused>"))
-    with pytest.raises(ModelUnreachable, match="Connection refused"):
-        judge_like(server)
-    assert len(server.asked) == 1
-
-
-def test_a_fault_on_a_later_attempt_ends_the_call_too():
-    server = FakeServer(reply("{", cut_off=True), endpoints.EgressError("u: timed out after 300s"))
-    with pytest.raises(ModelUnavailable, match="timed out"):
-        judge_like(server)
-    assert len(server.asked) == 2
-
-
-def test_the_error_is_about_the_last_reply():
-    looping = reply("", cut_off=True, thinking="again? " * 10)
-    server = FakeServer(looping)
-    with pytest.raises(CutOff, match=r"judge ran out of tokens after 70 chars of thinking"):
-        judge_like(server)
-    assert len(server.asked) == 3
-
-    server = FakeServer(reply("", cut_off=True), reply("", cut_off=True), reply("not json"))
-    with pytest.raises(NoJson, match="judge returned no JSON: 'not json'"):
-        judge_like(server)
-
-
-def test_a_caller_chooses_which_later_attempts_apply():
     # One attempt: nothing to fall back to.
     server = FakeServer(reply("", cut_off=True))
     with pytest.raises(CutOff, match="model ran out of tokens; JSON incomplete: ''"):
@@ -206,8 +150,7 @@ def test_a_caller_chooses_which_later_attempts_apply():
     with pytest.raises(ModelUnavailable):
         model_call.call(server, draft, who="drafter", wider=300)
 
-
-def test_a_schema_the_server_turned_down_is_not_sent_again():
+    # A schema the server already turned down is not sent again on the wider attempt.
     schema = Schema("lesson", {"type": "object"})
     ask = Ask(prompt="P", budget=100, shape=schema)
     server = FakeServer(reply("{", cut_off=True, schema_dropped=True, cost_usd=0.001), reply())
@@ -215,6 +158,43 @@ def test_a_schema_the_server_turned_down_is_not_sent_again():
     assert server.seen("shape") == [schema, "json"]
     assert not result.shape_enforced
     assert result.cost_usd == pytest.approx(0.001)
+
+
+def test_terminal_faults_unreachable_and_final_reply_errors():
+    non_retryable = [
+        endpoints.HttpStatusError("u: HTTP 404: model 'qwen3-thinking:8b' not found", 404),
+        endpoints.HttpStatusError("u: HTTP 500: unexpected end of JSON input", 500),
+        endpoints.HttpStatusError("u: HTTP 400: context too long", 400),
+        endpoints.EgressError("http://u/api/chat: response is not JSON"),
+        endpoints.EgressError("http://thinkpad.local: timed out after 300s"),
+    ]
+    for fault in non_retryable:
+        server = FakeServer(fault)
+        with pytest.raises(ModelUnavailable, match=str(fault).split(":")[-1].strip()) as raised:
+            judge_like(server)
+        assert len(server.asked) == 1
+        # The server was reached: the fault may be the doing of what was asked.
+        assert not isinstance(raised.value, ModelUnreachable)
+
+    server = FakeServer(endpoints.Unreachable("http://u: <urlopen error Connection refused>"))
+    with pytest.raises(ModelUnreachable, match="Connection refused"):
+        judge_like(server)
+    assert len(server.asked) == 1
+
+    server = FakeServer(reply("{", cut_off=True), endpoints.EgressError("u: timed out after 300s"))
+    with pytest.raises(ModelUnavailable, match="timed out"):
+        judge_like(server)
+    assert len(server.asked) == 2
+
+    looping = reply("", cut_off=True, thinking="again? " * 10)
+    server = FakeServer(looping)
+    with pytest.raises(CutOff, match=r"judge ran out of tokens after 70 chars of thinking"):
+        judge_like(server)
+    assert len(server.asked) == 3
+
+    server = FakeServer(reply("", cut_off=True), reply("", cut_off=True), reply("not json"))
+    with pytest.raises(NoJson, match="judge returned no JSON: 'not json'"):
+        judge_like(server)
 
 
 def test_json_object_is_found_in_prose_and_fences():
@@ -305,40 +285,40 @@ def test_ollama_speaks_its_own_chat_format(monkeypatch):
     assert server.send(Ask(prompt="P", budget=5)).text == ""
 
 
-def test_ollama_tells_a_refused_thinking_switch_from_other_rejections(monkeypatch):
+def test_ollama_thinking_refusal_detection_and_retry_billing(monkeypatch):
     server = Ollama("gemma3", host="http://thinkpad.local:11434")
     thinking = Ask(prompt="P", budget=5, think=True)
 
-    transport(monkeypatch, rejection(400, '{"error":"\\"gemma3\\" does not support thinking"}', 50))
-    with pytest.raises(ThinkingRefused) as error:
-        server.send(thinking)
-    assert (error.value.code, error.value.latency_ms) == (400, 50.0)
-
-    # Only the server's own words about a 400 count: not the host, not a model's name in
-    # another status, and not a request that said nothing about thinking.
-    for fault in (
-        rejection(400, "invalid options"),
-        rejection(404, "model 'qwen3-thinking:8b' not found"),
-        rejection(500, "thinking failed"),
-    ):
-        transport(monkeypatch, fault)
-        with pytest.raises(endpoints.HttpStatusError) as error:
+    with monkeypatch.context() as mp:
+        transport(mp, rejection(400, '{"error":"\\"gemma3\\" does not support thinking"}', 50))
+        with pytest.raises(ThinkingRefused) as error:
             server.send(thinking)
+        assert (error.value.code, error.value.latency_ms) == (400, 50.0)
+
+        # Only the server's own words about a 400 count: not the host, not a model's name in
+        # another status, and not a request that said nothing about thinking.
+        for fault in (
+            rejection(400, "invalid options"),
+            rejection(404, "model 'qwen3-thinking:8b' not found"),
+            rejection(500, "thinking failed"),
+        ):
+            transport(mp, fault)
+            with pytest.raises(endpoints.HttpStatusError) as error:
+                server.send(thinking)
+            assert not isinstance(error.value, ThinkingRefused)
+        transport(mp, rejection(400, "does not support thinking"))
+        with pytest.raises(endpoints.HttpStatusError) as error:
+            server.send(Ask(prompt="P", budget=5))
         assert not isinstance(error.value, ThinkingRefused)
-    transport(monkeypatch, rejection(400, "does not support thinking"))
-    with pytest.raises(endpoints.HttpStatusError) as error:
-        server.send(Ask(prompt="P", budget=5))
-    assert not isinstance(error.value, ThinkingRefused)
 
-
-def test_a_refusal_by_ollama_costs_one_more_attempt_and_is_billed(monkeypatch):
-    refused = rejection(400, '"gemma3" does not support thinking', latency_ms=50.0)
-    sent = transport(monkeypatch, refused, {"message": {"content": GOOD}})
-    result = judge_like(Ollama("gemma3"))
-    assert [body.get("think", "absent") for body in sent] == [True, "absent"]
-    assert [body.get("format", "absent") for body in sent] == ["json", "absent"]
-    assert result.thinking_dropped
-    assert result.latency_ms == 60.0
+    with monkeypatch.context() as mp:
+        refused = rejection(400, '"gemma3" does not support thinking', latency_ms=50.0)
+        sent = transport(mp, refused, {"message": {"content": GOOD}})
+        result = judge_like(Ollama("gemma3"))
+        assert [body.get("think", "absent") for body in sent] == [True, "absent"]
+        assert [body.get("format", "absent") for body in sent] == ["json", "absent"]
+        assert result.thinking_dropped
+        assert result.latency_ms == 60.0
 
 
 def test_llamacpp_speaks_openai_chat(monkeypatch):
@@ -497,39 +477,41 @@ def test_openrouter_needs_the_opt_in_and_a_key(monkeypatch):
     assert server.send(ask).cost_usd == 0.0
 
 
-@pytest.mark.parametrize("code", [400, 422])
-def test_openrouter_sends_a_rejected_schema_once_more_as_plain_json(monkeypatch, code):
+def test_openrouter_schema_rejection_fallback_and_non_schema_faults(monkeypatch):
     monkeypatch.setenv(endpoints.REMOTE_ENV, "1")
     monkeypatch.setenv(model_call.OPENROUTER_KEY_ENV, "sk-test")
     schema = Schema("lesson", {"type": "object"})
     ask = Ask(prompt="P", budget=700, shape=schema)
-    sent = transport(monkeypatch, rejection(code, "schema unsupported", 7.0), openrouter_reply())
-    got = OpenRouter("m").send(ask)
-    assert [body["response_format"]["type"] for body in sent] == ["json_schema", "json_object"]
-    assert got.schema_dropped
-    assert got.latency_ms == 17.0  # the rejected request is billed
 
-    # Rejected again, the error stands: two requests, no more.
-    sent = transport(monkeypatch, rejection(code, "still no"))
-    with pytest.raises(endpoints.HttpStatusError, match="still no"):
-        OpenRouter("m").send(ask)
-    assert len(sent) == 2
-    # With no schema to drop there is nothing to send differently.
-    sent = transport(monkeypatch, rejection(code, "bad request"))
-    with pytest.raises(endpoints.HttpStatusError):
-        OpenRouter("m").send(Ask(prompt="P", budget=700))
-    assert len(sent) == 1
+    for code in (400, 422):
+        with monkeypatch.context() as mp:
+            sent = transport(mp, rejection(code, "schema unsupported", 7.0), openrouter_reply())
+            got = OpenRouter("m").send(ask)
+            assert [body["response_format"]["type"] for body in sent] == [
+                "json_schema",
+                "json_object",
+            ]
+            assert got.schema_dropped
+            assert got.latency_ms == 17.0  # the rejected request is billed
 
+            # Rejected again, the error stands: two requests, no more.
+            sent = transport(mp, rejection(code, "still no"))
+            with pytest.raises(endpoints.HttpStatusError, match="still no"):
+                OpenRouter("m").send(ask)
+            assert len(sent) == 2
+            # With no schema to drop there is nothing to send differently.
+            sent = transport(mp, rejection(code, "bad request"))
+            with pytest.raises(endpoints.HttpStatusError):
+                OpenRouter("m").send(Ask(prompt="P", budget=700))
+            assert len(sent) == 1
 
-@pytest.mark.parametrize("code", [401, 402, 429, 500, 503])
-def test_openrouter_keeps_the_schema_for_faults_that_are_not_about_it(monkeypatch, code):
-    monkeypatch.setenv(endpoints.REMOTE_ENV, "1")
-    monkeypatch.setenv(model_call.OPENROUTER_KEY_ENV, "sk-test")
-    sent = transport(monkeypatch, rejection(code, "rejected"))
-    with pytest.raises(endpoints.HttpStatusError) as error:
-        OpenRouter("m").send(Ask(prompt="P", budget=700, shape=Schema("lesson", {})))
-    assert error.value.code == code
-    assert len(sent) == 1
+    for code in (401, 402, 429, 500, 503):
+        with monkeypatch.context() as mp:
+            sent = transport(mp, rejection(code, "rejected"))
+            with pytest.raises(endpoints.HttpStatusError) as error:
+                OpenRouter("m").send(Ask(prompt="P", budget=700, shape=Schema("lesson", {})))
+            assert error.value.code == code
+            assert len(sent) == 1
 
 
 def test_http_rejection_keeps_what_the_server_said(monkeypatch):

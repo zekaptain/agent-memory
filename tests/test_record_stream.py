@@ -12,14 +12,17 @@ import threading
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
 from agent_memory.capture import ids
 from agent_memory.capture.spool import Spool
+from agent_memory.capture.stream import PASS_LINES, RecordStream
 from agent_memory.config import Config
 from agent_memory.db import MemoryClient, MemoryServer, sql_literal
+from tests.support import hanging_tcp_port
 from tests.test_cli import Mem
 
 AGENT = "oh-my-pi"
@@ -114,15 +117,16 @@ def write(proc: subprocess.Popen[bytes], *lines: str) -> None:
     proc.stdin.flush()
 
 
-def test_records_get_the_ids_every_capture_path_gives_them(live_mem, live_client, monkeypatch):
-    feed(
-        monkeypatch,
-        line("ids", "p1", session={"cwd": "/work/demo", "model": "local/one"}),
-        line("ids", "call-1", "tool_call", payload={"tool_name": "read"}),
-        line("ids", "call-1", "tool_result", parent_key="call-1"),
-    )
-    # The extension that runs this reads neither stream, and stdout is not its to fill.
-    assert live_mem("records") == (0, "", "")
+def test_records_ids_idempotency_and_unended_last_line(live_mem, live_client, monkeypatch):
+    with monkeypatch.context() as mp:
+        feed(
+            mp,
+            line("ids", "p1", session={"cwd": "/work/demo", "model": "local/one"}),
+            line("ids", "call-1", "tool_call", payload={"tool_name": "read"}),
+            line("ids", "call-1", "tool_result", parent_key="call-1"),
+        )
+        # The extension that runs this reads neither stream, and stdout is not its to fill.
+        assert live_mem("records") == (0, "", "")
     call = ids.event_id(AGENT, "ids", "tool_call", "call-1")
     assert events(live_client, "ids") == [
         ("user_msg", "user_msg p1", ids.event_id(AGENT, "ids", "user_msg", "p1"), None),
@@ -138,31 +142,28 @@ def test_records_get_the_ids_every_capture_path_gives_them(live_mem, live_client
     assert live_client.query(
         f"SELECT agent_id, cwd, project, model FROM sessions WHERE session_id = {sid}"
     )[1] == [(AGENT, "/work/demo", "demo", "local/one")]
-    feed(monkeypatch, line("ids", "p1"))
-    assert live_mem("records") == (0, "", "")
+    with monkeypatch.context() as mp:
+        feed(mp, line("ids", "p1"))
+        assert live_mem("records") == (0, "", "")
     assert len(events(live_client, "ids")) == 3
 
-
-def test_records_reach_the_ledger_while_the_input_is_open(live_cfg, live_client):
-    with running(live_cfg) as proc:
-        write(proc, line("open", "p1"))
-        until(lambda: events(live_client, "open"))
-        write(proc, line("open", "p2"))
-        until(lambda: len(events(live_client, "open")) == 2)
-        assert proc.poll() is None
-        out, err = proc.communicate(timeout=20)
-        assert (proc.returncode, out, err) == (0, b"", b"")
+    # A harness that is killed can leave its last line unfinished or merely unended.
+    with monkeypatch.context() as mp:
+        feed(mp, line("ending", "p1"), line("ending", "p2"), ends=False)
+        assert live_mem("records") == (0, "", "")
+    assert [row[1] for row in events(live_client, "ending")] == ["user_msg p1", "user_msg p2"]
 
 
-def test_a_pass_is_one_observation_of_each_session_it_read(live_mem, live_client, monkeypatch):
-    feed(
-        monkeypatch,
-        line("seen", "p1", session={"cwd": "/work/demo", "metadata": {"title": "first"}}),
-        line("seen", "r1", "assistant_msg", session={"model": "local/two"}),
-        line("seen", "o1", "outcome"),
-        line("seen-too", "p1"),
-    )
-    assert live_mem("records") == (0, "", "")
+def test_records_pass_observations_and_multi_pass_delivery(live_mem, live_client, monkeypatch):
+    with monkeypatch.context() as mp:
+        feed(
+            mp,
+            line("seen", "p1", session={"cwd": "/work/demo", "metadata": {"title": "first"}}),
+            line("seen", "r1", "assistant_msg", session={"model": "local/two"}),
+            line("seen", "o1", "outcome"),
+            line("seen-too", "p1"),
+        )
+        assert live_mem("records") == (0, "", "")
     sid = sql_literal(ids.session_id(AGENT, "seen"))
     rows = live_client.query(
         "SELECT source_mode, cursor_start, cursor_end, exclusions::JSON::VARCHAR "
@@ -178,32 +179,53 @@ def test_a_pass_is_one_observation_of_each_session_it_read(live_mem, live_client
         f"SELECT count(*) FROM capture_observations WHERE session_id = {other}"
     )[1] == [(1,)]
 
+    total = PASS_LINES + 1
+    with monkeypatch.context() as mp:
+        feed(mp, *(line("many", f"p{n}") for n in range(total)))
+        assert live_mem("records") == (0, "", "")
+    assert [row[1] for row in events(live_client, "many")] == [
+        f"user_msg p{n}" for n in range(total)
+    ]
+    many_sid = sql_literal(ids.session_id(AGENT, "many"))
+    obs = live_client.query(
+        "SELECT cursor_start, cursor_end FROM capture_observations "
+        f"WHERE session_id = {many_sid} ORDER BY recorded_at, cursor_start"
+    )[1]
+    assert obs == [("p0", f"p{PASS_LINES - 1}"), (f"p{PASS_LINES}", f"p{PASS_LINES}")]
 
-def test_more_lines_than_a_pass_takes_are_all_delivered(live_mem, live_client, monkeypatch):
-    import agent_memory.capture.stream as stream
 
-    monkeypatch.setattr(stream, "PASS_LINES", 2)
-    feed(monkeypatch, *(line("many", f"p{n}") for n in range(5)))
-    assert live_mem("records") == (0, "", "")
-    assert [row[1] for row in events(live_client, "many")] == [f"user_msg p{n}" for n in range(5)]
-    sid = sql_literal(ids.session_id(AGENT, "many"))
-    assert live_client.query(f"SELECT count(*) FROM capture_observations WHERE session_id = {sid}")[
-        1
-    ] == [(3,)]
-
-
-def test_text_is_redacted_before_it_is_written_anywhere(
-    live_mem, live_client, down_mem, down_cfg, monkeypatch
+def test_records_redaction_dotted_agent_and_spool_only(
+    live_mem, live_cfg, live_client, down_mem, down_cfg, monkeypatch
 ):
+    # Dotted agent names stay sanitized inside the spool root.
+    dotted = json.loads(line("dotted", "p1"))
+    with monkeypatch.context() as mp:
+        feed(mp, json.dumps({**dotted, "agent_id": ".."}))
+        assert down_mem("records")[0] == 0
+    down_spool = Spool(down_cfg.spool_dir)
+    (waiting,) = down_spool.pending()
+    assert waiting.path == down_spool.root / "_" / "dotted.jsonl"
+    assert not (down_spool.root.parent / "dotted.jsonl").exists()
+
+    # Text is redacted before it reaches either the spool or the ledger.
     token = down_cfg.read_token()
-    feed(monkeypatch, line("secret", "p1", content=f"the token is {token}"))
-    assert down_mem("records")[0] == 0
-    spooled = Spool(down_cfg.spool_dir).path_for(AGENT, "secret").read_text()
+    with monkeypatch.context() as mp:
+        feed(mp, line("secret", "p1", content=f"the token is {token}"))
+        assert down_mem("records")[0] == 0
+    spooled = down_spool.path_for(AGENT, "secret").read_text()
     assert token not in spooled
     assert "[REDACTED:mem_token]" in spooled
-    feed(monkeypatch, line("secret", "p1", content=f"the token is {live_mem_token(live_mem)}"))
-    assert live_mem("records") == (0, "", "")
+    with monkeypatch.context() as mp:
+        feed(mp, line("secret", "p1", content=f"the token is {live_mem_token(live_mem)}"))
+        assert live_mem("records") == (0, "", "")
     assert events(live_client, "secret")[0][1] == "the token is [REDACTED:mem_token]"
+
+    # --spool-only writes only to the spool and leaves the ledger alone.
+    with monkeypatch.context() as mp:
+        feed(mp, line("spool-only", "p1"))
+        assert live_mem("records", "--spool-only") == (0, "", "")
+    assert Spool(live_cfg.spool_dir).path_for(AGENT, "spool-only").exists()
+    assert events(live_client, "spool-only") == []
 
 
 def live_mem_token(mem: Mem) -> str:
@@ -264,19 +286,20 @@ def test_a_stream_that_spooled_replays_before_it_writes_on(down_cfg):
     assert b"the spool was replayed" in err
 
 
-def test_a_line_that_is_not_a_record_is_kept_and_the_lines_after_it_are_taken(
+def test_records_isolates_malformed_and_unknown_agent_lines(
     live_mem, live_cfg, live_client, monkeypatch
 ):
     token = live_cfg.read_token()
-    feed(
-        monkeypatch,
-        f"cut off before any record {token}",
-        line("lines", "p1"),
-        line("lines", "p2", "no-such-kind", content=f"said {token}"),
-        f'{{"agent_id": "{AGENT}", "harness_session_id": "lines", "cut": "off {token}',
-        line("lines", "p3"),
-    )
-    code, out, err = live_mem("records")
+    with monkeypatch.context() as mp:
+        feed(
+            mp,
+            f"cut off before any record {token}",
+            line("lines", "p1"),
+            line("lines", "p2", "no-such-kind", content=f"said {token}"),
+            f'{{"agent_id": "{AGENT}", "harness_session_id": "lines", "cut": "off {token}',
+            line("lines", "p3"),
+        )
+        code, out, err = live_mem("records")
     assert (code, out) == (0, "")
     assert token not in err
     for number in (1, 3, 4):
@@ -305,59 +328,36 @@ def test_a_line_that_is_not_a_record_is_kept_and_the_lines_after_it_are_taken(
     assert "unparseable_line_sha256" in nowhere
     assert token not in nowhere
 
-
-def test_a_last_line_without_its_end_is_taken(live_mem, live_client, monkeypatch):
-    # A harness that is killed can leave its last line unfinished or merely unended.
-    feed(monkeypatch, line("ending", "p1"), line("ending", "p2"), ends=False)
-    assert live_mem("records") == (0, "", "")
-    assert [row[1] for row in events(live_client, "ending")] == ["user_msg p1", "user_msg p2"]
-
-
-def test_a_record_of_an_unknown_agent_is_kept_and_the_rest_is_written(
-    live_mem, live_cfg, live_client, monkeypatch
-):
+    # Unknown agent records are quarantined to failed/ while valid siblings land.
     stranger = json.loads(line("stranger", "p1"))
-    feed(monkeypatch, json.dumps({**stranger, "agent_id": "nobody"}), line("known", "p1"))
-    code, out, err = live_mem("records")
-    assert (code, out) == (0, "")
-    assert "1 record(s) rejected" in err
-    assert "unknown agent 'nobody'" in err
-    kept = Spool(live_cfg.spool_dir).failed_dir / "nobody" / "stranger.jsonl"
-    assert str(kept) in err
-    assert json.loads(kept.read_text())["source_key"] == "p1"
+    with monkeypatch.context() as mp:
+        feed(mp, json.dumps({**stranger, "agent_id": "nobody"}), line("known", "p1"))
+        code2, out2, err2 = live_mem("records")
+    assert (code2, out2) == (0, "")
+    assert "1 record(s) rejected" in err2
+    assert "unknown agent 'nobody'" in err2
+    kept_stranger = failed / "nobody" / "stranger.jsonl"
+    assert str(kept_stranger) in err2
+    assert json.loads(kept_stranger.read_text())["source_key"] == "p1"
     assert [row[0] for row in events(live_client, "known")] == ["user_msg"]
 
 
-def test_an_agent_named_with_dots_waits_inside_the_spool(down_mem, down_cfg, monkeypatch):
-    # The agent's id comes from the line, and the spool names a directory after it.
-    dotted = json.loads(line("dotted", "p1"))
-    feed(monkeypatch, json.dumps({**dotted, "agent_id": ".."}))
-    assert down_mem("records")[0] == 0
-    spool = Spool(down_cfg.spool_dir)
-    (waiting,) = spool.pending()
-    assert waiting.path == spool.root / "_" / "dotted.jsonl"
-    assert not (spool.root.parent / "dotted.jsonl").exists()
-
-
 def test_at_the_end_of_input_what_the_ledger_did_not_take_in_time_is_spooled(
-    down_mem, down_cfg, monkeypatch
+    down_cfg, capsys, monkeypatch
 ):
-    import agent_memory.capture.pipeline as pipeline
-
-    class Hangs:
-        def __init__(self) -> None:
-            time.sleep(3)
-            raise RuntimeError("unreachable")
-
-    monkeypatch.setattr(pipeline.MemoryClient, "from_config", staticmethod(lambda cfg: Hangs()))
-    monkeypatch.setenv("AGENT_MEMORY_DEADLINE", "0.3")
-    feed(monkeypatch, line("slow", "p1"))
-    started = time.monotonic()
-    code, out, err = down_mem("records")
-    assert time.monotonic() - started < 1.5
-    assert (code, out) == (0, "")
-    assert "timed out waiting for the server" in err
-    assert Spool(down_cfg.spool_dir).status()[0].lines == 1
+    for var in ENVIRONMENT:
+        monkeypatch.delenv(var, raising=False)
+    with hanging_tcp_port() as port:
+        slow_cfg = replace(down_cfg, port=port)
+        slow_mem = Mem(home=slow_cfg.home, port=slow_cfg.port, capsys=capsys)
+        monkeypatch.setenv("AGENT_MEMORY_DEADLINE", "0.3")
+        feed(monkeypatch, line("slow", "p1"))
+        started = time.monotonic()
+        code, out, err = slow_mem("records")
+        assert time.monotonic() - started < 1.5
+        assert (code, out) == (0, "")
+        assert "timed out waiting for the server" in err
+        assert Spool(slow_cfg.spool_dir).status()[0].lines == 1
 
 
 def test_records_exit_1_when_a_line_could_not_be_kept_anywhere(down_mem, monkeypatch):
@@ -371,15 +371,18 @@ def test_records_exit_1_when_a_line_could_not_be_kept_anywhere(down_mem, monkeyp
     assert "1 line(s) could not be kept" in err
 
 
-def test_records_spool_only_leaves_the_ledger_alone(live_mem, live_cfg, live_client, monkeypatch):
-    feed(monkeypatch, line("spool-only", "p1"))
-    assert live_mem("records", "--spool-only") == (0, "", "")
-    assert Spool(live_cfg.spool_dir).path_for(AGENT, "spool-only").exists()
-    assert events(live_client, "spool-only") == []
+def test_record_stream_subprocess_streaming_eof_and_signals(live_cfg, live_client, down_cfg):
+    # Open-stdin streaming delivers each line live and exits cleanly on EOF.
+    with running(live_cfg) as proc:
+        write(proc, line("open", "p1"))
+        until(lambda: events(live_client, "open"))
+        write(proc, line("open", "p2"))
+        until(lambda: len(events(live_client, "open")) == 2)
+        assert proc.poll() is None
+        out, err = proc.communicate(timeout=20)
+        assert (proc.returncode, out, err) == (0, b"", b"")
 
-
-def test_a_signal_for_the_harness_does_not_end_the_stream_and_sigterm_spools(live_cfg, live_client):
-    spool = Spool(live_cfg.spool_dir)
+    # SIGINT/SIGHUP for the harness do not end the stream; SIGTERM exits cleanly.
     with running(live_cfg) as proc:
         write(proc, line("signals", "p1"))
         until(lambda: events(live_client, "signals"))
@@ -389,10 +392,78 @@ def test_a_signal_for_the_harness_does_not_end_the_stream_and_sigterm_spools(liv
         write(proc, line("signals", "p2"))
         until(lambda: len(events(live_client, "signals")) == 2)
         assert proc.poll() is None
-        write(proc, line("signals", "p3"))
-        time.sleep(0.2)
+        # SIGTERM exits cleanly even while the harness keeps the pipe open.
         proc.send_signal(signal.SIGTERM)
-        # The harness has not closed the pipe, and may never.
         assert proc.wait(timeout=20) == 0
         assert proc.communicate() == (b"", b"")
-    assert spool.path_for(AGENT, "signals").exists() or len(events(live_client, "signals")) == 3
+    assert len(events(live_client, "signals")) == 2
+
+    # Against an unreachable server, records unconditionally land in the spool and SIGTERM exits 0.
+    down_spool = Spool(down_cfg.spool_dir)
+    with running(down_cfg) as proc:
+        write(proc, line("signals-term", "p1"))
+        until(lambda: down_spool.path_for(AGENT, "signals-term").exists())
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=20) == 0
+        out, err = proc.communicate()
+        assert out == b""
+        assert b"ledger not reached" in err
+    spooled_path = down_spool.path_for(AGENT, "signals-term")
+    assert spooled_path.exists()
+    assert len(spooled_path.read_text().splitlines()) == 1
+
+
+def test_record_stream_catch_up_replays_in_order_after_recovery_in_process(down_cfg):
+    spool = Spool(down_cfg.spool_dir)
+    reports: list[str] = []
+    read_fd, write_fd = os.pipe()
+    stream_runner = RecordStream(down_cfg, report=reports.append)
+    worker = threading.Thread(target=stream_runner.run, args=(read_fd,), daemon=True)
+    worker.start()
+
+    def send(*raw_lines: str) -> None:
+        os.write(write_fd, "".join(f"{each}\n" for each in raw_lines).encode())
+
+    server: MemoryServer | None = None
+    try:
+        # Pass 1 (server down): spools tool_call and a poison memory_write.
+        send(
+            line("recover", "call-1", "tool_call"),
+            line("recover", "bad", "memory_write", memory={"content": "", "type": "fact"}),
+        )
+        until(lambda: spool.status() and spool.status()[0].lines == 2)
+        assert any("ledger not reached" in msg for msg in reports)
+
+        # Pass 2 (server still down): spools behind backlog; _replay_spool retries and stays behind.
+        send(line("recover", "n-down", "note"))
+        until(lambda: spool.status() and spool.status()[0].lines == 3)
+        assert not any("the spool was replayed" in msg for msg in reports)
+
+        # Pass 3 (server recovers): spools tool_result behind backlog, replays all in order.
+        server = MemoryServer(down_cfg, export_interval_hours=0)
+        server.start()
+        send(line("recover", "call-1", "tool_result", parent_key="call-1"))
+        with MemoryClient.from_config(down_cfg) as client:
+            got = until(lambda: len(found := events(client, "recover")) == 4 and found)
+            by_kind = {row[0]: row for row in got}
+            assert by_kind["tool_result"][3] == ids.event_id(
+                AGENT, "recover", "tool_call", "call-1"
+            )
+            assert "capture_error" in by_kind
+            until(lambda: spool.pending() == [])
+            until(lambda: any("the spool was replayed" in msg for msg in reports))
+            assert any("no content" in msg for msg in reports)
+
+            # Pass 4 (caught up): new lines go straight to the ledger without spooling.
+            send(line("recover", "after", "user_msg"))
+            until(lambda: len(events(client, "recover")) == 5)
+            assert spool.pending() == []
+    finally:
+        os.close(write_fd)
+        worker.join(timeout=20)
+        if not worker.is_alive():
+            os.close(read_fd)
+        if server is not None:
+            server.stop()
+    assert not worker.is_alive()
+    assert stream_runner.taken.records == 5

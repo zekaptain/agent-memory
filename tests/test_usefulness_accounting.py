@@ -952,8 +952,8 @@ def test_sources_recall_is_accounted_from_transcript_and_ledger_only(tmp_path: P
     assert ra.citations.bound_placeholder_count == 1
 
 
-def test_accounting_tracks_recall_events_operations(tmp_path: Path):
-    from datetime import UTC, datetime
+def test_accounting_tracks_recall_events_and_event_context_operations(tmp_path: Path):
+    from datetime import UTC, datetime, timedelta
 
     from agent_memory.capture.pipeline import deliver
     from agent_memory.capture.record import Record, SessionInfo
@@ -962,24 +962,35 @@ def test_accounting_tracks_recall_events_operations(tmp_path: Path):
     seeded_home, _mem1, _mem2, _hist_rid = _make_seeded_home_with_history(
         tmp_path / "seeded-home", "ev-acct"
     )
-    # Seed a captured event in the memory set before cloning into trial home.
+    # Seed a historical two-event session in the memory set before cloning into the trial home.
     seed_cfg = Config(home=seeded_home, port=free_port())
     seed_srv = MemoryServer(seed_cfg)
     seed_srv.start()
     try:
+        t0 = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
         ev_deliv = deliver(
             seed_cfg,
             [
                 Record(
                     agent_id="factory-droid",
                     harness_session_id="hist-ev-sess",
+                    kind="user_msg",
+                    ts=t0,
+                    source_key="u-hist",
+                    role="user",
+                    content="Which port should bluegreen listen on?",
+                    session=SessionInfo(project="ev-acct", scope="global"),
+                ),
+                Record(
+                    agent_id="factory-droid",
+                    harness_session_id="hist-ev-sess",
                     kind="assistant_msg",
-                    ts=datetime(2026, 11, 18, 12, 0, tzinfo=UTC),
+                    ts=t0 + timedelta(seconds=1),
                     source_key="a-hist",
                     role="assistant",
                     content="Historical deployment uses bluegreen port 4242.",
                     session=SessionInfo(project="ev-acct", scope="global"),
-                )
+                ),
             ],
             deadline=10,
         )
@@ -987,7 +998,7 @@ def test_accounting_tracks_recall_events_operations(tmp_path: Path):
     finally:
         seed_srv.stop()
 
-    def recall_events_agent(inv: HarnessInvocation) -> HarnessResult:
+    def event_ops_agent(inv: HarnessInvocation) -> HarnessResult:
         assert inv.memory_endpoint is not None
         ep = inv.memory_endpoint
         tools = MemoryTools(
@@ -996,24 +1007,43 @@ def test_accounting_tracks_recall_events_operations(tmp_path: Path):
             project=ep.project,
         )
         try:
-            ev_hit = tools.recall_events("bluegreen 4242")
+            ev_hit = tools.recall_events("bluegreen 4242", context_window=0)
             assert not ev_hit["degraded"]
             assert ev_hit["returned_events"] == 1
-            hit_eid = ev_hit["sessions"][0]["best_event_id"]
+            hit_eid = str(ev_hit["sessions"][0]["best_event_id"])
+            sid = str(ev_hit["sessions"][0]["session_id"])
+
             ev_miss = tools.recall_events("no-such-historical-marker")
             assert not ev_miss["degraded"]
             assert ev_miss["returned_events"] == 0
-            cite = tools.cite(retrieval_id=str(ev_hit["retrieval_id"]), context_event_ids=[hit_eid])
-            placeholder = str(cite["answer_event_id"])
+
+            nbr = tools.event_context(event_id=hit_eid, before=1, after=0)
+            assert not nbr["degraded"]
+            assert nbr["found"] is True
+
+            edges = tools.event_context(session_id=sid, first=1, last=1)
+            assert not edges["degraded"]
+            assert edges["found"] is True
+
+            cite_ev = tools.cite(
+                retrieval_id=str(ev_hit["retrieval_id"]),
+                context_event_ids=[hit_eid],
+            )
+            placeholder_ev = str(cite_ev["answer_event_id"])
+            cite_nbr = tools.cite(
+                retrieval_id=str(nbr["retrieval_id"]),
+                context_event_ids=[hit_eid],
+            )
+            placeholder_nbr = str(cite_nbr["answer_event_id"])
         finally:
             tools.close()
 
         transcript = _write_jsonl(
-            inv.harness_home / ".factory" / "sessions" / "clone" / "sess-revents.jsonl",
+            inv.harness_home / ".factory" / "sessions" / "clone" / "sess-ev-ops.jsonl",
             [
                 {
                     "type": "session_start",
-                    "id": "sess-revents",
+                    "id": "sess-ev-ops",
                     "timestamp": "2026-11-28T17:00:00Z",
                     "cwd": str(inv.clone_dir),
                 },
@@ -1039,7 +1069,7 @@ def test_accounting_tracks_recall_events_operations(tmp_path: Path):
                 _tool_call_msg(
                     "e3",
                     "2026-11-28T17:00:03Z",
-                    "call-cite",
+                    "call-cite-ev",
                     "agent-memory___cite",
                     {
                         "retrieval_id": str(ev_hit["retrieval_id"]),
@@ -1049,133 +1079,21 @@ def test_accounting_tracks_recall_events_operations(tmp_path: Path):
                 _tool_result_msg(
                     "e4",
                     "2026-11-28T17:00:04Z",
-                    "call-cite",
-                    json.dumps({"degraded": False, "answer_event_id": placeholder, "links": 2}),
+                    "call-cite-ev",
+                    json.dumps({"degraded": False, "answer_event_id": placeholder_ev, "links": 2}),
                 ),
                 _assistant_reply_msg("e5", "2026-11-28T17:00:05Z", "Used recalled event 4242."),
-                {"type": "agent_turn_outcome", "turnId": "t-ev", "resultKind": "text"},
-            ],
-        )
-        return HarnessResult(
-            status="completed",
-            last_reply="Used recalled event 4242.",
-            transcript_path=transcript,
-            harness_session_id="sess-revents",
-        )
-
-    rec = run_trial(
-        exp_home,
-        "run-revents",
-        task_dir,
-        TrialConfig(
-            arm="memory",
-            model="local-model",
-            model_base_url="http://127.0.0.1:8080/v1",
-            source_home=seeded_home,
-            trial_id="t-revents",
-        ),
-        adapter=ScriptedHarnessAdapter(recall_events_agent),
-    )
-    assert rec.recall_accounting is not None
-    ra = rec.recall_accounting
-    assert ra.total_recalls == 2
-    assert ra.returned_count == 1
-    assert ra.miss_count == 1
-    assert [(r.operation, r.source, r.outcome, r.strategy) for r in ra.recalls] == [
-        ("recall_events", "transcript_and_ledger", "returned", "event_text_v1"),
-        ("recall_events", "ledger_only", "miss", "event_text_v1"),
-    ]
-    assert ra.citations.context_event_links == 1
-    assert ra.citations.bound_placeholder_count == 1
-
-
-def test_accounting_tracks_event_context_operations(tmp_path: Path):
-    from datetime import UTC, datetime, timedelta
-
-    from agent_memory.capture.pipeline import deliver
-    from agent_memory.capture.record import Record, SessionInfo
-
-    exp_home, task_dir = _make_repo_and_task(tmp_path, project="ctx-acct")
-    seeded_home, _mem1, _mem2, _hist_rid = _make_seeded_home_with_history(
-        tmp_path / "seeded-home", "ctx-acct"
-    )
-    seed_cfg = Config(home=seeded_home, port=free_port())
-    seed_srv = MemoryServer(seed_cfg)
-    seed_srv.start()
-    try:
-        t0 = datetime(2026, 11, 18, 13, 0, tzinfo=UTC)
-        ev_deliv = deliver(
-            seed_cfg,
-            [
-                Record(
-                    agent_id="factory-droid",
-                    harness_session_id="hist-ctx-sess",
-                    kind="user_msg",
-                    ts=t0,
-                    source_key="u-1",
-                    role="user",
-                    content="Which port should bluegreen listen on?",
-                    session=SessionInfo(project="ctx-acct", scope="global"),
-                ),
-                Record(
-                    agent_id="factory-droid",
-                    harness_session_id="hist-ctx-sess",
-                    kind="assistant_msg",
-                    ts=t0 + timedelta(seconds=1),
-                    source_key="a-1",
-                    role="assistant",
-                    content="Use bluegreen port 5353.",
-                    session=SessionInfo(project="ctx-acct", scope="global"),
-                ),
-            ],
-            deadline=10,
-        )
-        assert not ev_deliv.failed_paths
-    finally:
-        seed_srv.stop()
-
-    def event_context_agent(inv: HarnessInvocation) -> HarnessResult:
-        assert inv.memory_endpoint is not None
-        ep = inv.memory_endpoint
-        tools = MemoryTools(
-            Config(home=ep.home, host=ep.host, port=ep.port),
-            ep.agent_id,
-            project=ep.project,
-        )
-        try:
-            hit = tools.recall_events("bluegreen 5353", context_window=0)
-            eid = str(hit["sessions"][0]["best_event_id"])
-            sid = str(hit["sessions"][0]["session_id"])
-            nbr = tools.event_context(event_id=eid, before=1, after=0)
-            assert not nbr["degraded"]
-            assert nbr["found"] is True
-            edges = tools.event_context(session_id=sid, first=1, last=1)
-            assert not edges["degraded"]
-            assert edges["found"] is True
-            cite = tools.cite(retrieval_id=str(nbr["retrieval_id"]), context_event_ids=[eid])
-            placeholder = str(cite["answer_event_id"])
-        finally:
-            tools.close()
-
-        transcript = _write_jsonl(
-            inv.harness_home / ".factory" / "sessions" / "clone" / "sess-ectx.jsonl",
-            [
-                {
-                    "type": "session_start",
-                    "id": "sess-ectx",
-                    "timestamp": "2026-11-28T18:00:00Z",
-                    "cwd": str(inv.clone_dir),
-                },
+                {"type": "agent_turn_outcome", "turnId": "t-ev-1", "resultKind": "text"},
                 _tool_call_msg(
                     "c1",
-                    "2026-11-28T18:00:01Z",
+                    "2026-11-28T17:00:06Z",
                     "call-ectx",
                     "agent-memory___event_context",
-                    {"event_id": eid, "before": 1, "after": 0},
+                    {"event_id": hit_eid, "before": 1, "after": 0},
                 ),
                 _tool_result_msg(
                     "c2",
-                    "2026-11-28T18:00:02Z",
+                    "2026-11-28T17:00:07Z",
                     "call-ectx",
                     json.dumps(
                         {
@@ -1187,59 +1105,62 @@ def test_accounting_tracks_event_context_operations(tmp_path: Path):
                 ),
                 _tool_call_msg(
                     "c3",
-                    "2026-11-28T18:00:03Z",
-                    "call-cite",
+                    "2026-11-28T17:00:08Z",
+                    "call-cite-nbr",
                     "agent-memory___cite",
                     {
                         "retrieval_id": str(nbr["retrieval_id"]),
-                        "context_event_ids": [eid],
+                        "context_event_ids": [hit_eid],
                     },
                 ),
                 _tool_result_msg(
                     "c4",
-                    "2026-11-28T18:00:04Z",
-                    "call-cite",
-                    json.dumps({"degraded": False, "answer_event_id": placeholder, "links": 2}),
+                    "2026-11-28T17:00:09Z",
+                    "call-cite-nbr",
+                    json.dumps({"degraded": False, "answer_event_id": placeholder_nbr, "links": 2}),
                 ),
-                _assistant_reply_msg("c5", "2026-11-28T18:00:05Z", "Port is 5353."),
-                {"type": "agent_turn_outcome", "turnId": "t-ectx", "resultKind": "text"},
+                _assistant_reply_msg("c5", "2026-11-28T17:00:10Z", "Confirmed neighbor context."),
+                {"type": "agent_turn_outcome", "turnId": "t-ev-ops", "resultKind": "text"},
             ],
         )
         return HarnessResult(
             status="completed",
-            last_reply="Port is 5353.",
+            last_reply="Confirmed neighbor context.",
             transcript_path=transcript,
-            harness_session_id="sess-ectx",
+            harness_session_id="sess-ev-ops",
         )
 
     rec = run_trial(
         exp_home,
-        "run-ectx",
+        "run-ev-ops",
         task_dir,
         TrialConfig(
             arm="memory",
             model="local-model",
             model_base_url="http://127.0.0.1:8080/v1",
             source_home=seeded_home,
-            trial_id="t-ectx",
+            trial_id="t-ev-ops",
         ),
-        adapter=ScriptedHarnessAdapter(event_context_agent),
+        adapter=ScriptedHarnessAdapter(event_ops_agent),
     )
     assert rec.recall_accounting is not None
     ra = rec.recall_accounting
-    assert ra.total_recalls == 3
+    assert ra.total_recalls == 4
     assert ra.returned_count == 3
+    assert ra.miss_count == 1
     assert {(r.operation, r.source, r.outcome, r.strategy) for r in ra.recalls} == {
-        ("recall_events", "ledger_only", "returned", "event_text_v1"),
+        ("recall_events", "transcript_and_ledger", "returned", "event_text_v1"),
+        ("recall_events", "ledger_only", "miss", "event_text_v1"),
         ("event_context", "transcript_and_ledger", "returned", "event_neighbors_v1"),
         ("event_context", "ledger_only", "returned", "session_edges_v1"),
     }
-    assert ra.citations.context_event_links == 1
-    assert ra.citations.bound_placeholder_count == 1
+    assert ra.citations.context_event_links == 2
+    assert ra.citations.bound_placeholder_count == 2
     assert len(ra.citations.returned_event_ids) >= 2
     assert ra.citations.returned_events_cited_count == 1
     assert set(ra.citations.returned_events_cited_ids) == set(ra.citations.cited_event_ids)
-    assert all(len(r.returned_event_ids) >= 1 for r in ra.recalls)
+    assert all(len(r.returned_event_ids) >= 1 for r in ra.recalls if r.outcome == "returned")
+    assert all(len(r.returned_event_ids) == 0 for r in ra.recalls if r.outcome == "miss")
 
 
 def test_raw_event_rag_arm_trial_wording_event_recalls_and_citations(tmp_path: Path) -> None:
@@ -1667,6 +1588,7 @@ def test_omp_single_underscore_and_multi_command_bash_accounting(tmp_path):
     initialize_home(cfg)
     srv = MemoryServer(cfg)
     srv.start()
+
     stopped = False
     try:
         tools = MemoryTools(cfg, "oh-my-pi", project="p1", harness_session_id="s-multi")
@@ -2091,3 +2013,286 @@ def test_omp_pre_dispatch_arg_errors_do_not_inflate_missing_record(tmp_path):
     finally:
         if not stopped:
             srv.stop()
+
+
+def test_accounting_nested_envelopes_blobs_degraded_omp_cite_and_direct_citations(
+    tmp_path: Path,
+) -> None:
+    """Accounting unwraps nested envelopes, reads blob results, and classifies direct citations."""
+    from datetime import UTC, datetime
+
+    from agent_memory.adapters.omp_transcript import OmpAdapter
+    from agent_memory.capture.blobs import BLOB_THRESHOLD
+    from agent_memory.capture.pipeline import deliver
+    from agent_memory.capture.record import Record, SessionInfo
+    from agent_memory.db import MemoryClient
+
+    exp_home, task_dir = _make_repo_and_task(tmp_path, project="edge-acct")
+    seeded_home, mem_id, _mem2, _hist_rid = _make_seeded_home_with_history(
+        tmp_path / "seeded-edge", project="edge-acct"
+    )
+
+    direct_ids: dict[str, str] = {}
+
+    def edge_agent(inv: HarnessInvocation) -> HarnessResult:
+        assert inv.memory_endpoint is not None
+        ep = inv.memory_endpoint
+        trial_cfg = Config(home=ep.home, host=ep.host, port=ep.port)
+
+        # Deliver one real assistant_msg and one user_msg so cite() can target them directly.
+        t0 = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+        deliv = deliver(
+            trial_cfg,
+            [
+                Record(
+                    agent_id=ep.agent_id,
+                    harness_session_id="sess-edge-acct",
+                    kind="user_msg",
+                    ts=t0,
+                    source_key="edge-user-1",
+                    role="user",
+                    content="Check the answer value.",
+                    session=SessionInfo(project=ep.project, scope="global"),
+                ),
+                Record(
+                    agent_id=ep.agent_id,
+                    harness_session_id="sess-edge-acct",
+                    kind="assistant_msg",
+                    ts=t0,
+                    source_key="edge-asst-1",
+                    role="assistant",
+                    content="The answer is 42.",
+                    session=SessionInfo(project=ep.project, scope="global"),
+                ),
+            ],
+            deadline=10,
+        )
+        assert not deliv.failed_paths
+        assert deliv.written is not None
+        assert deliv.written.events == 2
+
+        tools = MemoryTools(trial_cfg, ep.agent_id, project=ep.project)
+        try:
+            r_nested = tools.recall("answer 42")
+            r_blob = tools.recall("answer 42")
+            # Query the exact delivered event IDs from the live server.
+            with MemoryClient.from_config(trial_cfg) as client:
+                cols, rows = client.query(
+                    "SELECT event_id::VARCHAR AS event_id, kind, content FROM events "
+                    "WHERE content IN ('The answer is 42.', 'Check the answer value.')"
+                )
+            ev_rows = [dict(zip(cols, row, strict=True)) for row in rows]
+            asst_eid = next(row["event_id"] for row in ev_rows if row["kind"] == "assistant_msg")
+            user_eid = next(row["event_id"] for row in ev_rows if row["kind"] == "user_msg")
+            direct_ids["asst"] = str(asst_eid)
+            direct_ids["user"] = str(user_eid)
+
+            # Direct citation to an actual assistant reply -> direct_answer_id.
+            tools.cite(
+                retrieval_id=str(r_nested["retrieval_id"]),
+                memory_ids=[mem_id],
+                answer_event_id=direct_ids["asst"],
+            )
+            # Direct citation to a non-reply (user_msg) -> invalid_answer_target.
+            tools.cite(
+                retrieval_id=str(r_blob["retrieval_id"]),
+                memory_ids=[mem_id],
+                answer_event_id=direct_ids["user"],
+            )
+        finally:
+            tools.close()
+
+        nested_envelope = json.dumps(
+            [
+                {"type": "text", "text": "not-json-preamble"},
+                {
+                    "structuredContent": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(
+                                    {
+                                        "degraded": False,
+                                        "retrieval_id": r_nested["retrieval_id"],
+                                    }
+                                ),
+                            }
+                        ]
+                    }
+                },
+            ]
+        )
+        # Oversized payload (> BLOB_THRESHOLD) with padding first puts retrieval_id past
+        # INLINE_BYTES so ledger-only accounting must read the blob file to recover it.
+        blob_envelope = json.dumps(
+            {
+                "padding": "P" * (BLOB_THRESHOLD + 2048),
+                "degraded": False,
+                "retrieval_id": r_blob["retrieval_id"],
+            }
+        )
+        transcript = _write_jsonl(
+            inv.harness_home / ".factory" / "sessions" / "clone" / "sess-edge-acct.jsonl",
+            [
+                {
+                    "type": "session_start",
+                    "id": "sess-edge-acct",
+                    "timestamp": "2026-11-29T12:00:00Z",
+                    "cwd": str(inv.clone_dir),
+                },
+                _tool_call_msg(
+                    "n1",
+                    "2026-11-29T12:00:01Z",
+                    "call-nested",
+                    "agent-memory___recall",
+                    {"query": "answer 42"},
+                ),
+                _tool_result_msg("n2", "2026-11-29T12:00:02Z", "call-nested", nested_envelope),
+                _tool_call_msg(
+                    "n3",
+                    "2026-11-29T12:00:03Z",
+                    "call-blob",
+                    "agent-memory___recall",
+                    {"query": "answer 42"},
+                ),
+                _tool_result_msg("n4", "2026-11-29T12:00:04Z", "call-blob", blob_envelope),
+                _assistant_reply_msg("n5", "2026-11-29T12:00:05Z", "Done with edge cases."),
+                {"type": "agent_turn_outcome", "turnId": "t-edge", "resultKind": "text"},
+            ],
+        )
+        return HarnessResult(
+            status="completed",
+            last_reply="Done with edge cases.",
+            transcript_path=transcript,
+            harness_session_id="sess-edge-acct",
+        )
+
+    rec = run_trial(
+        exp_home,
+        "run-edge-acct",
+        task_dir,
+        TrialConfig(
+            arm="memory",
+            model="local-model",
+            model_base_url="http://127.0.0.1:8080/v1",
+            source_home=seeded_home,
+            trial_id="t-edge-acct",
+        ),
+        adapter=ScriptedHarnessAdapter(edge_agent),
+    )
+    assert rec.status == "completed", rec.failure_detail
+    assert rec.recall_accounting is not None
+    ra = rec.recall_accounting
+    assert ra.total_recalls == 2
+    assert ra.missing_record_count == 0
+    assert [r.source for r in ra.recalls] == ["transcript_and_ledger", "transcript_and_ledger"]
+
+    by_orig = {c.original_answer_event_id: c for c in ra.citations.citations}
+    assert by_orig[direct_ids["asst"]].binding_reason == "direct_answer_id"
+    assert by_orig[direct_ids["asst"]].bound_answer_event_id == direct_ids["asst"]
+    assert by_orig[direct_ids["user"]].binding_reason == "invalid_answer_target"
+    assert by_orig[direct_ids["user"]].bound_answer_event_id is None
+
+    # Recompute directly from the trial ledger (without transcript_records) so _ledger_tool_pairs
+    # reads the truncated blob from trial-home/blobs/ to recover call-blob's retrieval_id.
+    trial_home = Path(rec.paths["trial_home"] or "")
+    trial_con = open_direct(trial_home / "memory.duckdb", read_only=True)
+    try:
+        trunc_rows = trial_con.execute(
+            "SELECT count(*) FROM events WHERE kind = 'tool_result' "
+            "AND truncated = TRUE AND blob_ref IS NOT NULL"
+        ).fetchone()
+        assert trunc_rows is not None
+        assert trunc_rows[0] >= 1
+    finally:
+        trial_con.close()
+
+    seed_con = open_direct(seeded_home / "memory.duckdb", read_only=True)
+    try:
+        baseline = capture_trial_baseline(seed_con)
+    finally:
+        seed_con.close()
+    recomputed = account_trial_recall(trial_home, harness="droid", baseline=baseline)
+    assert recomputed.total_recalls == 2
+    assert recomputed.missing_record_count == 0
+    assert [r.source for r in recomputed.recalls] == [
+        "transcript_and_ledger",
+        "transcript_and_ledger",
+    ]
+
+    # Also verify degraded cite call inside omp bash toolCommands increments degraded_cite_calls.
+    omp_sid = "00000000-0000-4000-8000-000000000909"
+    omp_transcript = tmp_path / f"{omp_sid}.jsonl"
+    omp_transcript.write_text(
+        "\n".join(
+            json.dumps(e)
+            for e in [
+                {
+                    "type": "session",
+                    "version": 3,
+                    "id": omp_sid,
+                    "timestamp": "2027-01-01T04:00:00Z",
+                    "cwd": str(tmp_path),
+                },
+                {
+                    "type": "message",
+                    "id": "oa1",
+                    "timestamp": "2027-01-01T04:00:01Z",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": "toolUse",
+                        "content": [
+                            {
+                                "type": "toolCall",
+                                "id": "bash_deg_cite",
+                                "name": "bash",
+                                "arguments": {"command": "mcp__agent_memory_cite"},
+                            }
+                        ],
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": "otr1",
+                    "timestamp": "2027-01-01T04:00:02Z",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "bash_deg_cite",
+                        "toolName": "bash",
+                        "isError": False,
+                        "content": [{"type": "text", "text": "degraded"}],
+                        "details": {
+                            "toolCommands": [
+                                {
+                                    "tool": "mcp__agent_memory_cite",
+                                    "mode": "execute",
+                                    "exitCode": 0,
+                                    "args": {},
+                                    "inner": {
+                                        "serverName": "agent-memory",
+                                        "mcpToolName": "cite",
+                                        "isError": False,
+                                        "structuredContent": {
+                                            "degraded": True,
+                                            "reason": "db unavailable",
+                                            "links": 0,
+                                        },
+                                    },
+                                }
+                            ]
+                        },
+                    },
+                },
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    omp_acct = account_trial_recall(
+        seeded_home,
+        transcript_records=OmpAdapter().from_transcript(omp_transcript),
+        harness="omp",
+        baseline=baseline,
+    )
+    assert omp_acct.citations.cite_calls_in_transcript == 1
+    assert omp_acct.citations.degraded_cite_calls == 1

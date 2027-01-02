@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 
 import pytest
 
@@ -11,9 +12,12 @@ from agent_memory.adapters.droid import DroidAdapter
 from agent_memory.capture import attribution, ids
 from agent_memory.capture.attribution import reconcile_answers
 from agent_memory.capture.pipeline import deliver
+from agent_memory.capture.record import SessionInfo, now
+from agent_memory.capture.redact import Redactor
+from agent_memory.capture.session import LedgerSession, Observed, event_row
 from agent_memory.db import MemoryClient, MemoryServer, sql_literal
 from agent_memory.mcp_server import MemoryTools
-from tests.support import new_id
+from tests.support import QueuedIdClient, RecordingClient, new_id
 
 
 def entries(placeholder, *, duplicate=False, outcome=True):
@@ -71,9 +75,14 @@ def entries(placeholder, *, duplicate=False, outcome=True):
     return data
 
 
-def ingest(path, data, cfg, **options):
+def ingest(path, data, cfg, *, client_factory=MemoryClient.from_config, **options):
     path.write_text("\n".join(json.dumps(row) for row in data) + "\n")
-    delivery = deliver(cfg, DroidAdapter().from_transcript(path, **options), deadline=10)
+    delivery = deliver(
+        cfg,
+        DroidAdapter().from_transcript(path, **options),
+        deadline=10,
+        client_factory=client_factory,
+    )
     assert delivery.written, delivery.error
 
 
@@ -106,7 +115,10 @@ def test_empty_retrieval_remains_in_answer_audit(live_cfg, live_client, graph):
         tools.close()
 
 
-def test_citation_before_import_and_repeated_import(live_cfg, live_client, tmp_path):
+def test_cite_before_import_incremental_and_ambiguous_reconciliation(
+    live_cfg, live_client, tmp_path
+):
+    # Citation before import + repeated import binds idempotently.
     path = tmp_path / "cite-before.jsonl"
     tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=path.stem)
     try:
@@ -126,67 +138,58 @@ def test_citation_before_import_and_repeated_import(live_cfg, live_client, tmp_p
     finally:
         tools.close()
 
-
-def test_incomplete_turn_stays_unresolved_then_incremental_import_binds(
-    live_cfg, live_client, tmp_path
-):
-    path = tmp_path / "incremental-cite.jsonl"
-    tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=path.stem)
+    # Incomplete turn stays unresolved until incremental import delivers the outcome.
+    inc_path = tmp_path / "incremental-cite.jsonl"
+    inc_tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=inc_path.stem)
     try:
-        result = tools.recall("zznonezz")
-        placeholder = tools.cite(retrieval_id=result["retrieval_id"])["answer_event_id"]
-        ingest(path, entries(placeholder, outcome=False), live_cfg)
-        assert binding(live_client, placeholder) == []
-        ingest(path, entries(placeholder), live_cfg, since_key="reply")
-        assert binding(live_client, placeholder)[0][0] == ids.event_id(
-            "factory-droid", path.stem, "assistant_msg", "reply"
+        inc_recall = inc_tools.recall("zznonezz")
+        inc_placeholder = inc_tools.cite(retrieval_id=inc_recall["retrieval_id"])["answer_event_id"]
+        ingest(inc_path, entries(inc_placeholder, outcome=False), live_cfg)
+        assert binding(live_client, inc_placeholder) == []
+        ingest(inc_path, entries(inc_placeholder), live_cfg, since_key="reply")
+        assert binding(live_client, inc_placeholder)[0][0] == ids.event_id(
+            "factory-droid", inc_path.stem, "assistant_msg", "reply"
         )
     finally:
-        tools.close()
+        inc_tools.close()
 
-
-def test_new_ambiguous_evidence_corrects_binding_without_rewriting_history(
-    live_cfg, live_client, tmp_path
-):
-    path = tmp_path / "ambiguous-cite.jsonl"
-    tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=path.stem)
+    # New ambiguous evidence appends a correction binding without rewriting history.
+    amb_path = tmp_path / "ambiguous-cite.jsonl"
+    amb_tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=amb_path.stem)
     try:
-        recall = tools.recall("zznonezz")
-        placeholder = tools.cite(retrieval_id=recall["retrieval_id"])["answer_event_id"]
-        ingest(path, entries(placeholder), live_cfg)
-        assert binding(live_client, placeholder)[0][0]
-        ingest(path, entries(placeholder, duplicate=True), live_cfg)
-        assert binding(live_client, placeholder) == [(None, "ambiguous_captured_turn")]
-        _, rows = live_client.query(
+        amb_recall = amb_tools.recall("zznonezz")
+        amb_placeholder = amb_tools.cite(retrieval_id=amb_recall["retrieval_id"])["answer_event_id"]
+        ingest(amb_path, entries(amb_placeholder), live_cfg)
+        assert binding(live_client, amb_placeholder)[0][0]
+        ingest(amb_path, entries(amb_placeholder, duplicate=True), live_cfg)
+        assert binding(live_client, amb_placeholder) == [(None, "ambiguous_captured_turn")]
+        _, amb_rows = live_client.query(
             "SELECT count(*) FROM answer_bindings "
-            f"WHERE placeholder_event_id = {sql_literal(placeholder)}"
+            f"WHERE placeholder_event_id = {sql_literal(amb_placeholder)}"
         )
-        assert rows == [(2,)]
+        assert amb_rows == [(2,)]
     finally:
-        tools.close()
+        amb_tools.close()
 
 
-def test_import_before_citation_resolves_from_persisted_evidence(
-    live_cfg, live_client, tmp_path, monkeypatch
+def test_persisted_evidence_binding_and_placeholder_non_self_binding(
+    live_cfg, live_client, tmp_path
 ):
-    from tests.support import new_id
-
+    # Transcript imported before citation resolves from persisted evidence.
     path = tmp_path / "import-before-cite.jsonl"
-    tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=path.stem)
+    queued_ids: deque[str] = deque()
+    tools = MemoryTools(
+        live_cfg,
+        "factory-droid",
+        harness_session_id=path.stem,
+        client_factory=QueuedIdClient.with_queue(queued_ids),
+    )
     placeholder = new_id()
     try:
         ingest(path, entries(placeholder), live_cfg)
         assert binding(live_client, placeholder) == []
-        original = tools._event
-
-        def event(client, kind, content, payload):
-            row = original(client, kind, content, payload)
-            if kind == "assistant_msg":
-                row["event_id"] = placeholder
-            return row
-
-        monkeypatch.setattr(tools, "_event", event)
         recall = tools.recall("zznonezz")
+        queued_ids.append(placeholder)
         assert tools.cite(retrieval_id=recall["retrieval_id"])["answer_event_id"] == placeholder
         assert binding(live_client, placeholder)[0][0] == ids.event_id(
             "factory-droid", path.stem, "assistant_msg", "reply"
@@ -194,18 +197,37 @@ def test_import_before_citation_resolves_from_persisted_evidence(
     finally:
         tools.close()
 
-
-def test_explicit_answer_id_is_honored(live_cfg, live_client, tmp_path):
-    from tests.support import new_id
-
-    path = tmp_path / "explicit-answer.jsonl"
-    tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=path.stem)
+    # A placeholder cannot be bound as the reply named by another citation.
+    self_queued: deque[str] = deque()
+    self_tools = MemoryTools(
+        live_cfg,
+        "factory-droid",
+        harness_session_id="names-a-placeholder",
+        client_factory=QueuedIdClient.with_queue(self_queued),
+    )
+    named = new_id()
     try:
-        ingest(path, entries(new_id(), outcome=False), live_cfg)
-        actual = ids.event_id("factory-droid", path.stem, "assistant_msg", "reply")
-        recall = tools.recall("zznonezz")
+        self_recall = self_tools.recall("zznonezz")
+        first = self_tools.cite(retrieval_id=self_recall["retrieval_id"], answer_event_id=named)
+        self_queued.append(named)
+        second = self_tools.cite(retrieval_id=self_recall["retrieval_id"])
+        assert not second["degraded"], second
+        assert second["answer_event_id"] == named
+        assert binding(live_client, first["placeholder_event_id"]) == []
+    finally:
+        self_tools.close()
+
+
+def test_explicit_answer_id_before_and_after_import(live_cfg, live_client, tmp_path):
+    # Explicit answer_event_id when reply is already imported.
+    after_path = tmp_path / "explicit-answer.jsonl"
+    after_tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=after_path.stem)
+    try:
+        ingest(after_path, entries(new_id(), outcome=False), live_cfg)
+        actual = ids.event_id("factory-droid", after_path.stem, "assistant_msg", "reply")
+        recall = after_tools.recall("zznonezz")
         assert (
-            tools.cite(retrieval_id=recall["retrieval_id"], answer_event_id=actual)[
+            after_tools.cite(retrieval_id=recall["retrieval_id"], answer_event_id=actual)[
                 "answer_event_id"
             ]
             == actual
@@ -216,10 +238,33 @@ def test_explicit_answer_id_is_honored(live_cfg, live_client, tmp_path):
         )
         assert rows == [(actual, None)]
     finally:
-        tools.close()
+        after_tools.close()
+
+    # Explicit answer_event_id provided before reply is imported binds on later import.
+    before_path = tmp_path / "explicit-future.jsonl"
+    before_tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=before_path.stem)
+    future_actual = ids.event_id("factory-droid", before_path.stem, "assistant_msg", "reply")
+    try:
+        before_recall = before_tools.recall("zznonezz")
+        citation = before_tools.cite(
+            retrieval_id=before_recall["retrieval_id"], answer_event_id=future_actual
+        )
+        assert not citation["degraded"]
+        assert citation["answer_event_id"] == future_actual
+        ingest(before_path, entries(new_id(), outcome=False), live_cfg)
+        assert binding(live_client, citation["placeholder_event_id"]) == [
+            (future_actual, "explicit_answer_id")
+        ]
+        _, future_rows = live_client.query(
+            f"SELECT returned FROM why_answer WHERE answer_event_id = {sql_literal(future_actual)}"
+        )
+        assert future_rows == [(0,)]
+    finally:
+        before_tools.close()
 
 
-def test_captured_recall_is_distinct_from_merely_returned(live_cfg, live_client, tmp_path):
+def test_captured_recall_context_and_interrupted_turn_boundary(live_cfg, live_client, tmp_path):
+    # Recall captured in the turn is distinct from merely returned.
     path = tmp_path / "captured-recall.jsonl"
     tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=path.stem)
     try:
@@ -271,6 +316,27 @@ def test_captured_recall_is_distinct_from_merely_returned(live_cfg, live_client,
     finally:
         tools.close()
 
+    # A new user prompt cuts off an interrupted prior turn so its citation does not bind later.
+    int_path = tmp_path / "interrupted-cite.jsonl"
+    int_tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=int_path.stem)
+    try:
+        int_recall = int_tools.recall("zznonezz")
+        int_placeholder = int_tools.cite(retrieval_id=int_recall["retrieval_id"])["answer_event_id"]
+        int_data = entries(int_placeholder)
+        int_data.insert(
+            3,
+            {
+                "type": "message",
+                "id": "new-prompt",
+                "timestamp": "2026-01-01T00:02:30Z",
+                "message": {"role": "user", "content": "Different synthetic request."},
+            },
+        )
+        ingest(int_path, int_data, live_cfg)
+        assert binding(live_client, int_placeholder) == []
+    finally:
+        int_tools.close()
+
 
 @pytest.mark.parametrize("name", ["cite", "other_server__cite", "other.cite"])
 def test_unrelated_tool_cannot_create_or_invalidate_binding(live_cfg, live_client, tmp_path, name):
@@ -297,51 +363,6 @@ def test_unrelated_tool_cannot_create_or_invalidate_binding(live_cfg, live_clien
         tools.close()
 
 
-def test_explicit_reply_id_before_import_preserves_citation(live_cfg, live_client, tmp_path):
-    from tests.support import new_id
-
-    path = tmp_path / "explicit-future.jsonl"
-    tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=path.stem)
-    actual = ids.event_id("factory-droid", path.stem, "assistant_msg", "reply")
-    try:
-        recall = tools.recall("zznonezz")
-        citation = tools.cite(retrieval_id=recall["retrieval_id"], answer_event_id=actual)
-        assert not citation["degraded"]
-        assert citation["answer_event_id"] == actual
-        ingest(path, entries(new_id(), outcome=False), live_cfg)
-        assert binding(live_client, citation["placeholder_event_id"]) == [
-            (actual, "explicit_answer_id")
-        ]
-        _, rows = live_client.query(
-            f"SELECT returned FROM why_answer WHERE answer_event_id = {sql_literal(actual)}"
-        )
-        assert rows == [(0,)]
-    finally:
-        tools.close()
-
-
-def test_new_prompt_does_not_bind_an_interrupted_prior_turn(live_cfg, live_client, tmp_path):
-    path = tmp_path / "interrupted-cite.jsonl"
-    tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=path.stem)
-    try:
-        recall = tools.recall("zznonezz")
-        placeholder = tools.cite(retrieval_id=recall["retrieval_id"])["answer_event_id"]
-        data = entries(placeholder)
-        data.insert(
-            3,
-            {
-                "type": "message",
-                "id": "new-prompt",
-                "timestamp": "2026-01-01T00:02:30Z",
-                "message": {"role": "user", "content": "Different synthetic request."},
-            },
-        )
-        ingest(path, data, live_cfg)
-        assert binding(live_client, placeholder) == []
-    finally:
-        tools.close()
-
-
 @pytest.fixture
 def fresh(cfg):
     """A server on a ledger nothing has cited from yet, which the module's shared one is not."""
@@ -354,19 +375,6 @@ def fresh(cfg):
         server.stop()
 
 
-def asked(monkeypatch) -> list[str]:
-    """The SQL every client asks the server from here on."""
-    seen: list[str] = []
-    ask = MemoryClient.query
-
-    def query(self, sql):
-        seen.append(sql)
-        return ask(self, sql)
-
-    monkeypatch.setattr(MemoryClient, "query", query)
-    return seen
-
-
 def uncited(name):
     """A session with a reply and no citation."""
     return [row for row in entries(new_id()) if row.get("id") in ("s", "reply")] + [
@@ -374,20 +382,21 @@ def uncited(name):
     ]
 
 
-def test_a_write_opens_no_payload_when_no_citation_waits(fresh, tmp_path, monkeypatch):
-    """Binding runs after every write. It read the payload of every event to find
-    placeholders, which took seconds on a ledger of millions of events, so every hook there
-    missed its deadline for a check that had never found a row."""
-    cfg, _ = fresh
-    ingest(tmp_path / "before.jsonl", uncited("before"), cfg)
-    seen = asked(monkeypatch)
-    ingest(tmp_path / "after.jsonl", uncited("after"), cfg)
-    assert seen
-    assert [sql for sql in seen if "payload" in sql] == []
-
-
-def test_a_write_opens_only_the_payload_of_placeholders_still_unbound(fresh, tmp_path, monkeypatch):
+def test_write_opens_payload_only_for_unbound_placeholders(fresh, tmp_path):
+    """Binding runs after every write: it reads no payloads when no citation waits, and only
+    opens the payloads of placeholders that remain unbound."""
     cfg, client = fresh
+    ingest(tmp_path / "before.jsonl", uncited("before"), cfg)
+    seen_empty: list[tuple[str, int]] = []
+    ingest(
+        tmp_path / "after.jsonl",
+        uncited("after"),
+        cfg,
+        client_factory=RecordingClient.recording(seen_empty),
+    )
+    assert seen_empty
+    assert [sql for sql, _ in seen_empty if "payload" in sql] == []
+
     path = tmp_path / "cited.jsonl"
     ingest(path, uncited("cited"), cfg)
     reply = ids.event_id("factory-droid", path.stem, "assistant_msg", "reply")
@@ -400,9 +409,14 @@ def test_a_write_opens_only_the_payload_of_placeholders_still_unbound(fresh, tmp
         placeholder = tools.cite(retrieval_id=recall["retrieval_id"])["answer_event_id"]
     finally:
         tools.close()
-    seen = asked(monkeypatch)
-    ingest(tmp_path / "elsewhere.jsonl", uncited("elsewhere"), cfg)
-    opened = [sql for sql in seen if "payload" in sql]
+    seen: list[tuple[str, int]] = []
+    ingest(
+        tmp_path / "elsewhere.jsonl",
+        uncited("elsewhere"),
+        cfg,
+        client_factory=RecordingClient.recording(seen),
+    )
+    opened = [sql for sql, _ in seen if "payload" in sql]
     assert opened
     looked_up: set[str] = set()
     for sql in opened:
@@ -414,29 +428,46 @@ def test_a_write_opens_only_the_payload_of_placeholders_still_unbound(fresh, tmp
 
 
 @pytest.mark.parametrize("side", ["placeholder", "reply"])
-def test_a_later_write_to_either_session_finishes_an_explicit_binding(
-    live_cfg, live_client, tmp_path, monkeypatch, side
-):
-    path = tmp_path / f"finish-{side}.jsonl"
-    reply = ids.event_id("factory-droid", path.stem, "assistant_msg", "reply")
+def test_a_later_write_to_either_session_finishes_an_explicit_binding(live_cfg, live_client, side):
+    reply_hsid = f"finish-{side}"
+    reply = ids.event_id("factory-droid", reply_hsid, "assistant_msg", "reply")
     tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=f"citing-{side}")
     try:
         recall = tools.recall("zznonezz")
         cited = tools.cite(retrieval_id=recall["retrieval_id"], answer_event_id=reply)
         placeholder = cited["placeholder_event_id"]
-        with monkeypatch.context() as patch:
-            # The reply is committed and the binding step after it does not run.
-            patch.setattr("agent_memory.capture.writer.reconcile_answers", lambda *a, **k: 0)
-            ingest(path, entries(new_id(), outcome=False), live_cfg)
+        # Commit the reply session and event directly so Writer's post-write reconciliation
+        # has not run yet.
+        reply_session = LedgerSession(
+            "factory-droid",
+            reply_hsid,
+            SessionInfo(),
+            Observed("test", "record", "test"),
+        )
+        reply_session.open(live_client, Redactor())
+        live_client.insert(
+            [
+                (
+                    "events",
+                    [
+                        event_row(
+                            live_cfg.blob_dir,
+                            reply_session.session_id,
+                            reply,
+                            "assistant_msg",
+                            "answer",
+                            {},
+                            ts=now(),
+                        )
+                    ],
+                )
+            ]
+        )
         assert binding(live_client, placeholder) == []
         elsewhere = ids.session_id("factory-droid", f"elsewhere-{side}")
         assert reconcile_answers(live_client, [elsewhere]) == 0
         assert binding(live_client, placeholder) == []
-        session = (
-            tools.session_id
-            if side == "placeholder"
-            else ids.session_id("factory-droid", path.stem)
-        )
+        session = tools.session_id if side == "placeholder" else reply_session.session_id
         assert reconcile_answers(live_client, [session]) == 1
         assert binding(live_client, placeholder) == [(reply, "explicit_answer_id")]
         assert reconcile_answers(live_client, [session]) == 0
@@ -444,31 +475,7 @@ def test_a_later_write_to_either_session_finishes_an_explicit_binding(
         tools.close()
 
 
-def test_a_placeholder_is_not_bound_as_the_reply_another_names(live_cfg, live_client, monkeypatch):
-    tools = MemoryTools(live_cfg, "factory-droid", harness_session_id="names-a-placeholder")
-    named = new_id()
-    try:
-        recall = tools.recall("zznonezz")
-        first = tools.cite(retrieval_id=recall["retrieval_id"], answer_event_id=named)
-        original = tools._event
-
-        def event(client, kind, content, payload):
-            row = original(client, kind, content, payload)
-            if kind == "assistant_msg":
-                row["event_id"] = named
-            return row
-
-        monkeypatch.setattr(tools, "_event", event)
-        second = tools.cite(retrieval_id=recall["retrieval_id"])
-        assert not second["degraded"], second
-        assert second["answer_event_id"] == named
-        assert binding(live_client, first["placeholder_event_id"]) == []
-    finally:
-        tools.close()
-
-
-def test_more_placeholders_wait_than_one_lookup_holds(live_cfg, live_client, tmp_path, monkeypatch):
-    monkeypatch.setattr(attribution, "LOOKUP_IDS", 2)
+def test_more_placeholders_wait_than_one_lookup_holds(live_cfg, live_client, tmp_path):
     path = tmp_path / "many-waiting.jsonl"
     replies = [
         ids.event_id("factory-droid", path.stem, "assistant_msg", key)
@@ -483,6 +490,38 @@ def test_more_placeholders_wait_than_one_lookup_holds(live_cfg, live_client, tmp
             ]
             for mid in (*replies, new_id())
         ]
+        # Bulk-insert LOOKUP_IDS (500) lexicographically earlier unbound placeholders so the
+        # real cites above are forced past the first chunk boundary in both _looked_up calls.
+        ts = now()
+        extra_events = []
+        extra_links = []
+        for idx in range(attribution.LOOKUP_IDS):
+            pid = f"00000000-0000-4000-8000-{idx:012x}"
+            extra_events.append(
+                event_row(
+                    live_cfg.blob_dir,
+                    tools.session_id,
+                    pid,
+                    "assistant_msg",
+                    None,
+                    {
+                        "placeholder": True,
+                        "explicit_answer_event_id": f"00000000-0000-4000-9000-{idx:012x}",
+                    },
+                    ts=ts,
+                    seq=1000 + idx,
+                )
+            )
+            extra_links.append(
+                {
+                    "answer_event_id": pid,
+                    "link_type": "retrieval",
+                    "retrieval_id": recall["retrieval_id"],
+                    "memory_id": None,
+                    "context_event_id": None,
+                }
+            )
+        live_client.insert([("events", extra_events), ("context_links", extra_links)])
         ingest(path, entries(new_id(), duplicate=True, outcome=False), live_cfg)
         assert [binding(live_client, mid) for mid in placeholders] == [
             [(replies[0], "explicit_answer_id")],

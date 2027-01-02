@@ -3,6 +3,7 @@ memory_inspect, memory_write, direct cite binding, attribution, and local extrac
 
 from __future__ import annotations
 
+import io
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -10,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from agent_memory import model_call
+from agent_memory import endpoints, model_call
 from agent_memory.bridge import BridgeServer
 from agent_memory.capture import ids
 from agent_memory.capture.attribution import evidence_from_records
@@ -747,3 +748,195 @@ def test_bridge_new_ops_and_async_extract_queue(live_cfg):
         assert any(o.status == "extracted" and o.written == 1 for o in extractor.outcomes)
     finally:
         server.close()
+
+
+def test_extract_llamacpp_relations_errors_provenance_and_queue_lifecycle(
+    live_cfg, live_client, monkeypatch
+):
+    # 1. LLAMACPP_HOST enforces loopback-only even when remote judge calls are enabled.
+    monkeypatch.setenv("AGENT_MEMORY_JUDGE_ALLOW_REMOTE", "1")
+    monkeypatch.setenv("LLAMACPP_HOST", "https://remote.example.com:8080")
+    srv, status = resolve_local_server("llamacpp:qwen-4b")
+    assert (srv, status) == (None, "forbidden_remote")
+
+    monkeypatch.setenv("LLAMACPP_HOST", "http://127.0.0.1:8080")
+    local_srv, local_status = resolve_local_server("llamacpp:qwen-4b")
+    assert local_status is None
+    assert isinstance(local_srv, model_call.LlamaCpp)
+    assert local_srv.host == "http://127.0.0.1:8080"
+    assert local_srv.model == "qwen-4b"
+
+    # 2. Deliver a real user_msg event so source_key -> source_event_ids provenance links to it.
+    hsid = "extract-edge-s1"
+    project = "extract-edge-proj"
+    source_key = "turn:u-prov-1"
+    t0 = datetime(2026, 4, 3, 9, 0, tzinfo=UTC)
+    deliver(
+        live_cfg,
+        [
+            Record(
+                agent_id="oh-my-pi",
+                harness_session_id=hsid,
+                kind="user_msg",
+                role="user",
+                content="Remember that billing-api listens on port 8181 and calls ledger-db.",
+                ts=t0,
+                source_key=source_key,
+                session=SessionInfo(project=project, cwd="/tmp/extract-edge"),
+            )
+        ],
+    )
+    expected_source_eid = ids.event_id("oh-my-pi", hsid, "user_msg", source_key)
+
+    tools = MemoryTools(live_cfg, "oh-my-pi", harness_session_id=hsid, project=project)
+    try:
+        # 3. Relation exact-value grounding, validation, and source_event_ids provenance.
+        fake_rel = _FakeLocalServer(
+            responses=[
+                {
+                    "items": [
+                        {
+                            "standing": "explicit_user",
+                            "type": "fact",
+                            "content": "billing-api listens on port 8181",
+                            "relation": {
+                                "subject": "billing-api",
+                                "predicate": "listens on",
+                                "object": "port 8181",
+                                "subject_type": "SERVICE",
+                                "object_type": "ENDPOINT",
+                            },
+                        },
+                        {
+                            "standing": "explicit_user",
+                            "type": "fact",
+                            "content": "billing-api connects to backend",
+                            "relation": {
+                                "subject": "billing-api",
+                                "predicate": "connects to",
+                                # Hallucinated port 9998 in relation triple -> must be dropped!
+                                "object": "port 9998",
+                            },
+                        },
+                        {
+                            # Invalid non-mapping relation and missing content -> dropped invalid.
+                            "standing": "explicit_user",
+                            "type": "fact",
+                            "relation": "not-a-mapping",
+                        },
+                        {
+                            # Incomplete relation missing object and no content -> dropped invalid.
+                            "standing": "explicit_user",
+                            "type": "fact",
+                            "relation": {"subject": "billing-api", "predicate": "calls"},
+                        },
+                    ]
+                }
+            ],
+            seen_prompts=[],
+        )
+        rel_out = extract_and_store(
+            tools,
+            ExtractJob(
+                kind="extract_turn",
+                harness_session_id=hsid,
+                project=project,
+                cwd=None,
+                text="Remember that billing-api listens on port 8181 and calls ledger-db.",
+                source_key=source_key,
+            ),
+            server=fake_rel,
+        )
+        assert rel_out.status == "extracted"
+        assert rel_out.written == 1
+        assert rel_out.dropped_exact_values == 1
+        assert rel_out.dropped_invalid == 2
+        assert len(rel_out.memory_ids) == 1
+
+        # Verify relation metadata and source_event_ids provenance in DuckDB.
+        mid = rel_out.memory_ids[0]
+        _, meta_rows = live_client.query(
+            "SELECT metadata.graph.subject::VARCHAR, metadata.graph.predicate::VARCHAR, "
+            "metadata.graph.object::VARCHAR, metadata.graph.subject_type::VARCHAR, "
+            "metadata.graph.object_type::VARCHAR "
+            f"FROM memories WHERE memory_id = '{mid}'"
+        )
+        assert meta_rows == [("billing-api", "listens on", "port 8181", "SERVICE", "ENDPOINT")]
+
+        _, src_rows = live_client.query(
+            f"SELECT event_id::VARCHAR FROM memory_sources WHERE memory_id = '{mid}'"
+        )
+        assert expected_source_eid in {row[0] for row in src_rows}
+
+        # 4. checkpoint_compact with source_key runs cleanly (uses session_compact event_kind).
+        fake_compact = _FakeLocalServer(
+            responses=[
+                {
+                    "items": [
+                        {
+                            "standing": "inferred",
+                            "type": "decision",
+                            "content": "Retained port 8181 for billing-api across compaction.",
+                        }
+                    ]
+                }
+            ],
+            seen_prompts=[],
+        )
+        compact_out = extract_and_store(
+            tools,
+            ExtractJob(
+                kind="checkpoint_compact",
+                harness_session_id=hsid,
+                project=project,
+                cwd=None,
+                text="Compaction summary: retained port 8181 for billing-api across compaction.",
+                source_key="compact:c1",
+            ),
+            server=fake_compact,
+        )
+        assert compact_out.status == "extracted"
+        assert compact_out.written == 1
+
+        # 5. ModelCallError fails open with status="model_error" when HTTP transport fails.
+        def fail_http(*args: Any, **kwargs: Any) -> Any:
+            raise endpoints.Unreachable("connection refused by local server")
+
+        monkeypatch.setattr(endpoints, "post_json", fail_http)
+        err_out = extract_and_store(
+            tools,
+            ExtractJob(
+                kind="extract_turn",
+                harness_session_id=hsid,
+                project=project,
+                cwd=None,
+                text="Remember to always run uv run pytest on port 8181.",
+            ),
+            server=model_call.Ollama(model="gemma4:26b", host="http://127.0.0.1:11434"),
+        )
+        assert err_out.status == "model_error"
+        assert err_out.error is not None
+        assert "connection refused" in err_out.error
+    finally:
+        tools.close()
+
+    # 6. ExtractionQueue logs runner errors to stderr and rejects enqueue() after close().
+    err_buf = io.StringIO()
+
+    def failing_runner(_tools: MemoryTools, _job: ExtractJob) -> Any:
+        raise RuntimeError("synthetic runner boom")
+
+    eq = ExtractionQueue(live_cfg, "oh-my-pi", runner=failing_runner, stderr=err_buf)
+    sample_job = ExtractJob(
+        kind="extract_turn",
+        harness_session_id="extract-q-err",
+        project=project,
+        cwd=None,
+        text="Remember to check queue errors.",
+    )
+    assert eq.enqueue(sample_job) is True
+    assert eq.drain(timeout=5.0) is True
+    assert "mem extract: RuntimeError: synthetic runner boom" in err_buf.getvalue()
+
+    eq.close()
+    assert eq.enqueue(sample_job) is False

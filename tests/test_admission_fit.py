@@ -98,141 +98,217 @@ def _fit(tmp_path, rows=None):
     return cfg, store, model, rows
 
 
-def test_import_requires_frozen_v4_and_imports_only_exact_draft_labels(tmp_path, monkeypatch):
-    source = synthetic_run(tmp_path)
-    cfg = Config(home=tmp_path / "production")
-    calls = _mock_embed(monkeypatch)
-    with pytest.raises(AdmissionError, match="frozen"):
+def test_import_v4_exact_labels_reimport_corrections_and_backend_isolation(tmp_path, monkeypatch):
+    # Frozen v4 requirement, exact-draft label import, and embedding reuse.
+    with monkeypatch.context() as mp:
+        v4_dir = tmp_path / "v4"
+        v4_dir.mkdir()
+        source = synthetic_run(v4_dir)
+        cfg = Config(home=v4_dir / "production")
+        calls = _mock_embed(mp)
+        with pytest.raises(AdmissionError, match="frozen"):
+            import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
+        assert calls == []
+        _freeze(source)
+        assert import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER) == 20
+        store = AdmissionStore(cfg)
+        rows = store.read_examples()
+        assert len(rows) == 20
+        assert sum(row["label"] for row in rows) == 3
+        assert all(type(row["label"]) is bool for row in rows)
+        assert all(set(row["gates"]) == {BACKEND} for row in rows)
+        assert all(row["human_labels"]["rule_supported"] == row["rule_supported"] for row in rows)
+        assert all(row["judge_thresholds"][BACKEND]["rule_supported"] == 0.5 for row in rows)
+        assert {row["split"] for row in rows} == {"calibration", "held_out"}
+        assert "SENTINEL_STATE_TEXT" not in store.examples_path.read_text()
+        assert all("SENTINEL_STATE_TEXT" not in str(body) for _, body in calls)
+        assert all(url.endswith("/api/embed") for url, _ in calls)
+        assert import_labels(cfg, source.run_json, backend=BACKEND, embedder=DEFAULT_EMBEDDER) == 0
+        assert len(calls) == 20  # Unchanged lessons reuse embeddings, including label corrections.
+        source.update_run(questions_version="questions_v3")
+        with pytest.raises(AdmissionError, match="questions_v4"):
+            import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
+
+    # Reimport label corrections, obsolete example removal, and auto-mode disarming.
+    with monkeypatch.context() as mp:
+        reimport_dir = tmp_path / "reimport"
+        reimport_dir.mkdir()
+        source = synthetic_run(reimport_dir, n=1)
+        _freeze(source)
+        calls = _mock_embed(mp)
+        cfg = Config(home=reimport_dir / "production")
         import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
-    assert calls == []
-    _freeze(source)
-    assert import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER) == 20
-    store = AdmissionStore(cfg)
-    rows = store.read_examples()
-    assert len(rows) == 20
-    assert sum(row["label"] for row in rows) == 3
-    assert all(type(row["label"]) is bool for row in rows)
-    assert all(set(row["gates"]) == {BACKEND} for row in rows)
-    assert all(row["human_labels"]["rule_supported"] == row["rule_supported"] for row in rows)
-    assert all(row["judge_thresholds"][BACKEND]["rule_supported"] == 0.5 for row in rows)
-    assert {row["split"] for row in rows} == {"calibration", "held_out"}
-    assert "SENTINEL_STATE_TEXT" not in store.examples_path.read_text()
-    assert all("SENTINEL_STATE_TEXT" not in str(body) for _, body in calls)
-    assert all(url.endswith("/api/embed") for url, _ in calls)
-    assert import_labels(cfg, source.run_json, backend=BACKEND, embedder=DEFAULT_EMBEDDER) == 0
-    assert len(calls) == 20  # Unchanged lessons reuse embeddings, including label corrections.
-    source.update_run(questions_version="questions_v3")
-    with pytest.raises(AdmissionError, match="questions_v4"):
-        import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
+        store = AdmissionStore(cfg)
+        labels = source.read_jsonl(source.labels_path)
+        labels[0]["drafts"]["ollama:m"]["store_exact"] = True
+        source.write_jsonl(source.labels_path, labels)
+        assert import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER) == 1
+        assert store.read_examples()[0]["label"] is True
+        assert len(calls) == 1
+        store.write_state(mode="auto", approver_version="old")
+        labels[0]["drafts"]["ollama:m"]["store_exact"] = None
+        source.write_jsonl(source.labels_path, labels)
+        with pytest.raises(AdmissionError, match="no matching"):
+            import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
+        assert store.read_examples() == []
+        assert store.read_state()["mode"] == "shadow"
 
-
-@pytest.mark.parametrize(
-    ("target", "field", "value"),
-    [
-        ("label", "draft_hash", "stale"),
-        ("label", "store_exact", None),
-        ("label", "store_exact", 1),
-        ("verdict", "draft_hash", "stale"),
-        ("verdict", "projection_hash", "stale"),
-        ("verdict", "questions_version", "questions_v3"),
-        ("draft", "declined", True),
-    ],
-)
-def test_import_skips_stale_unclear_declined_and_non_boolean_labels(
-    tmp_path, monkeypatch, target, field, value
-):
-    source = synthetic_run(tmp_path, n=1)
-    _freeze(source)
-    calls = _mock_embed(monkeypatch)
-    if target == "label":
-        rows = source.read_jsonl(source.labels_path)
-        rows[0]["worth_remembering"] = True
-        rows[0]["drafts"]["ollama:m"][field] = value
-        source.write_jsonl(source.labels_path, rows)
-    else:
-        path = source.drafts_path if target == "draft" else source.verdicts_path(BACKEND)
-        rows = source.read_jsonl(path)
-        rows[0][field] = value
-        source.write_jsonl(path, rows)
-    cfg = Config(home=tmp_path / "production")
-    with pytest.raises(AdmissionError, match="no matching"):
-        import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
-    assert calls == []
-    assert not (cfg.home / "admission" / "examples.jsonl").exists()
-
-
-def test_reimport_corrections_replace_labels_and_remove_obsolete_examples(tmp_path, monkeypatch):
-    source = synthetic_run(tmp_path, n=1)
-    _freeze(source)
-    calls = _mock_embed(monkeypatch)
-    cfg = Config(home=tmp_path / "production")
-    import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
-    store = AdmissionStore(cfg)
-    labels = source.read_jsonl(source.labels_path)
-    labels[0]["drafts"]["ollama:m"]["store_exact"] = True
-    source.write_jsonl(source.labels_path, labels)
-    assert import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER) == 1
-    assert store.read_examples()[0]["label"] is True
-    assert len(calls) == 1
-    store.write_state(mode="auto", approver_version="old")
-    labels[0]["drafts"]["ollama:m"]["store_exact"] = None
-    source.write_jsonl(source.labels_path, labels)
-    with pytest.raises(AdmissionError, match="no matching"):
-        import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
-    assert store.read_examples() == []
-    assert store.read_state()["mode"] == "shadow"
-
-
-def test_import_arms_do_not_overwrite_other_backend_features(tmp_path, monkeypatch):
-    source = synthetic_run(tmp_path, n=1)
-    _freeze(source)
-    source.update_run(
-        frozen={
-            "backends": {
-                BACKEND: {"thresholds": DEFAULT_THRESHOLDS},
-                "rules": {"thresholds": DEFAULT_THRESHOLDS},
+    # Per-backend import arms do not overwrite another backend's features.
+    with monkeypatch.context() as mp:
+        arms_dir = tmp_path / "arms"
+        arms_dir.mkdir()
+        source = synthetic_run(arms_dir, n=1)
+        _freeze(source)
+        source.update_run(
+            frozen={
+                "backends": {
+                    BACKEND: {"thresholds": DEFAULT_THRESHOLDS},
+                    "rules": {"thresholds": DEFAULT_THRESHOLDS},
+                }
             }
-        }
-    )
-    _mock_embed(monkeypatch)
-    cfg = Config(home=tmp_path / "production")
-    import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
-    import_labels(cfg, source.root, backend="rules", embedder=DEFAULT_EMBEDDER)
-    rows = AdmissionStore(cfg).read_examples()
-    assert len(rows) == 2
-    assert len(approver.select_examples(rows, BACKEND, DEFAULT_EMBEDDER)) == 1
-    assert len(approver.select_examples(rows, "rules", DEFAULT_EMBEDDER)) == 1
-
-
-def test_import_structured_fields_and_model_identity(tmp_path, monkeypatch):
-    source = synthetic_run(tmp_path, n=1)
-    _freeze(source)
-    calls = _mock_embed(monkeypatch)
-    draft = structured_draft(source.read_jsonl(source.items_path)[0]["item_id"]).to_dict()
-    source.write_jsonl(source.drafts_path, [draft])
-    labels = source.read_jsonl(source.labels_path)
-    labels[0]["drafts"]["ollama:m"]["draft_hash"] = draft_hash(draft["lesson"])
-    source.write_jsonl(source.labels_path, labels)
-    verdicts = source.read_jsonl(source.verdicts_path(BACKEND))
-    verdicts[0]["draft_hash"] = draft_hash(draft["lesson"])
-    source.write_jsonl(source.verdicts_path(BACKEND), verdicts)
-    cfg = Config(home=tmp_path / "production")
-    with pytest.raises(AdmissionError, match="no frozen thresholds"):
-        import_labels(cfg, source.root, backend="other", embedder=DEFAULT_EMBEDDER)
-    assert import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER) == 1
-    example = AdmissionStore(cfg).read_examples()[0]
-    assert example["rule"] == draft["rule"]
-    assert example["kind"] == draft["kind"]
-    assert example["claims"] == [claim["text"] for claim in draft["claims"]]
-    assert all(claim["text"] in calls[0][1]["input"] for claim in draft["claims"])
-    draft["rule"] = "A silently changed rule."
-    source.write_jsonl(source.drafts_path, [draft])
-    with pytest.raises(AdmissionError, match="no longer match"):
+        )
+        _mock_embed(mp)
+        cfg = Config(home=arms_dir / "production")
         import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
+        import_labels(cfg, source.root, backend="rules", embedder=DEFAULT_EMBEDDER)
+        rows = AdmissionStore(cfg).read_examples()
+        assert len(rows) == 2
+        assert len(approver.select_examples(rows, BACKEND, DEFAULT_EMBEDDER)) == 1
+        assert len(approver.select_examples(rows, "rules", DEFAULT_EMBEDDER)) == 1
 
 
-def test_fit_deterministic_heldout_is_never_training_or_cut_data(tmp_path):
-    cfg, store, model, rows = _fit(tmp_path)
+def test_import_source_validation_and_label_filtering(tmp_path, monkeypatch):
+    # Skip stale, unclear, declined, and non-boolean labels without embedding or writing examples.
+    for idx, (target, field, value) in enumerate(
+        (
+            ("label", "draft_hash", "stale"),
+            ("label", "store_exact", None),
+            ("label", "store_exact", 1),
+            ("verdict", "draft_hash", "stale"),
+            ("verdict", "projection_hash", "stale"),
+            ("verdict", "questions_version", "questions_v3"),
+            ("draft", "declined", True),
+        )
+    ):
+        with monkeypatch.context() as mp:
+            case_dir = tmp_path / f"skip-{idx}"
+            case_dir.mkdir()
+            source = synthetic_run(case_dir, n=1)
+            _freeze(source)
+            calls = _mock_embed(mp)
+            if target == "label":
+                rows = source.read_jsonl(source.labels_path)
+                rows[0]["worth_remembering"] = True
+                rows[0]["drafts"]["ollama:m"][field] = value
+                source.write_jsonl(source.labels_path, rows)
+            else:
+                path = source.drafts_path if target == "draft" else source.verdicts_path(BACKEND)
+                rows = source.read_jsonl(path)
+                rows[0][field] = value
+                source.write_jsonl(path, rows)
+            cfg = Config(home=case_dir / "production")
+            with pytest.raises(AdmissionError, match="no matching"):
+                import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
+            assert calls == []
+            assert not (cfg.home / "admission" / "examples.jsonl").exists()
+
+    # A cut-off trailing verdict line is tolerated just as the judge reads it.
+    with monkeypatch.context() as mp:
+        trunc_dir = tmp_path / "truncated"
+        trunc_dir.mkdir()
+        source = synthetic_run(trunc_dir, n=4)
+        _freeze(source)
+        with source.verdicts_path(BACKEND).open("ab") as stream:
+            stream.write(b'{"item_id": "cut off he')
+        _mock_embed(mp)
+        cfg = Config(home=trunc_dir / "production")
+        assert import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER) == 4
+
+    # A damaged row in the middle of a source file is refused and named.
+    with monkeypatch.context() as mp:
+        damaged_dir = tmp_path / "damaged"
+        damaged_dir.mkdir()
+        source = synthetic_run(damaged_dir, n=2)
+        _freeze(source)
+        path = source.verdicts_path(BACKEND)
+        path.write_bytes(b"{not json}\n" + path.read_bytes())
+        calls = _mock_embed(mp)
+        cfg = Config(home=damaged_dir / "production")
+        with pytest.raises(AdmissionError, match=r"llm_ref\.jsonl"):
+            import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
+        assert calls == []
+        assert not (cfg.home / "admission" / "examples.jsonl").exists()
+
+    # Missing, non-object, or malformed run.json is refused before import.
+    for idx, body in enumerate((None, "[]", "{not json")):
+        case_dir = tmp_path / f"bad-run-{idx}"
+        source = case_dir / "not-a-run"
+        source.mkdir(parents=True)
+        if body is not None:
+            (source / "run.json").write_text(body)
+        cfg = Config(home=case_dir / "production")
+        with pytest.raises(AdmissionError, match=r"valid judge run\.json"):
+            import_labels(cfg, source, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
+
+
+def test_import_structured_fields_model_identity_and_redaction(tmp_path, monkeypatch):
+    # Structured claims, frozen backend check, and silent draft-mutation refusal.
+    with monkeypatch.context() as mp:
+        struct_dir = tmp_path / "structured"
+        struct_dir.mkdir()
+        source = synthetic_run(struct_dir, n=1)
+        _freeze(source)
+        calls = _mock_embed(mp)
+        draft = structured_draft(source.read_jsonl(source.items_path)[0]["item_id"]).to_dict()
+        source.write_jsonl(source.drafts_path, [draft])
+        labels = source.read_jsonl(source.labels_path)
+        labels[0]["drafts"]["ollama:m"]["draft_hash"] = draft_hash(draft["lesson"])
+        source.write_jsonl(source.labels_path, labels)
+        verdicts = source.read_jsonl(source.verdicts_path(BACKEND))
+        verdicts[0]["draft_hash"] = draft_hash(draft["lesson"])
+        source.write_jsonl(source.verdicts_path(BACKEND), verdicts)
+        cfg = Config(home=struct_dir / "production")
+        with pytest.raises(AdmissionError, match="no frozen thresholds"):
+            import_labels(cfg, source.root, backend="other", embedder=DEFAULT_EMBEDDER)
+        assert import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER) == 1
+        example = AdmissionStore(cfg).read_examples()[0]
+        assert example["rule"] == draft["rule"]
+        assert example["kind"] == draft["kind"]
+        assert example["claims"] == [claim["text"] for claim in draft["claims"]]
+        assert all(claim["text"] in calls[0][1]["input"] for claim in draft["claims"])
+        draft["rule"] = "A silently changed rule."
+        source.write_jsonl(source.drafts_path, [draft])
+        with pytest.raises(AdmissionError, match="no longer match"):
+            import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
+
+    # Secrets from token_path are redacted before embedding and persistence.
+    with monkeypatch.context() as mp:
+        redact_dir = tmp_path / "redaction"
+        redact_dir.mkdir()
+        source = synthetic_run(redact_dir, n=1)
+        _freeze(source)
+        cfg = Config(home=redact_dir / "production")
+        cfg.home.mkdir(mode=0o700)
+        secret = "private-ledger-bearer-value"
+        cfg.token_path.write_text(secret)
+        cfg.token_path.chmod(0o600)
+        drafts = source.read_jsonl(source.drafts_path)
+        drafts[0]["lesson"] = f"Never disclose {secret}."
+        source.write_jsonl(source.drafts_path, drafts)
+        labels = source.read_jsonl(source.labels_path)
+        labels[0]["drafts"]["ollama:m"]["draft_hash"] = draft_hash(drafts[0]["lesson"])
+        source.write_jsonl(source.labels_path, labels)
+        verdicts = source.read_jsonl(source.verdicts_path(BACKEND))
+        verdicts[0]["draft_hash"] = draft_hash(drafts[0]["lesson"])
+        source.write_jsonl(source.verdicts_path(BACKEND), verdicts)
+        calls = _mock_embed(mp)
+        import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
+        assert secret not in json.dumps(calls)
+        assert secret not in AdmissionStore(cfg).examples_path.read_text()
+
+
+def test_fit_determinism_calibration_cuts_heldout_isolation_and_auto_bar(tmp_path):
+    cfg, store, model, rows = _fit(tmp_path / "main")
     assert fit_approver(cfg, backend=BACKEND, embedder=DEFAULT_EMBEDDER) == model
     assert model["counts"] == {"calibration": 30, "held_out": 50, "positive_calibration": 15}
     assert model["optimizer"]["steps"] == 1200
@@ -244,6 +320,38 @@ def test_fit_deterministic_heldout_is_never_training_or_cut_data(tmp_path):
     serialized = store.approver_path.read_text()
     assert "A synthetic claim." not in serialized
     assert "Lesson 1." not in serialized
+
+    # Calibration cuts meet precision and miss budgets; held-out metrics include all expected keys.
+    stored_rows = store.read_examples()
+    calibration = [row for row in stored_rows if row["split"] == "calibration"]
+    results = [approver.score(model, row, stored_rows) for row in calibration]
+    assert model["metrics"]["calibration"]["precision"] >= 0.85
+    assert model["metrics"]["calibration"]["miss"] <= model["frozen_judge_miss"]
+    assert model["p_lo"] <= model["p_hi"]
+    for cut in sorted({0.0, *(result["score"] for result in results)}):
+        eligible = [
+            row["label"]
+            for row, result in zip(calibration, results, strict=True)
+            if row["judge_action"] != "discard"
+            and result["max_similarity"] >= model["similarity_floor"]
+            and result["score"] >= cut
+        ]
+        if cut < model["p_hi"]:
+            assert not eligible or sum(eligible) / len(eligible) < 0.85
+    assert set(model["metrics"]["held_out"]) >= {"precision", "miss", "coverage", "brier", "auroc"}
+
+    # Precision and scored-write count boundaries for auto eligibility.
+    for precision, writes, allowed in (
+        (0.8, 20, True),
+        (0.799999, 20, False),
+        (1.0, 19, False),
+        (None, 0, False),
+    ):
+        probe = copy.deepcopy(model)
+        probe["metrics"]["held_out"].update(precision=precision, scored_writes=writes)
+        assert approver.can_auto(approver.seal(probe)) is allowed
+
+    # Mutating held-out rows never alters fitted weights, features, or calibration cuts.
     for row in rows[30:]:
         row["label"] = not row["label"]
         row["kind"] = "held-out-only-kind"
@@ -268,8 +376,20 @@ def test_fit_deterministic_heldout_is_never_training_or_cut_data(tmp_path):
     assert "kind:held-out-only-kind" not in changed["features"]
     assert not approver.can_auto(changed)
 
+    # Zero held-out writes never enables auto even with min_writes=1; 19 requires lower minimum.
+    _, _, zero_heldout, _ = _fit(tmp_path / "zero-heldout", [_row(i, True) for i in range(20)])
+    assert zero_heldout["metrics"]["held_out"]["scored_writes"] == 0
+    assert not approver.can_auto(zero_heldout, min_writes=1)
+    _, _, nineteen_heldout, _ = _fit(
+        tmp_path / "nineteen-heldout",
+        [_row(i, True, "calibration" if i < 20 else "held_out") for i in range(39)],
+    )
+    assert nineteen_heldout["metrics"]["held_out"]["scored_writes"] == 19
+    assert not approver.can_auto(nineteen_heldout)
+    assert approver.can_auto(nineteen_heldout, min_writes=1)
 
-def test_neighbor_features_exclude_self_siblings_and_all_heldout(tmp_path):
+
+def test_neighbor_features_cross_experiment_splits_and_production_override():
     first = _row(0, True, item_id="shared")
     sibling = _row(1, True, item_id="shared")
     sibling["group_id"] = "exp:another-run:shared"
@@ -280,85 +400,35 @@ def test_neighbor_features_exclude_self_siblings_and_all_heldout(tmp_path):
     assert vote == 0
     assert similarity == pytest.approx(0.8)
     assert approver.neighbor_features(first, [first, sibling, held]) == (0.5, 0.0)
-    cal = [_row(i, i % 2 == 0) for i in range(1, 11)]
-    for row in cal:
+    cal = [_row(i, i <= 8) for i in range(1, 11)]
+    for i, row in enumerate(cal, start=1):
+        row["id"] = f"id-{i:02d}"
         row["embedding"] = [1, 0, 0]
     assert approver.neighbor_features(first, cal) == approver.neighbor_features(first, cal[::-1])
-    # Eight, not ten, equally similar examples contribute.
-    nearest = sorted(cal, key=lambda row: row["id"])[:8]
-    assert approver.neighbor_features(first, cal)[0] == sum(row["label"] for row in nearest) / 8
+    # Eight, not ten, equally similar examples contribute: id-01..id-08 are True (1.0 vs 0.8).
+    assert approver.neighbor_features(first, cal) == (1.0, 1.0)
 
-
-def test_same_item_in_different_experiments_cannot_cross_splits():
-    first = _row(0, True, item_id="shared")
-    second = _row(1, True, "held_out", item_id="shared")
-    second["group_id"] = "exp:another-run:shared"
+    # Same item in different experiments cannot span calibration and held-out splits.
+    cross_held = _row(1, True, "held_out", item_id="shared")
+    cross_held["group_id"] = "exp:another-run:shared"
     with pytest.raises(AdmissionError, match="cannot span"):
-        approver.select_examples([first, second], BACKEND, DEFAULT_EMBEDDER)
+        approver.select_examples([first, cross_held], BACKEND, DEFAULT_EMBEDDER)
+
+    # Production review feedback replaces experiment training influence for True, False, and None.
+    for label in (True, False, None):
+        original = _row(0, True, item_id="shared")
+        review = _row(1, False, item_id="shared")
+        review.update(memory_id="reviewed-memory", source_type="review", label=label)
+        selected = approver.select_examples([original, review], BACKEND, DEFAULT_EMBEDDER)
+        assert [r["label"] for r in selected] == ([] if label is None else [label])
+        assert all(r["split"] == memory_split("reviewed-memory") for r in selected)
+        review["embedding"] = original["embedding"]
+        assert approver.neighbor_features(original, [review]) == (0.5, 0.0)
 
 
-@pytest.mark.parametrize("label", [True, False, None])
-def test_production_feedback_replaces_experiment_training_influence(label):
-    original = _row(0, True, item_id="shared")
-    review = _row(1, False, item_id="shared")
-    review.update(memory_id="reviewed-memory", source_type="review", label=label)
-    selected = approver.select_examples([original, review], BACKEND, DEFAULT_EMBEDDER)
-    assert [r["label"] for r in selected] == ([] if label is None else [label])
-    assert all(r["split"] == memory_split("reviewed-memory") for r in selected)
-    review["embedding"] = original["embedding"]
-    assert approver.neighbor_features(original, [review]) == (0.5, 0.0)
-
-
-@pytest.mark.parametrize("gate", ["generalizable", "enforced", "rule_supported", "grounded"])
-def test_an_unanswered_judge_gate_is_reviewed_whatever_the_score(tmp_path, gate):
-    _, store, model, _ = _fit(tmp_path)
+def test_scoring_guardrails_unanswered_gates_and_model_integrity(tmp_path):
+    _, store, model, _ = _fit(tmp_path / "main")
     examples = store.read_examples()
-    draft = _row(999, True, "production", unanswered=(gate,))
-    draft["label"] = None
-    assert draft["gates"][BACKEND][gate] is None
-    assert draft["judge_action"] == "review"
-    for intercept in (100, -100):  # A score far above the write cut, then far below review.
-        forced = approver.seal(
-            {
-                **model,
-                "weights": [0.0] * len(model["weights"]),
-                "intercept": intercept,
-                "p_hi": 0.8,
-                "p_lo": 0.2,
-            }
-        )
-        result = approver.score(forced, draft, examples)
-        assert (result["action"], result["reasons"]) == (
-            "review",
-            ["judge gate answers are incomplete"],
-        )
-    answered = _row(999, True, "production")
-    answered["label"] = None
-    assert approver.score(forced, answered, examples)["action"] == "discard"
-
-
-def test_unanswered_gates_cannot_set_or_pass_the_write_cut(tmp_path):
-    rows = [
-        _row(
-            i,
-            bool(i % 2),
-            "calibration" if i < 30 else "held_out",
-            unanswered=("enforced",) if i % 2 else (),
-        )
-        for i in range(80)
-    ]
-    _, _, model, _ = _fit(tmp_path, rows)
-    assert model["p_hi"] == 1.01  # No complete calibration draft was worth writing.
-    assert model["metrics"]["held_out"]["actions"] == {"write": 0, "review": 25, "discard": 25}
-    assert not approver.can_auto(model)
-
-
-def test_scoring_guardrails_and_stale_or_corrupt_models(tmp_path):
-    _, store, model, _ = _fit(tmp_path)
-    examples = store.read_examples()
-    draft = _row(999, True, "production")
-    draft["label"] = None
-    assert approver.score(model, draft, examples)["action"] == "write"
     forced_high = approver.seal(
         {
             **model,
@@ -368,7 +438,36 @@ def test_scoring_guardrails_and_stale_or_corrupt_models(tmp_path):
             "p_lo": 0.2,
         }
     )
+    forced_low = approver.seal(
+        {
+            **model,
+            "weights": [0.0] * len(model["weights"]),
+            "intercept": -100,
+            "p_hi": 0.8,
+            "p_lo": 0.2,
+        }
+    )
+
+    # Any unanswered judge gate forces review regardless of high or low score.
+    for gate in ("generalizable", "enforced", "rule_supported", "grounded"):
+        incomplete = _row(999, True, "production", unanswered=(gate,))
+        incomplete["label"] = None
+        assert incomplete["gates"][BACKEND][gate] is None
+        assert incomplete["judge_action"] == "review"
+        for forced in (forced_high, forced_low):
+            result = approver.score(forced, incomplete, examples)
+            assert (result["action"], result["reasons"]) == (
+                "review",
+                ["judge gate answers are incomplete"],
+            )
+
+    draft = _row(999, True, "production")
+    draft["label"] = None
+    assert approver.score(forced_low, draft, examples)["action"] == "discard"
+    assert approver.score(model, draft, examples)["action"] == "write"
     assert approver.score(forced_high, draft, examples)["action"] == "write"
+
+    # Rule-unsupported discard, missing gate review, similarity floor, corrupt and stale checks.
     unsupported = copy.deepcopy(draft)
     unsupported["gates"][BACKEND]["rule_supported"] = 0
     assert approver.score(forced_high, unsupported, examples)["action"] == "discard"
@@ -391,34 +490,34 @@ def test_scoring_guardrails_and_stale_or_corrupt_models(tmp_path):
     stale[0]["draft_hash"] = "changed"
     with pytest.raises(AdmissionError, match="examples changed"):
         approver.score(model, draft, stale)
-    examples[0]["label"] = not examples[0]["label"]
+    flipped = copy.deepcopy(examples)
+    flipped[0]["label"] = not flipped[0]["label"]
     with pytest.raises(AdmissionError, match="examples changed"):
-        approver.score(model, draft, examples)
+        approver.score(model, draft, flipped)
+
+    # Unanswered gates on calibration/held-out positives cannot set or pass the write cut.
+    unanswered_rows = [
+        _row(
+            i,
+            bool(i % 2),
+            "calibration" if i < 30 else "held_out",
+            unanswered=("enforced",) if i % 2 else (),
+        )
+        for i in range(80)
+    ]
+    _, _, unanswered_model, _ = _fit(tmp_path / "unanswered", unanswered_rows)
+    assert unanswered_model["p_hi"] == 1.01  # No complete calibration draft was worth writing.
+    assert unanswered_model["metrics"]["held_out"]["actions"] == {
+        "write": 0,
+        "review": 25,
+        "discard": 25,
+    }
+    assert not approver.can_auto(unanswered_model)
 
 
-def test_only_calibration_cuts_meet_precision_and_miss_budget(tmp_path):
-    _, store, model, _ = _fit(tmp_path)
-    rows = store.read_examples()
-    calibration = [row for row in rows if row["split"] == "calibration"]
-    results = [approver.score(model, row, rows) for row in calibration]
-    assert model["metrics"]["calibration"]["precision"] >= 0.85
-    assert model["metrics"]["calibration"]["miss"] <= model["frozen_judge_miss"]
-    assert model["p_lo"] <= model["p_hi"]
-    for cut in sorted({0.0, *(result["score"] for result in results)}):
-        eligible = [
-            row["label"]
-            for row, result in zip(calibration, results, strict=True)
-            if row["judge_action"] != "discard"
-            and result["max_similarity"] >= model["similarity_floor"]
-            and result["score"] >= cut
-        ]
-        if cut < model["p_hi"]:
-            assert not eligible or sum(eligible) / len(eligible) < 0.85
-    assert set(model["metrics"]["held_out"]) >= {"precision", "miss", "coverage", "brier", "auroc"}
-
-
-def test_latest_review_overrides_without_duplicate_influence_and_keeps_split(tmp_path):
-    cfg = Config(home=tmp_path / "production")
+def test_latest_review_precedence_dedup_and_replay_ordering(tmp_path):
+    # Latest review overrides earlier actions without duplicate fit weight and preserves split.
+    cfg = Config(home=tmp_path / "dedup" / "production")
     store = AdmissionStore(cfg)
     first = {**_row(1, True), "memory_id": "memory-one", "source": "action-1", "id": "action-1"}
     final = {**first, "source": "action-2", "id": "action-2", "label": False, "split": "held_out"}
@@ -438,10 +537,9 @@ def test_latest_review_overrides_without_duplicate_influence_and_keeps_split(tmp
     write_jsonl(store.examples_path, [unclear], append=True)
     assert store.read_examples()[-1]["label"] is None
 
-
-def test_latest_review_is_not_replaced_by_replayed_older_actions(tmp_path):
-    store = AdmissionStore(Config(home=tmp_path / "production"))
-    first = {
+    # Replayed older actions (both timestamped and untimestamped) never replace the latest review.
+    replay_store = AdmissionStore(Config(home=tmp_path / "replay" / "production"))
+    older = {
         **_row(1, True),
         "memory_id": "memory",
         "id": "action-old",
@@ -449,23 +547,24 @@ def test_latest_review_is_not_replaced_by_replayed_older_actions(tmp_path):
         "reviewed_at": "2026-01-01T00:00:00+00:00",
     }
     newer = {
-        **first,
+        **older,
         "id": "action-new",
         "source": "action-new",
         "label": False,
         "reviewed_at": "2026-01-02T00:00:00+00:00",
     }
-    write_jsonl(store.examples_path, [newer, first, newer, first])
-    assert store.read_examples()[0]["label"] is False
+    write_jsonl(replay_store.examples_path, [newer, older, newer, older])
+    assert replay_store.read_examples()[0]["label"] is False
     # Without timestamps, duplicate retries also keep the unique action insertion order.
-    first.pop("reviewed_at")
+    older.pop("reviewed_at")
     newer.pop("reviewed_at")
-    write_jsonl(store.examples_path, [first, newer, first])
-    assert store.read_examples()[0]["label"] is False
+    write_jsonl(replay_store.examples_path, [older, newer, older])
+    assert replay_store.read_examples()[0]["label"] is False
 
 
-def test_private_files_atomic_append_and_day_store(tmp_path):
-    cfg = Config(home=tmp_path / "production")
+def test_store_permissions_jsonl_safety_symlinks_and_locking(tmp_path):
+    # Private permissions (0700/0600), atomic append, day store validation, and torn JSONL refusal.
+    cfg = Config(home=tmp_path / "perms" / "production")
     store = AdmissionStore(cfg)
     assert store.read_state() == {"mode": "shadow", "watermark": None, "approver_version": None}
     assert store.read_approver() == {}
@@ -494,133 +593,117 @@ def test_private_files_atomic_append_and_day_store(tmp_path):
     with pytest.raises(AdmissionError, match="invalid admission JSONL"):
         write_jsonl(store.examples_path, [_row(2, True)], append=True)
 
+    # Unicode line separators (U+2028/U+0085) inside JSONL fields must not split a row.
+    sep_store = AdmissionStore(Config(home=tmp_path / "line-sep" / "production"))
+    write_jsonl(sep_store.examples_path, [{**_row(0, True), "note": "one\u2028two\u0085three"}])
+    write_jsonl(sep_store.examples_path, [_row(1, False)], append=True)
+    assert len(sep_store.read_examples()) == 2
 
-def test_a_line_separator_inside_a_row_does_not_split_the_row(tmp_path):
-    """The admission reader split rows on every Unicode line boundary, so one example whose
-    text held U+2028 made examples.jsonl unreadable."""
-    store = AdmissionStore(Config(home=tmp_path / "production"))
-    write_jsonl(store.examples_path, [{**_row(0, True), "note": "one\u2028two\u0085three"}])
-    write_jsonl(store.examples_path, [_row(1, False)], append=True)
-    assert len(store.read_examples()) == 2
-
-
-def test_import_reads_a_judge_run_as_the_judge_reads_it(tmp_path, monkeypatch):
-    """A decide that was killed leaves a cut-off last row, which every judge command leaves
-    out. The import refused the whole run over it."""
-    source = synthetic_run(tmp_path, n=4)
-    _freeze(source)
-    with source.verdicts_path(BACKEND).open("ab") as stream:
-        stream.write(b'{"item_id": "cut off he')
-    _mock_embed(monkeypatch)
-    cfg = Config(home=tmp_path / "production")
-    assert import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER) == 4
-
-
-def test_import_names_a_damaged_source_file(tmp_path, monkeypatch):
-    """A row damaged in the middle of a file is not a cut-off append, so it is refused."""
-    source = synthetic_run(tmp_path, n=2)
-    _freeze(source)
-    path = source.verdicts_path(BACKEND)
-    path.write_bytes(b"{not json}\n" + path.read_bytes())
-    calls = _mock_embed(monkeypatch)
-    cfg = Config(home=tmp_path / "production")
-    with pytest.raises(AdmissionError, match=r"llm_ref\.jsonl"):
-        import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
-    assert calls == []
-    assert not (cfg.home / "admission" / "examples.jsonl").exists()
-
-
-@pytest.mark.parametrize("body", [None, "[]", "{not json"])
-def test_import_refuses_a_source_without_a_readable_run(tmp_path, body):
-    source = tmp_path / "not-a-run"
-    source.mkdir()
-    if body is not None:
-        (source / "run.json").write_text(body)
-    cfg = Config(home=tmp_path / "production")
-    with pytest.raises(AdmissionError, match=r"valid judge run\.json"):
-        import_labels(cfg, source, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
-
-
-def test_a_linked_day_directory_is_refused_before_anything_is_written(tmp_path):
-    store = AdmissionStore(Config(home=tmp_path / "production"))
-    day = store.day("2026-01-01")
+    # Symlinked day projections directory is refused before chmod or creation.
+    linked_store = AdmissionStore(Config(home=tmp_path / "linked-day" / "production"))
+    linked_day = linked_store.day("2026-01-01")
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     elsewhere.chmod(0o755)
-    day.root.mkdir(mode=0o700)
-    day.projections_dir.symlink_to(elsewhere, target_is_directory=True)
+    linked_day.root.mkdir(mode=0o700)
+    linked_day.projections_dir.symlink_to(elsewhere, target_is_directory=True)
     with pytest.raises(AdmissionError, match="symbolic links"):
-        day.create({"questions_version": "questions_v4"})
+        linked_day.create({"questions_version": "questions_v4"})
     assert elsewhere.stat().st_mode & 0o777 == 0o755
-    assert not day.exists()
+    assert not linked_day.exists()
 
-
-def test_a_second_admission_command_is_refused_at_once(tmp_path):
-    cfg = Config(home=tmp_path / "production")
+    # Concurrent admission command lock is refused immediately and lock file stays 0600.
+    lock_cfg = Config(home=tmp_path / "lock" / "production")
     with (
-        _locked(cfg),
+        _locked(lock_cfg),
         pytest.raises(JudgeError, match="another admission command is running"),
-        _locked(cfg),
+        _locked(lock_cfg),
     ):
         pytest.fail("two admission commands held the lock together")
-    with _locked(cfg) as store:
-        assert (store.root / ".lock").stat().st_mode & 0o777 == 0o600
+    with _locked(lock_cfg) as locked_store:
+        assert (locked_store.root / ".lock").stat().st_mode & 0o777 == 0o600
+
+    # Cross-split siblings, non-object state JSON, and symlinked approver.json fail closed.
+    first = _row(0, True, item_id="same")
+    held = _row(1, True, "held_out", item_id="same")
+    with pytest.raises(AdmissionError, match="cannot span"):
+        _fit(tmp_path / "cross-split", [first, held])
+    bad_store = AdmissionStore(Config(home=tmp_path / "bad-json"))
+    bad_store.state_path.write_text("[]")
+    with pytest.raises(AdmissionError, match="expected an admission object"):
+        bad_store.read_state()
+    target = tmp_path / "must-not-overwrite"
+    target.write_text("unchanged")
+    bad_store.approver_path.symlink_to(target)
+    with pytest.raises(AdmissionError, match="symbolic links"):
+        bad_store.write_approver({"changed": True})
+    assert target.read_text() == "unchanged"
 
 
-def test_embedder_refuses_remote_and_never_includes_projection(monkeypatch):
-    monkeypatch.delenv("AGENT_MEMORY_JUDGE_ALLOW_REMOTE", raising=False)
-    monkeypatch.setattr(endpoints, "OLLAMA_HOST", "https://not-local.invalid")
-    calls = _mock_embed(monkeypatch)
-    with pytest.raises(EgressError, match="non-loopback"):
-        make_embedder()
-    assert calls == []
-    monkeypatch.setattr(endpoints, "OLLAMA_HOST", "http://localhost:11434")
-    embed = make_embedder()
-    assert embed.name == DEFAULT_EMBEDDER
-    assert embed.embed(
-        {
-            "rule": "Keep the lesson.",
-            "kind": "process",
-            "claims": [{"text": "Supported claim.", "cited": [1], "projection": "NOT SENT"}],
-            "projection": "NOT SENT",
-            "state": "NOT SENT",
-        }
-    ) == [1, 0, 0]
-    assert "NOT SENT" not in json.dumps(calls)
-    assert "Supported claim." in calls[0][1]["input"]
+def test_embedder_validation_egress_redaction_and_vector_checks(monkeypatch):
+    # Spec format validation.
+    for bad_spec in ("llamacpp:nomic", "ollama:", "ollama:   ", "nomic-embed-text"):
+        with pytest.raises(AdmissionError, match="embedder must be ollama:<model>"):
+            make_embedder(bad_spec)
 
+    # Remote host refusal and projection/state exclusion on loopback embedder.
+    with monkeypatch.context() as mp:
+        mp.delenv("AGENT_MEMORY_JUDGE_ALLOW_REMOTE", raising=False)
+        mp.setattr(endpoints, "OLLAMA_HOST", "https://not-local.invalid")
+        calls = _mock_embed(mp)
+        with pytest.raises(EgressError, match="non-loopback"):
+            make_embedder()
+        assert calls == []
+        mp.setattr(endpoints, "OLLAMA_HOST", "http://localhost:11434")
+        embed = make_embedder()
+        assert embed.name == DEFAULT_EMBEDDER
+        assert embed.embed(
+            {
+                "rule": "Keep the lesson.",
+                "kind": "process",
+                "claims": [{"text": "Supported claim.", "cited": [1], "projection": "NOT SENT"}],
+                "projection": "NOT SENT",
+                "state": "NOT SENT",
+            }
+        ) == [1, 0, 0]
+        assert "NOT SENT" not in json.dumps(calls)
+        assert "Supported claim." in calls[0][1]["input"]
 
-@pytest.mark.parametrize("vector", [[], [math.nan], [math.inf], ["text"], [True]])
-def test_embedder_rejects_invalid_vectors(monkeypatch, vector):
-    monkeypatch.setattr(endpoints, "OLLAMA_HOST", "http://localhost:11434")
-    monkeypatch.setattr(
-        endpoints, "post_json", lambda *args, **kwargs: ({"embeddings": [vector]}, 0)
-    )
-    with pytest.raises(AdmissionError, match="embedding"):
-        make_embedder().embed({"rule": "A rule."})
+    # HTTP error redaction and wrong embedding vector count payloads.
+    with monkeypatch.context() as mp:
+        mp.setattr(endpoints, "OLLAMA_HOST", "http://localhost:11434")
+        secret = "PRIVATE_EMBED_LESSON_SENTINEL"
 
+        def raise_http(*args, **kwargs):
+            raise endpoints.HttpStatusError(
+                f"HTTP 500 echoing {secret}", 500, detail=f"echoed {secret}"
+            )
 
-def test_redacts_before_embedding_and_persistence(tmp_path, monkeypatch):
-    source = synthetic_run(tmp_path, n=1)
-    _freeze(source)
-    cfg = Config(home=tmp_path / "production")
-    cfg.home.mkdir(mode=0o700)
-    secret = "private-ledger-bearer-value"
-    cfg.token_path.write_text(secret)
-    cfg.token_path.chmod(0o600)
-    drafts = source.read_jsonl(source.drafts_path)
-    drafts[0]["lesson"] = f"Never disclose {secret}."
-    source.write_jsonl(source.drafts_path, drafts)
-    labels = source.read_jsonl(source.labels_path)
-    labels[0]["drafts"]["ollama:m"]["draft_hash"] = draft_hash(drafts[0]["lesson"])
-    source.write_jsonl(source.labels_path, labels)
-    verdicts = source.read_jsonl(source.verdicts_path(BACKEND))
-    verdicts[0]["draft_hash"] = draft_hash(drafts[0]["lesson"])
-    source.write_jsonl(source.verdicts_path(BACKEND), verdicts)
-    calls = _mock_embed(monkeypatch)
-    import_labels(cfg, source.root, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
-    assert secret not in json.dumps(calls)
-    assert secret not in AdmissionStore(cfg).examples_path.read_text()
+        mp.setattr(endpoints, "post_json", raise_http)
+        with pytest.raises(AdmissionError, match="admission embedding request failed") as exc_info:
+            make_embedder().embed({"rule": f"Never echo {secret}."})
+        assert secret not in str(exc_info.value)
+
+        for bad_payload in (
+            {"embeddings": []},
+            {"embeddings": [[1.0, 0.0], [0.0, 1.0]]},
+            {"embeddings": "not-a-list"},
+        ):
+            mp.setattr(
+                endpoints, "post_json", lambda *args, payload=bad_payload, **kwargs: (payload, 1.0)
+            )
+            with pytest.raises(AdmissionError, match="exactly one vector"):
+                make_embedder().embed({"rule": "Use pytest."})
+
+        # Invalid embedding vectors (empty, NaN, inf, non-numeric, bool).
+        for vector in ([], [math.nan], [math.inf], ["text"], [True]):
+            mp.setattr(
+                endpoints,
+                "post_json",
+                lambda *args, vec=vector, **kwargs: ({"embeddings": [vec]}, 0),
+            )
+            with pytest.raises(AdmissionError, match="embedding"):
+                make_embedder().embed({"rule": "A rule."})
 
 
 def test_no_labels_or_bad_inputs_disable_previously_enabled_auto(tmp_path):
@@ -646,40 +729,56 @@ def test_no_labels_or_bad_inputs_disable_previously_enabled_auto(tmp_path):
         fit_approver(cfg, backend=BACKEND, embedder=DEFAULT_EMBEDDER)
 
 
-def test_cross_split_siblings_and_bad_json_fail_closed(tmp_path):
-    first = _row(0, True, item_id="same")
-    held = _row(1, True, "held_out", item_id="same")
-    with pytest.raises(AdmissionError, match="cannot span"):
-        _fit(tmp_path, [first, held])
-    store = AdmissionStore(Config(home=tmp_path / "other"))
-    store.state_path.write_text("[]")
-    with pytest.raises(AdmissionError, match="expected an admission object"):
-        store.read_state()
-    target = tmp_path / "must-not-overwrite"
-    target.write_text("unchanged")
-    store.approver_path.symlink_to(target)
-    with pytest.raises(AdmissionError, match="symbolic links"):
-        store.write_approver({"changed": True})
-    assert target.read_text() == "unchanged"
+def test_review_band_decision_and_scoring_embedder_or_dimension_mismatch(tmp_path):
+    def custom_row(i: int, label: bool, p_gate: float, embedding: list[float]) -> dict[str, Any]:
+        answers: dict[str, Any] = {
+            gate: {"probabilities": {"yes": p_gate, "no": 1.0 - p_gate}}
+            for gate in ("grounded", "faithful", "rule_supported")
+        }
+        answers["generalizable"] = {"probabilities": {"0": 0.05, "1": 0.9, "2": 0.05}}
+        answers["enforced"] = {"probabilities": {"none": 0.95, "tooling": 0.05}}
+        return example_for(
+            {
+                "rule": f"Band lesson {i}.",
+                "kind": "project_fact",
+                "claims": [{"text": "A synthetic claim.", "cited": [1]}],
+            },
+            {"item_id": f"band-{i}", "caller": "human"},
+            {
+                "run_id": "synthetic",
+                "backend": BACKEND,
+                "answers": answers,
+                "thresholds": DEFAULT_THRESHOLDS,
+                "projection_hash": f"projection-band-{i}",
+                "draft_hash": f"draft-band-{i}",
+            },
+            embedding,
+            source=f"exp/synthetic/band-{i}/drafter",
+            label=label,
+            split="calibration",
+        )
 
+    rows = [
+        *(custom_row(i, True, 0.98, [1.0, 0.0, 0.0]) for i in range(10)),
+        custom_row(10, True, 0.68, [0.0, 1.0, 0.0]),
+        *(custom_row(i, False, 0.90, [0.99, 0.14, 0.0]) for i in range(11, 16)),
+        *(custom_row(i, False, 0.10, [0.0, 1.0, 0.0]) for i in range(16, 26)),
+    ]
+    _, store, model, _ = _fit(tmp_path, rows)
+    examples = store.read_examples()
+    assert 0.0 < model["p_lo"] < model["p_hi"] < 1.0
 
-def test_no_heldout_writes_never_enables_auto_even_with_lower_requested_minimum(tmp_path):
-    _, _, model, _ = _fit(tmp_path, [_row(i, True) for i in range(20)])
-    assert model["metrics"]["held_out"]["scored_writes"] == 0
-    assert not approver.can_auto(model, min_writes=1)
-    _, _, model, _ = _fit(
-        tmp_path, [_row(i, True, "calibration" if i < 20 else "held_out") for i in range(39)]
+    mid_draft = custom_row(999, True, 0.90, [0.99, 0.14, 0.0])
+    mid_draft["label"] = None
+    mid_draft["split"] = "production"
+    result = approver.score(model, mid_draft, examples)
+    assert model["p_lo"] <= result["score"] < model["p_hi"]
+    assert (result["action"], result["reasons"]) == (
+        "review",
+        ["admission score is inside the review band"],
     )
-    assert model["metrics"]["held_out"]["scored_writes"] == 19
-    assert not approver.can_auto(model)
-    assert approver.can_auto(model, min_writes=1)
 
-
-@pytest.mark.parametrize(
-    ("precision", "writes", "allowed"),
-    [(0.8, 20, True), (0.799999, 20, False), (1.0, 19, False), (None, 0, False)],
-)
-def test_auto_precision_and_count_boundary(tmp_path, precision, writes, allowed):
-    _, _, model, _ = _fit(tmp_path)
-    model["metrics"]["held_out"].update(precision=precision, scored_writes=writes)
-    assert approver.can_auto(approver.seal(model)) is allowed
+    with pytest.raises(AdmissionError, match="scoring embedder does not match"):
+        approver.score(model, {**mid_draft, "embedder": "ollama:other-embedder"}, examples)
+    with pytest.raises(AdmissionError, match="scoring embedding dimensions do not match"):
+        approver.score(model, {**mid_draft, "embedding": [1.0, 0.0]}, examples)

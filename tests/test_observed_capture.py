@@ -36,29 +36,29 @@ def transcript(path, *, model="fixture-model"):
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
 
 
-def test_mcp_harness_session_does_not_prove_capture(live_cfg, live_client):
-    tools = MemoryTools(live_cfg, "factory-droid", harness_session_id="coverage-mcp")
+def test_observed_capture_completeness_mcp_hook_and_transcript_import(
+    live_cfg, live_client, tmp_path
+):
+    # MCP-only session stays partial.
+    mcp_tools = MemoryTools(live_cfg, "factory-droid", harness_session_id="coverage-mcp")
     try:
-        tools.status()
-        got = summary(live_client, tools.session_id)
-        assert got["capture_completeness"] == "partial"
-        assert got["recorded_capture_completeness"] == "partial"
+        mcp_tools.status()
+        mcp_got = summary(live_client, mcp_tools.session_id)
+        assert mcp_got["capture_completeness"] == "partial"
+        assert mcp_got["recorded_capture_completeness"] == "partial"
     finally:
-        tools.close()
+        mcp_tools.close()
 
-
-def test_one_hook_is_partial(live_cfg, live_client):
-    records = DroidAdapter().from_hook(
+    # Single hook stays partial with hook source_mode.
+    hook_records = DroidAdapter().from_hook(
         {"session_id": "coverage-hook", "hook_event_name": "SessionStart", "message_id": "h1"}
     )
-    result = deliver(live_cfg, records, deadline=10)
-    assert result.written
-    got = summary(live_client, ids.session_id("factory-droid", "coverage-hook"))
-    assert got["capture_completeness"] == "partial"
-    assert got["coverage_source_mode"] == "hook"
+    assert deliver(live_cfg, hook_records, deadline=10).written
+    hook_got = summary(live_client, ids.session_id("factory-droid", "coverage-hook"))
+    assert hook_got["capture_completeness"] == "partial"
+    assert hook_got["coverage_source_mode"] == "hook"
 
-
-def test_import_enriches_immutable_session_and_has_boundary(live_cfg, live_client, tmp_path):
+    # Transcript import enriches summary without mutating sessions row and detects later gaps.
     path = tmp_path / "coverage-enrich.jsonl"
     tools = MemoryTools(live_cfg, "factory-droid", harness_session_id=path.stem)
     try:
@@ -94,7 +94,7 @@ def test_import_enriches_immutable_session_and_has_boundary(live_cfg, live_clien
         tools.close()
 
 
-def test_observation_redaction_and_append_only(live_cfg, live_client):
+def test_observation_and_cursor_redaction_and_append_only(live_cfg, live_client):
     rec = Record(
         "factory-droid",
         "coverage-redaction",
@@ -123,23 +123,39 @@ def test_observation_redaction_and_append_only(live_cfg, live_client):
     with pytest.raises(AgentMemoryError, match=r"authorization|Authorization"):
         live_client.query("DELETE FROM capture_observations")
 
+    # Generated cursors are redacted without changing deterministic event identity.
+    key = "password=synthetic-cursor-secret"
+    cursor_rec = Record("factory-droid", "redacted-cursor", "note", datetime.now(UTC), key)
+    assert deliver(live_cfg, [cursor_rec], deadline=10).written
+    cursor_sid = ids.session_id(cursor_rec.agent_id, cursor_rec.harness_session_id)
+    _, cursor_rows = live_client.query(
+        "SELECT cursor_start, cursor_end FROM capture_observations "
+        f"WHERE session_id = {sql_literal(cursor_sid)}"
+    )
+    assert cursor_rows == [("password=[REDACTED:generic_assignment]",) * 2]
+    eid = ids.event_id(
+        cursor_rec.agent_id, cursor_rec.harness_session_id, cursor_rec.kind, cursor_rec.source_key
+    )
+    _, events = live_client.query(
+        f"SELECT event_id::VARCHAR FROM events WHERE session_id = {sql_literal(cursor_sid)}"
+    )
+    assert events == [(eid,)]
 
-def test_legacy_full_is_not_evidence(con):
-    sid = str(con.execute("SELECT uuidv7()").fetchone()[0])
+
+def test_session_summary_legacy_full_and_supported_capture_sql_invariants(con):
+    from tests.support import insert_rows, new_id
+
+    legacy_sid = str(con.execute("SELECT uuidv7()").fetchone()[0])
     con.execute(
         "INSERT INTO sessions (session_id, agent_id, capture_completeness, started_at) "
         "VALUES (?, 'factory-droid', 'full', now())",
-        [sid],
+        [legacy_sid],
     )
     assert con.execute(
         "SELECT capture_completeness, recorded_capture_completeness FROM session_summary "
         "WHERE session_id = ?",
-        [sid],
+        [legacy_sid],
     ).fetchone() == ("unverified_legacy_assertion", "full")
-
-
-def test_explicit_supported_capture_does_not_cover_later_events(con):
-    from tests.support import insert_rows, new_id
 
     sid, oid = new_id(), new_id()
     now = datetime.now(UTC)
@@ -202,7 +218,7 @@ def test_explicit_supported_capture_does_not_cover_later_events(con):
         con.execute("DELETE FROM capture_observations WHERE observation_id = ?", [oid])
 
 
-def test_malformed_import_is_idempotent_and_exposes_errors(live_cfg, live_client, tmp_path):
+def test_malformed_import_and_missing_since_key_boundary(live_cfg, live_client, tmp_path):
     path = tmp_path / "malformed-observation.jsonl"
     path.write_text("not valid json\n")
     for _ in range(2):
@@ -216,26 +232,7 @@ def test_malformed_import_is_idempotent_and_exposes_errors(live_cfg, live_client
     )
     assert rows == [(1,)]
 
-
-def test_since_key_must_identify_a_real_boundary(tmp_path):
-    path = tmp_path / "missing-cursor.jsonl"
-    transcript(path)
+    missing_path = tmp_path / "missing-cursor.jsonl"
+    transcript(missing_path)
     with pytest.raises(ValueError, match="since_key was not found"):
-        DroidAdapter().from_transcript(path, since_key="not-a-message")
-
-
-def test_generated_cursor_is_redacted_without_changing_event_identity(live_cfg, live_client):
-    key = "password=synthetic-cursor-secret"
-    rec = Record("factory-droid", "redacted-cursor", "note", datetime.now(UTC), key)
-    assert deliver(live_cfg, [rec], deadline=10).written
-    sid = ids.session_id(rec.agent_id, rec.harness_session_id)
-    _, rows = live_client.query(
-        "SELECT cursor_start, cursor_end FROM capture_observations "
-        f"WHERE session_id = {sql_literal(sid)}"
-    )
-    assert rows == [("password=[REDACTED:generic_assignment]",) * 2]
-    eid = ids.event_id(rec.agent_id, rec.harness_session_id, rec.kind, rec.source_key)
-    _, events = live_client.query(
-        f"SELECT event_id::VARCHAR FROM events WHERE session_id = {sql_literal(sid)}"
-    )
-    assert events == [(eid,)]
+        DroidAdapter().from_transcript(missing_path, since_key="not-a-message")

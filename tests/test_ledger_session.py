@@ -50,31 +50,34 @@ def write_events(client, session_id):
     )
 
 
-def test_a_session_another_writer_opens_first_does_not_fail_the_write(
-    live_cfg, live_client, monkeypatch
-):
+def test_a_session_another_writer_opens_first_does_not_fail_the_write(live_cfg, live_client):
     """A hook of the same harness session can commit the session row between the tool's
     read and its insert. The write used to fail with a duplicate key and was not queued."""
-    tools = MemoryTools(live_cfg, "factory-droid", harness_session_id="raced-open", project="demo")
-    original = MemoryClient.query
     raced: list[str] = []
 
-    def racing(client, sql):
-        found = original(client, sql)
-        if "FROM sessions" in sql and not raced:
-            raced.append(sql)
-            hook = Record(
-                agent_id="factory-droid",
-                harness_session_id="raced-open",
-                kind="user_msg",
-                ts=now(),
-                source_key="prompt-1",
-                content="hello",
-            )
-            assert deliver(live_cfg, [hook], deadline=10).written is not None
-        return found
+    class RacingClient(MemoryClient):
+        def query(self, sql: str) -> tuple[list[str], list[tuple]]:
+            found = super().query(sql)
+            if "FROM sessions" in sql and not raced:
+                raced.append(sql)
+                hook = Record(
+                    agent_id="factory-droid",
+                    harness_session_id="raced-open",
+                    kind="user_msg",
+                    ts=now(),
+                    source_key="prompt-1",
+                    content="hello",
+                )
+                assert deliver(live_cfg, [hook], deadline=10).written is not None
+            return found
 
-    monkeypatch.setattr(MemoryClient, "query", racing)
+    tools = MemoryTools(
+        live_cfg,
+        "factory-droid",
+        harness_session_id="raced-open",
+        project="demo",
+        client_factory=RacingClient.from_config,
+    )
     try:
         kept = tools.remember("Written while a hook opened the session", "observation")
     finally:
@@ -91,19 +94,25 @@ def test_a_session_another_writer_opens_first_does_not_fail_the_write(
     ) == [(1,)]
 
 
-def test_a_session_first_written_from_the_spool_matches_one_opened_online(down_cfg):
-    """A queued write that reached the ledger before its session did used to leave a session
-    with no project, no working directory, no metadata, and a generic observation."""
+def test_session_and_event_shape_match_online_and_replayed(down_cfg):
+    """A queued write replayed from the spool matches an online write for both session shape
+    and blob-spilled event accounting."""
+    big = ("A lesson that is far too long to keep inline. " * 800).strip()
+    assert len(big.encode()) > blobs.BLOB_THRESHOLD
     queued_tools = MemoryTools(down_cfg, "amp", harness_session_id="spool-first", project="demo")
     online_tools = MemoryTools(down_cfg, "amp", harness_session_id="online-first", project="demo")
+    big_queued = MemoryTools(down_cfg, "amp", harness_session_id="big-queued", project="demo")
+    big_online = MemoryTools(down_cfg, "amp", harness_session_id="big-online", project="demo")
     try:
         assert queued_tools.remember("Queued before the session existed", "observation")["queued"]
+        assert big_queued.remember(big, "observation", scope="replayed")["queued"]
         server = MemoryServer(down_cfg, export_interval_hours=0)
         server.start()
         try:
             assert replay_spool(down_cfg).failed_lines == 0
             written = online_tools.remember("Written while the server was up", "observation")
             assert written["queued"] is False
+            assert big_online.remember(big, "observation", scope="online")["queued"] is False
             with MemoryClient.from_config(down_cfg) as client:
                 online = session_shape(client, online_tools.session_id)
                 assert online[2] == "demo"
@@ -112,38 +121,22 @@ def test_a_session_first_written_from_the_spool_matches_one_opened_online(down_c
                 expected = [("mcp", "mem_mcp_v1", ["non_mcp_activity_unobserved"])]
                 assert observations(client, online_tools.session_id) == expected
                 assert observations(client, queued_tools.session_id) == expected
+
+                [replayed_event] = write_events(client, big_queued.session_id)
+                [online_event] = write_events(client, big_online.session_id)
+                assert q(
+                    client,
+                    "SELECT DISTINCT content FROM memories WHERE scope IN ('replayed', 'online')",
+                ) == [(big,)]
         finally:
             server.stop()
     finally:
         queued_tools.close()
         online_tools.close()
-
-
-def test_an_event_is_stored_the_same_online_and_replayed(down_cfg):
-    """Online, a tool's event kept its whole content inline with no byte count, blob, or
-    token estimate; the same write replayed from the spool got all three."""
-    big = ("A lesson that is far too long to keep inline. " * 800).strip()
-    assert len(big.encode()) > blobs.BLOB_THRESHOLD
-    queued_tools = MemoryTools(down_cfg, "amp", harness_session_id="big-queued", project="demo")
-    online_tools = MemoryTools(down_cfg, "amp", harness_session_id="big-online", project="demo")
-    try:
-        assert queued_tools.remember(big, "observation", scope="replayed")["queued"]
-        server = MemoryServer(down_cfg, export_interval_hours=0)
-        server.start()
-        try:
-            assert replay_spool(down_cfg).failed_lines == 0
-            assert online_tools.remember(big, "observation", scope="online")["queued"] is False
-            with MemoryClient.from_config(down_cfg) as client:
-                [replayed] = write_events(client, queued_tools.session_id)
-                [online] = write_events(client, online_tools.session_id)
-                assert q(client, "SELECT DISTINCT content FROM memories") == [(big,)]
-        finally:
-            server.stop()
-    finally:
-        queued_tools.close()
-        online_tools.close()
+        big_queued.close()
+        big_online.close()
     digest = blobs.content_hash(big)
-    assert replayed == (
+    assert replayed_event == (
         "memory",
         blobs.INLINE_BYTES,
         digest,
@@ -152,11 +145,13 @@ def test_an_event_is_stored_the_same_online_and_replayed(down_cfg):
         f"{digest[:2]}/{digest}.txt",
         len(big) // 4,
     )
-    assert online == replayed
-    assert (down_cfg.blob_dir / online[5]).read_text() == big
+    assert online_event == replayed_event
+    assert (down_cfg.blob_dir / online_event[5]).read_text() == big
 
 
-def test_a_recall_event_counts_its_content_like_any_other_event(live_cfg, live_client):
+def test_recall_event_accounting_and_mem_graph_command_session(
+    live_cfg, live_client, monkeypatch, capsys
+):
     tools = MemoryTools(live_cfg, "jetbrains-junie", project="demo")
     try:
         got = tools.recall("which package manager")
@@ -168,16 +163,12 @@ def test_a_recall_event_counts_its_content_like_any_other_event(live_cfg, live_c
         f"WHERE event_id = {sql_literal(got['request_event_id'])}",
     ) == [("memory", "which package manager", 21, False, 5)]
 
-
-def test_a_mem_graph_command_is_recorded_as_a_command_not_as_mcp(
-    live_cfg, live_client, monkeypatch, capsys
-):
-    """`mem graph` runs through the MCP tools' code, and its session used to say so: via
-    mem-mcp, observed in mode mcp."""
-    for var in ("AGENT_MEMORY_HOME", "AGENT_MEMORY_HOST", "AGENT_MEMORY_PORT"):
-        monkeypatch.delenv(var, raising=False)
-    base = ["--home", str(live_cfg.home), "--port", str(live_cfg.port), "graph"]
-    assert main([*base, "entities", "--scope", "command-session"]) == 0
+    # `mem graph` runs through the MCP tools' code, and records itself as a CLI command.
+    with monkeypatch.context() as mp:
+        for var in ("AGENT_MEMORY_HOME", "AGENT_MEMORY_HOST", "AGENT_MEMORY_PORT"):
+            mp.delenv(var, raising=False)
+        base = ["--home", str(live_cfg.home), "--port", str(live_cfg.port), "graph"]
+        assert main([*base, "entities", "--scope", "command-session"]) == 0
     capsys.readouterr()
     [(sid,)] = q(
         live_client,
@@ -197,14 +188,14 @@ def test_a_mem_graph_command_is_recorded_as_a_command_not_as_mcp(
 # The session module itself
 
 
-def test_opening_a_session_twice_writes_one_row_and_one_observation(live_cfg, live_client):
+def test_ledger_session_open_idempotency_redaction_and_unknown_agent(live_cfg, live_client):
+    redactor = make_redactor(live_cfg)
     session = LedgerSession(
         "factory-droid",
         "opened-twice",
         SessionInfo(project="demo", metadata={"origin": "https://bot:hunter2secret@example.test"}),
         Observed("a test", "record", "test_v1"),
     )
-    redactor = make_redactor(live_cfg)
     session.open(live_client, redactor)
     session.open(live_client, redactor)
     assert session_shape(live_client, session.session_id) == (
@@ -219,13 +210,11 @@ def test_opening_a_session_twice_writes_one_row_and_one_observation(live_cfg, li
         ("record", "test_v1", ["no_complete_capture_evidence"])
     ]
 
-
-def test_an_unregistered_agent_opens_no_session(live_cfg, live_client):
-    session = LedgerSession(
+    bad_session = LedgerSession(
         "nobody-registered", "x", SessionInfo(), Observed("a test", "record", "test_v1")
     )
     with pytest.raises(UnknownAgent, match="unknown agent 'nobody-registered'"):
-        session.open(live_client, make_redactor(live_cfg))
+        bad_session.open(live_client, redactor)
     assert q(live_client, "SELECT count(*) FROM sessions WHERE agent_id = 'nobody-registered'") == [
         (0,)
     ]

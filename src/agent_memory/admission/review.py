@@ -6,12 +6,12 @@ import random
 import sys
 import textwrap
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TextIO
 
 from ..capture.pipeline import make_redactor
 from ..config import Config
 from ..judge.label_controller import Action, DisplayDraft, Screen
-from ..judge.label_frontend import drive
+from ..judge.label_frontend import FrontendOpener, drive
 from ..judge.label_questions import Option, display_safe
 from ..judge.labeling import cited_entries
 from ..judge.store import JudgeError, RunStore
@@ -334,12 +334,16 @@ def review_day(
     limit: int | None = None,
     plain: bool = False,
     again: bool = False,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    open_go: FrontendOpener | None = None,
 ) -> dict[str, int]:
-    if not sys.stdin.isatty():
+    src = sys.stdin if stdin is None else stdin
+    if not src.isatty():
         raise JudgeError(
             "reviewing admission lessons takes a human at a terminal; "
             "run `mem admit review` yourself"
         )
     controller = ReviewController(cfg, day, discards=discards, seed=seed, limit=limit, again=again)
-    drive(controller, plain=plain)
+    drive(controller, plain=plain, stdin=src, stdout=stdout, open_go=open_go)
     return {"reviewed": controller.saved, "skipped": controller.skipped}

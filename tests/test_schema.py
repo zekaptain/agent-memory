@@ -47,7 +47,7 @@ def last_column(con: duckdb.DuckDBPyConnection, table: str) -> str:
 # Vocabulary
 
 
-def test_agents_are_seeded_with_capture_tiers(con):
+def test_seeded_vocabulary_tables(con):
     rows = con.execute("SELECT agent_id, capture_tier FROM agents ORDER BY agent_id").fetchall()
     assert rows == [
         ("admission", "A"),
@@ -59,9 +59,6 @@ def test_agents_are_seeded_with_capture_tiers(con):
         ("mistral-vibe", "A"),
         ("oh-my-pi", "A"),
     ]
-
-
-def test_event_kinds_include_compaction_and_capture_error(con):
     kinds = {r[0] for r in con.execute("SELECT kind FROM event_kinds").fetchall()}
     assert {"compaction", "capture_error", "memory_recall", "assistant_msg"} <= kinds
 
@@ -176,24 +173,20 @@ def fingerprint(con: duckdb.DuckDBPyConnection, table: str) -> str:
 REJECTED = "is append-only|still referenced by a foreign key"
 
 
-@pytest.mark.parametrize("table", ALL_TABLES)
-def test_update_is_rejected_and_rows_are_unchanged(con, every_table_has_rows, table):
-    col = last_column(con, table)
-    before = fingerprint(con, table)
-    with pytest.raises(duckdb.Error, match=REJECTED):
-        con.execute(f'UPDATE {table} SET "{col}" = "{col}"')
-    assert fingerprint(con, table) == before
+def test_update_and_delete_rejected_across_all_tables(con, every_table_has_rows):
+    for table in ALL_TABLES:
+        col = last_column(con, table)
+        before = fingerprint(con, table)
+        with pytest.raises(duckdb.Error, match=REJECTED):
+            con.execute(f'UPDATE {table} SET "{col}" = "{col}"')
+        assert fingerprint(con, table) == before, table
+
+        with pytest.raises(duckdb.Error, match=REJECTED):
+            con.execute(f"DELETE FROM {table}")
+        assert fingerprint(con, table) == before, table
 
 
-@pytest.mark.parametrize("table", ALL_TABLES)
-def test_delete_is_rejected_and_rows_are_unchanged(con, every_table_has_rows, table):
-    before = fingerprint(con, table)
-    with pytest.raises(duckdb.Error, match=REJECTED):
-        con.execute(f"DELETE FROM {table}")
-    assert fingerprint(con, table) == before
-
-
-def test_guard_rejects_changes_to_unreferenced_rows(con, chain):
+def test_append_only_guard_semantics_and_transaction_abort(con, chain):
     with pytest.raises(duckdb.Error, match="agents is append-only"):
         con.execute("UPDATE agents SET notes = 'x' WHERE agent_id = 'human'")
     with pytest.raises(duckdb.Error, match="agents is append-only"):
@@ -203,13 +196,11 @@ def test_guard_rejects_changes_to_unreferenced_rows(con, chain):
     with pytest.raises(duckdb.Error, match="events is append-only"):
         con.execute("DELETE FROM events WHERE event_id = ?", [chain.end_event])
 
-
-def test_zero_row_update_and_delete_are_harmless(con, chain):
+    before = fingerprint(con, "events")
     con.execute("UPDATE events SET content = content WHERE false")
     con.execute("DELETE FROM events WHERE false")
+    assert fingerprint(con, "events") == before
 
-
-def test_rejected_update_aborts_the_whole_transaction(con, chain):
     con.execute("BEGIN TRANSACTION")
     insert_rows(
         con,
@@ -235,9 +226,9 @@ def test_rejected_update_aborts_the_whole_transaction(con, chain):
 # Integrity
 
 
-@pytest.mark.parametrize(
-    ("table", "overrides", "message"),
-    [
+def test_table_constraints_and_parent_event_references(con, chain):
+    ranks = itertools.count(100)
+    cases = [
         ("sessions", {"agent_id": "letta-code"}, "foreign key"),
         ("sessions", {"capture_completeness": "most"}, "CHECK"),
         ("events", {"kind": "not_a_kind"}, "foreign key"),
@@ -250,12 +241,9 @@ def test_rejected_update_aborts_the_whole_transaction(con, chain):
         ("memory_actions", {"action": "delete"}, "foreign key"),
         ("retrieval_items", {"status_at_recall": "maybe"}, "CHECK"),
         ("context_links", {"retrieval_id": None}, "CHECK"),
-    ],
-)
-def test_constraints_reject_bad_rows(con, chain, table, overrides, message):
-    ranks = itertools.count(100)
+    ]
 
-    def valid() -> dict:
+    def valid(table: str) -> dict:
         return {
             "sessions": lambda: {
                 "session_id": new_id(),
@@ -285,18 +273,18 @@ def test_constraints_reject_bad_rows(con, chain, table, overrides, message):
             },
         }[table]()
 
-    insert_rows(con, {table: [valid()]})
-    with pytest.raises(duckdb.Error, match=message):
-        insert_rows(con, {table: [{**valid(), **overrides}]})
+    for table, overrides, message in cases:
+        insert_rows(con, {table: [valid(table)]})
+        with pytest.raises(duckdb.Error, match=message):
+            insert_rows(con, {table: [{**valid(table), **overrides}]})
 
-
-def test_events_can_reference_a_parent_event(con, chain):
+    child_id = new_id()
     insert_rows(
         con,
         {
             "events": [
                 {
-                    "event_id": new_id(),
+                    "event_id": child_id,
                     "session_id": chain.session_id,
                     "seq": 5,
                     "kind": "tool_result",
@@ -306,66 +294,76 @@ def test_events_can_reference_a_parent_event(con, chain):
             ]
         },
     )
+    assert (
+        scalar(con, "SELECT parent_event_id::VARCHAR FROM events WHERE event_id = ?", [child_id])
+        == chain.answer_event
+    )
 
 
 # Derived memory status
 
 
-def test_user_memory_is_active(con, chain):
+def test_derived_memory_status_reviews_and_expiry(con, chain):
     assert status(con, chain.memory_id) == "active"
 
+    tool_row = memory_row(chain, trust_level="tool")
+    insert_rows(con, {"memories": [tool_row]})
+    assert status(con, tool_row["memory_id"]) == "quarantined"
+    insert_rows(con, {"memory_actions": [action_row(tool_row["memory_id"], "approve")]})
+    assert status(con, tool_row["memory_id"]) == "active"
 
-def test_tool_memory_starts_quarantined_and_approval_activates_it(con, chain):
-    row = memory_row(chain, trust_level="tool")
-    insert_rows(con, {"memories": [row]})
-    assert status(con, row["memory_id"]) == "quarantined"
-    insert_rows(con, {"memory_actions": [action_row(row["memory_id"], "approve")]})
-    assert status(con, row["memory_id"]) == "active"
-
-
-def test_latest_review_wins_within_one_transaction(con, chain):
+    tx_row = memory_row(chain)
+    insert_rows(con, {"memories": [tx_row]})
     con.execute("BEGIN TRANSACTION")
     insert_rows(
         con,
         {
             "memory_actions": [
-                action_row(chain.memory_id, "approve"),
-                action_row(chain.memory_id, "quarantine"),
+                action_row(tx_row["memory_id"], "approve"),
+                action_row(tx_row["memory_id"], "quarantine"),
             ]
         },
     )
     con.execute("COMMIT")
-    assert status(con, chain.memory_id) == "quarantined"
+    assert status(con, tx_row["memory_id"]) == "quarantined"
 
-
-def test_latest_review_is_by_time_not_insertion_order(con, chain):
+    time_row = memory_row(chain)
     later = chain.now + timedelta(minutes=5)
     insert_rows(
         con,
         {
+            "memories": [time_row],
             "memory_actions": [
-                action_row(chain.memory_id, "quarantine", created_at=later),
-                action_row(chain.memory_id, "approve", created_at=chain.now),
-            ]
+                action_row(time_row["memory_id"], "quarantine", created_at=later),
+                action_row(time_row["memory_id"], "approve", created_at=chain.now),
+            ],
         },
     )
-    assert status(con, chain.memory_id) == "quarantined"
+    assert status(con, time_row["memory_id"]) == "quarantined"
 
-
-def test_retire_beats_a_later_approval(con, chain):
+    retire_row = memory_row(chain)
     insert_rows(
         con,
         {
+            "memories": [retire_row],
             "memory_actions": [
-                action_row(chain.memory_id, "retire", created_at=chain.now),
-                action_row(chain.memory_id, "approve", created_at=chain.now + timedelta(hours=1)),
-            ]
+                action_row(retire_row["memory_id"], "retire", created_at=chain.now),
+                action_row(
+                    retire_row["memory_id"], "approve", created_at=chain.now + timedelta(hours=1)
+                ),
+            ],
         },
     )
-    assert status(con, chain.memory_id) == "retired"
+    assert status(con, retire_row["memory_id"]) == "retired"
+
+    past = memory_row(chain, expires_at=chain.now - timedelta(days=1))
+    future = memory_row(chain, expires_at=chain.now + timedelta(days=1))
+    insert_rows(con, {"memories": [past, future]})
+    assert status(con, past["memory_id"]) == "expired"
+    assert status(con, future["memory_id"]) == "active"
 
 
-def test_superseding_memory_replaces_the_old_one(con, chain):
+def test_superseding_retirement_precedence_and_memory_history(con, chain):
     new = memory_row(chain, supersedes=chain.memory_id, content="Ducks prefer lakes")
     insert_rows(con, {"memories": [new]})
     assert status(con, chain.memory_id) == "active"
@@ -390,32 +388,9 @@ def test_superseding_memory_replaces_the_old_one(con, chain):
     }
     assert active == {new["memory_id"]}
 
-
-def test_retired_takes_precedence_over_superseded(con, chain):
     insert_rows(
         con,
         {
-            "memories": [memory_row(chain, supersedes=chain.memory_id)],
-            "memory_actions": [action_row(chain.memory_id, "retire")],
-        },
-    )
-    assert status(con, chain.memory_id) == "retired"
-
-
-def test_expiry(con, chain):
-    past = memory_row(chain, expires_at=chain.now - timedelta(days=1))
-    future = memory_row(chain, expires_at=chain.now + timedelta(days=1))
-    insert_rows(con, {"memories": [past, future]})
-    assert status(con, past["memory_id"]) == "expired"
-    assert status(con, future["memory_id"]) == "active"
-
-
-def test_memory_history_merges_creation_and_actions(con, chain):
-    new = memory_row(chain, supersedes=chain.memory_id)
-    insert_rows(
-        con,
-        {
-            "memories": [new],
             "memory_actions": [
                 action_row(
                     chain.memory_id,
@@ -423,7 +398,7 @@ def test_memory_history_merges_creation_and_actions(con, chain):
                     related_memory_id=new["memory_id"],
                     reason="lakes vs ponds",
                 )
-            ],
+            ]
         },
     )
     rows = con.execute(
@@ -433,11 +408,14 @@ def test_memory_history_merges_creation_and_actions(con, chain):
     assert (new["memory_id"], "created_superseding", "factory-droid") in rows
     assert (chain.memory_id, "flag_contradiction", "test") in rows
 
+    insert_rows(con, {"memory_actions": [action_row(chain.memory_id, "retire")]})
+    assert status(con, chain.memory_id) == "retired"
+
 
 # Audit views
 
 
-def test_why_answer_walks_back_to_the_user_statement(con, chain):
+def test_why_answer_provenance_context_and_status_drift(con, chain):
     rows = con.execute(
         "SELECT via, cited, memory_id::VARCHAR, source_kind, source_event_id::VARCHAR, "
         "source_agent_id, status_at_recall, memory_status_now "
@@ -467,18 +445,6 @@ def test_why_answer_walks_back_to_the_user_statement(con, chain):
         ),
     ]
 
-
-def test_why_answer_shows_status_change_since_recall(con, chain):
-    insert_rows(con, {"memory_actions": [action_row(chain.memory_id, "retire")]})
-    row = con.execute(
-        "SELECT status_at_recall, memory_status_now FROM why_answer "
-        "WHERE answer_event_id = ? AND via = 'retrieval'",
-        [chain.answer_event],
-    ).fetchone()
-    assert row == ("active", "retired")
-
-
-def test_why_answer_includes_context_events(con, chain):
     ctx = new_id()
     insert_rows(
         con,
@@ -502,15 +468,23 @@ def test_why_answer_includes_context_events(con, chain):
             ],
         },
     )
-    row = con.execute(
+    ctx_row = con.execute(
         "SELECT source_event_id::VARCHAR, source_kind, source_content, memory_id FROM why_answer "
         "WHERE answer_event_id = ? AND via = 'context_event'",
         [chain.answer_event],
     ).fetchone()
-    assert row == (ctx, "system_context", "AGENTS.md", None)
+    assert ctx_row == (ctx, "system_context", "AGENTS.md", None)
+
+    insert_rows(con, {"memory_actions": [action_row(chain.memory_id, "retire")]})
+    drift_row = con.execute(
+        "SELECT status_at_recall, memory_status_now FROM why_answer "
+        "WHERE answer_event_id = ? AND via = 'retrieval'",
+        [chain.answer_event],
+    ).fetchone()
+    assert drift_row == ("active", "retired")
 
 
-def test_session_summary(con, chain):
+def test_session_summary_counts_and_earliest_start(con, chain):
     row = con.execute(
         "SELECT agent_id, capture_tier, event_count, answers, recalls, ended_at IS NOT NULL "
         "FROM session_summary WHERE session_id = ?",
@@ -518,8 +492,6 @@ def test_session_summary(con, chain):
     ).fetchone()
     assert row == ("factory-droid", "A", 4, 1, 1, True)
 
-
-def test_session_summary_starts_a_session_at_the_earliest_the_ledger_knows_of_it(con, chain):
     def starts(session_id: str) -> tuple | None:
         return con.execute(
             "SELECT started_at, recorded_started_at FROM session_summary WHERE session_id = ?",
@@ -562,7 +534,7 @@ def observation(session_id: str, mode: str, at: datetime, said: dict) -> dict:
     }
 
 
-def test_session_summary_keeps_what_an_import_said_when_a_hook_reports_later(con, chain):
+def test_session_summary_metadata_precedence_and_fallbacks(con, chain):
     # As Droid's hooks capture a session: the start hook writes the row, and neither it nor
     # any later hook knows the title, the model, or the Droid version. The import does.
     sid = new_id()
@@ -597,8 +569,6 @@ def test_session_summary_keeps_what_an_import_said_when_a_hook_reports_later(con
         "Worker: Parser built",
     )
 
-
-def test_session_summary_names_a_title_and_a_caller_that_no_observation_gives(con, chain):
     def facts(session_id: str) -> tuple | None:
         return con.execute(
             "SELECT title, calling_session_id, harness_version FROM session_summary "
@@ -607,9 +577,9 @@ def test_session_summary_names_a_title_and_a_caller_that_no_observation_gives(co
         ).fetchone()
 
     def session(**columns) -> str:
-        row = {"session_id": new_id(), "agent_id": "factory-droid", "started_at": chain.now}
-        insert_rows(con, {"sessions": [{**row, "capture_completeness": "partial", **columns}]})
-        return row["session_id"]
+        srow = {"session_id": new_id(), "agent_id": "factory-droid", "started_at": chain.now}
+        insert_rows(con, {"sessions": [{**srow, "capture_completeness": "partial", **columns}]})
+        return srow["session_id"]
 
     # An import made before observations were kept left what it read in the row.
     said = {"title": "Explorer: Find the parser", "calling_session_id": "parent"}
@@ -620,8 +590,8 @@ def test_session_summary_names_a_title_and_a_caller_that_no_observation_gives(co
     hooked = session(metadata={"permission_mode": "auto-high"})
     starts = [{"source": "startup", "calling_session_id": "parent"}, {"source": "resume"}]
     events = [
-        {"event_id": new_id(), "session_id": hooked, "seq": seq, "ts": chain.now, "payload": said}
-        for seq, said in enumerate(starts)
+        {"event_id": new_id(), "session_id": hooked, "seq": seq, "ts": chain.now, "payload": s}
+        for seq, s in enumerate(starts)
     ]
     insert_rows(
         con, {"events": [{**e, "kind": "session_start", "role": "harness"} for e in events]}
@@ -654,7 +624,7 @@ def test_full_text_search_indexes_new_memories(con, chain):
 # Replay safety
 
 
-def test_one_ledger_session_per_harness_session(con, chain):
+def test_replay_safe_session_and_context_link_identities(con, chain):
     row = {
         "session_id": new_id(),
         "agent_id": "factory-droid",
@@ -682,8 +652,6 @@ def test_one_ledger_session_per_harness_session(con, chain):
             },
         )
 
-
-def test_context_links_have_a_replayable_identity(con, chain):
     link = {
         "link_id": new_id(),
         "answer_event_id": chain.answer_event,

@@ -133,7 +133,7 @@ def test_install_status_and_uninstall_lifecycle(mem, omp_extensions):
     assert "not installed" in out
 
 
-def test_install_and_uninstall_leave_other_extensions_untouched(mem, omp_extensions):
+def test_install_dir_creation_and_sibling_extensions_untouched(mem, omp_extensions, tmp_path):
     sibling_file = omp_extensions / "my-guard.ts"
     sibling_file.write_text("export default function() {}\n")
     sibling_dir = omp_extensions / "custom-ext"
@@ -152,11 +152,7 @@ def test_install_and_uninstall_leave_other_extensions_untouched(mem, omp_extensi
     assert sibling_file.read_text() == "export default function() {}\n"
     assert (sibling_dir / "index.ts").read_text() == "// user extension\n"
 
-
-def test_install_creates_missing_extensions_dir_when_parent_exists_and_refuses_when_not(
-    mem, tmp_path
-):
-    omp_agent = tmp_path / "omp" / "agent"
+    omp_agent = tmp_path / "fresh-omp" / "agent"
     omp_agent.mkdir(parents=True)
     ext_dir = omp_agent / "extensions"
     assert not ext_dir.exists()
@@ -199,14 +195,51 @@ def test_refuses_foreign_directory_symlink_or_extra_user_files(mem, omp_extensio
     assert user_note.read_text() == "keep me\n"
 
 
-def test_status_detects_out_of_date_source_file(mem, omp_extensions):
+def test_status_drift_missing_files_and_non_file_ownership_guards(mem, omp_extensions, tmp_path):
+    target = omp_extensions / EXTENSION_DIR_NAME
     assert mem("extension", "install", "--dir", str(omp_extensions))[0] == 0
-    mapper = omp_extensions / EXTENSION_DIR_NAME / "mapper.ts"
-    mapper.write_text(mapper.read_text() + "\n// local edit\n")
 
+    # Local edit to a managed source file makes status report out of date and exit 1.
+    mapper = target / "mapper.ts"
+    mapper.write_text(mapper.read_text() + "\n// local edit\n")
     code, out, _ = mem("extension", "status", "--dir", str(omp_extensions))
     assert code == 1
     assert "out of date" in out
+
+    # Deleting a bundled managed file makes status report missing and exit 1.
+    sink = target / "sink.ts"
+    sink.unlink()
+    code, out, _ = mem("extension", "status", "--dir", str(omp_extensions))
+    assert code == 1
+    lines = {line.split()[0]: line for line in out.splitlines() if line.startswith("  ")}
+    assert "missing" in lines["sink.ts"]
+
+    # Re-install restores sink.ts and mapper.ts cleanly.
+    assert mem("extension", "install", "--dir", str(omp_extensions))[0] == 0
+    assert sink.is_file()
+
+    # Replacing a managed filename with a directory is refused by _ownership_problem.
+    mapper.unlink()
+    mapper.mkdir()
+    for action in ("install", "status", "uninstall"):
+        code, out, err = mem("extension", action, "--dir", str(omp_extensions))
+        assert code == 1
+        assert "non-file" in (out + err)
+        assert "mapper.ts" in (out + err)
+    assert mapper.is_dir()
+
+    # Replacing a managed filename with a symlink is also refused without modifying files.
+    mapper.rmdir()
+    external = tmp_path / "external_mapper.ts"
+    external.write_text("// outside\n", encoding="utf-8")
+    mapper.symlink_to(external)
+    for action in ("install", "status", "uninstall"):
+        code, out, err = mem("extension", action, "--dir", str(omp_extensions))
+        assert code == 1
+        assert "non-file" in (out + err)
+        assert "mapper.ts" in (out + err)
+    assert mapper.is_symlink()
+    assert external.read_text(encoding="utf-8") == "// outside\n"
 
 
 def test_install_warnings_and_mem_validation(mem, omp_extensions, down_cfg, monkeypatch):
@@ -440,10 +473,25 @@ await new Promise((r) => setTimeout(r, 120));
         )
         assert linked == [("tool_call", "tool_result"), ("tool_call", "tool_result")]
 
-    # Replay the exact same session a second time: adds no session and no event.
-    second = _run_ts_file(tmp_path, "run_replay.ts", driver)
+    # Replay the exact same session a second time, followed by a sentinel session on the
+    # same pipe so we can poll deterministically until mem records has flushed the replay pass.
+    sentinel_sid = "replay-sentinel-01a210a3"
+    replay_driver = driver.replace(
+        'emit("session_shutdown", { type: "session_shutdown" });',
+        (
+            f'sm.sessionId = "{sentinel_sid}";\n'
+            'emit("session_start", { type: "session_start" });\n'
+            'emit("session_shutdown", { type: "session_shutdown" });'
+        ),
+    )
+    assert replay_driver != driver
+    second = _run_ts_file(tmp_path, "run_replay.ts", replay_driver)
     assert second.returncode == 0, second.stderr
-    time.sleep(0.8)  # allow mem records' 0.5s pass linger + write to complete
+    _wait_for_rows(
+        live_cfg,
+        f"SELECT count(*) FROM sessions WHERE harness_session_id = '{sentinel_sid}'",
+        lambda r: r == [(1,)],
+    )
 
     with MemoryClient.from_config(live_cfg) as client:
         _, counts = client.query(

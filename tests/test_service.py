@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
 import plistlib
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from agent_memory import audit, service, smoke
+from agent_memory import service
 from agent_memory.config import DEFAULT_PORT, Config
-from agent_memory.db import AgentMemoryError, initialize_home
+from agent_memory.db import MemoryClient, MemoryServer, initialize_home, open_direct
 from agent_memory.smoke import free_port
+from tests.support import insert_rows, new_id, run_serve_until_sigterm
 from tests.test_cli import Mem
 
 EXPECTED_STATUS_KEYS = {
@@ -68,7 +71,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
 # --- Help & root option resolution ---
 
 
-def test_service_help_and_subcommands(isolated_env):
+def test_service_help_subcommands_and_bad_env_help(isolated_env, monkeypatch):
     mem, *_ = isolated_env
     code, out, _ = mem("--help")
     assert code == 0
@@ -79,13 +82,11 @@ def test_service_help_and_subcommands(isolated_env):
     for sub in ("install", "start", "stop", "restart", "status", "logs", "uninstall", "upgrade"):
         assert sub in out
 
-
-def test_service_subcommand_help_works_with_bad_env(isolated_env, monkeypatch):
-    mem, *_ = isolated_env
-    monkeypatch.setenv("AGENT_MEMORY_HOST", "example.com")
-    code, out, _ = mem("service", "status", "--help")
-    assert code == 0
-    assert "--json" in out
+    with monkeypatch.context() as mp:
+        mp.setenv("AGENT_MEMORY_HOST", "example.com")
+        code, out, _ = mem("service", "status", "--help")
+        assert code == 0
+        assert "--json" in out
 
 
 # --- Label isolation ---
@@ -122,7 +123,7 @@ def test_canonical_and_scoped_labels(isolated_env):
 # --- Unit rendering & escaping ---
 
 
-def test_launchd_plist_rendering_and_escaping(tmp_path: Path):
+def test_launchd_plist_rendering_escaping_and_legacy_parsing(tmp_path: Path):
     home = tmp_path / "home & <dev> '1'"
     home.mkdir()
     mem_bin = tmp_path / "bin dir" / "mem"
@@ -172,8 +173,6 @@ def test_launchd_plist_rendering_and_escaping(tmp_path: Path):
     assert info.home == str(home.resolve())
     assert info.port == 9555
 
-
-def test_launchd_parses_legacy_plist(tmp_path: Path):
     legacy = plistlib.dumps(
         {
             "Label": "com.agent-memory.serve",
@@ -181,15 +180,15 @@ def test_launchd_parses_legacy_plist(tmp_path: Path):
             "EnvironmentVariables": {"AGENT_MEMORY_HOME": str(tmp_path / "h")},
         }
     )
-    plist_file = tmp_path / "legacy.plist"
-    plist_file.write_bytes(legacy)
-    info = service._parse_launchd_plist(plist_file)
-    assert info.mem == "/opt/homebrew/bin/mem"
-    assert info.home == str(tmp_path / "h")
-    assert info.port is None
+    legacy_file = tmp_path / "legacy.plist"
+    legacy_file.write_bytes(legacy)
+    legacy_info = service._parse_launchd_plist(legacy_file)
+    assert legacy_info.mem == "/opt/homebrew/bin/mem"
+    assert legacy_info.home == str(tmp_path / "h")
+    assert legacy_info.port is None
 
 
-def test_systemd_unit_rendering_and_escaping(tmp_path: Path):
+def test_systemd_unit_rendering_escaping_and_newline_rejection(tmp_path: Path):
     home = tmp_path / 'my home "100%" $dir'
     home.mkdir()
     mem_bin = tmp_path / "path with space" / "mem"
@@ -227,8 +226,6 @@ def test_systemd_unit_rendering_and_escaping(tmp_path: Path):
     assert info.home == str(home.resolve())
     assert info.port == 9666
 
-
-def test_systemd_unit_rejects_newline_in_path(tmp_path: Path):
     with pytest.raises(service.ServiceError, match="newline"):
         service.render_systemd_unit(
             mem_path=Path("/bad\npath/mem"),
@@ -542,52 +539,52 @@ def test_logs_missing_and_tail(isolated_env):
     assert out == ""
 
 
-def test_rotating_log_stream_rotates_and_prunes(tmp_path: Path):
+def test_rotating_log_stream_rotates_prunes_and_disables(tmp_path: Path):
     from agent_memory.log_rotation import RotatingLogStream
 
-    log_file = tmp_path / "serve.log"
+    rotate_dir = tmp_path / "rotate"
+    rotate_dir.mkdir()
+    log_file = rotate_dir / "serve.log"
     # Simulate stale backups from an earlier higher backup_count.
-    (tmp_path / "serve.log.5").write_text("stale\n")
+    (rotate_dir / "serve.log.5").write_text("stale\n")
 
     with RotatingLogStream(log_file, max_bytes=30, backup_count=3) as stream:
         assert (log_file.stat().st_mode & 0o777) == 0o600
-        assert not (tmp_path / "serve.log.5").exists()
+        assert not (rotate_dir / "serve.log.5").exists()
         for idx in range(10):
             stream.write(f"entry-{idx:02d}-padding\n")  # 17 bytes each
 
     assert log_file.is_file()
-    backups = sorted(p.name for p in tmp_path.glob("serve.log*"))
+    backups = sorted(p.name for p in rotate_dir.glob("serve.log*"))
     assert backups == ["serve.log", "serve.log.1", "serve.log.2", "serve.log.3"]
     # Each line is 17 bytes, max_bytes is 30 -> 1 line per file across 4 files.
     assert log_file.read_text() == "entry-09-padding\n"
-    assert (tmp_path / "serve.log.1").read_text() == "entry-08-padding\n"
-    assert (tmp_path / "serve.log.2").read_text() == "entry-07-padding\n"
-    assert (tmp_path / "serve.log.3").read_text() == "entry-06-padding\n"
+    assert (rotate_dir / "serve.log.1").read_text() == "entry-08-padding\n"
+    assert (rotate_dir / "serve.log.2").read_text() == "entry-07-padding\n"
+    assert (rotate_dir / "serve.log.3").read_text() == "entry-06-padding\n"
 
     # Re-opening an oversized existing log rotates immediately on startup.
     log_file.write_text("x" * 100)
     with RotatingLogStream(log_file, max_bytes=30, backup_count=2) as stream:
-        assert not (tmp_path / "serve.log.3").exists()
-        assert (tmp_path / "serve.log.1").read_text() == "x" * 100
+        assert not (rotate_dir / "serve.log.3").exists()
+        assert (rotate_dir / "serve.log.1").read_text() == "x" * 100
         stream.write("fresh\n")
     assert log_file.read_text() == "fresh\n"
 
-
-def test_rotating_log_stream_zero_backups_and_disabled(tmp_path: Path):
-    from agent_memory.log_rotation import RotatingLogStream
-
-    log_file = tmp_path / "serve.log"
-    with RotatingLogStream(log_file, max_bytes=20, backup_count=0) as stream:
+    zero_dir = tmp_path / "zero"
+    zero_dir.mkdir()
+    zero_log = zero_dir / "serve.log"
+    with RotatingLogStream(zero_log, max_bytes=20, backup_count=0) as stream:
         stream.write("first-line-12345\n")
         stream.write("second-line-1234\n")
-    assert log_file.read_text() == "second-line-1234\n"
-    assert list(tmp_path.glob("serve.log.*")) == []
+    assert zero_log.read_text() == "second-line-1234\n"
+    assert list(zero_dir.glob("serve.log.*")) == []
 
     # max_bytes=0 disables rotation completely.
-    with RotatingLogStream(log_file, max_bytes=0, backup_count=3) as stream:
+    with RotatingLogStream(zero_log, max_bytes=0, backup_count=3) as stream:
         stream.write("z" * 200)
-    assert len(log_file.read_text()) > 200
-    assert list(tmp_path.glob("serve.log.*")) == []
+    assert len(zero_log.read_text()) > 200
+    assert list(zero_dir.glob("serve.log.*")) == []
 
 
 def test_follow_log_detects_rotation_by_inode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -623,75 +620,55 @@ def test_follow_log_detects_rotation_by_inode(tmp_path: Path, monkeypatch: pytes
     assert "".join(captured) == ("old-1\nold-2\nafter-rotation-line-1\nafter-rotation-line-2\n")
 
 
-def test_serve_log_file_vs_foreground(isolated_env, monkeypatch: pytest.MonkeyPatch):
-    from agent_memory import cli
+def test_serve_log_file_foreground_and_startup_errors(isolated_env, capsys):
+    _, _, mem_home, port = isolated_env
+    cfg = Config(home=mem_home, port=port)
+    initialize_home(cfg)
+    base_args = (
+        "--export-interval-hours",
+        "0",
+        "--transcript-poll-seconds",
+        "0",
+        "--message-fts-poll-seconds",
+        "0",
+    )
 
-    mem, _, mem_home, _ = isolated_env
-
-    class FakeServer:
-        def __init__(self, cfg, **kwargs) -> None:
-            self.cfg = cfg
-            self.removed_temporary_bytes = 0
-
-        def start(self) -> None:
-            pass
-
-        def serve_forever(self, stop, *, on_export, on_catch_up, on_error) -> None:
-            on_error("snapshot", RuntimeError("transient"))
-
-        def stop(self) -> None:
-            pass
-
-    monkeypatch.setattr(cli, "MemoryServer", FakeServer)
-    monkeypatch.setattr(cli, "_drain_spool", lambda cfg: None)
-
-    # Foreground run without --log-file keeps writing to terminal stdout/stderr.
-    code, out, err = mem("serve")
-    assert code == 0
+    # Foreground run without --log-file writes lifecycle lines to terminal stdout.
+    code, out, err = run_serve_until_sigterm(cfg, args=base_args)
+    assert code == 0, err
     assert "serving " in out
     assert "stopped" in out
-    assert "snapshot failed: transient" in err
+    assert err == ""
 
-    # Managed run with --log-file writes stdout, stderr, and rotation to the file only.
+    # Managed run with --log-file writes stdout/stderr to the rotating log file only.
     log_file = mem_home / "serve.log"
-    code, out, err = mem(
-        "serve",
-        "--log-file",
-        str(log_file),
-        "--log-max-bytes",
-        "1024",
-        "--log-backups",
-        "2",
+    code, out, err = run_serve_until_sigterm(
+        cfg,
+        args=(
+            *base_args,
+            "--log-file",
+            str(log_file),
+            "--log-max-bytes",
+            "1024",
+            "--log-backups",
+            "2",
+        ),
     )
     assert code == 0
     assert out == ""
     assert err == ""
     text = log_file.read_text()
     assert "serving " in text
-    assert "snapshot failed: transient" in text
     assert "stopped" in text
 
-
-def test_serve_log_file_captures_startup_error(isolated_env, monkeypatch: pytest.MonkeyPatch):
-    from agent_memory import cli
-
-    mem, _, mem_home, _ = isolated_env
-
-    class FailingServer:
-        def __init__(self, cfg, **kwargs) -> None:
-            pass
-
-        def start(self) -> None:
-            raise AgentMemoryError("database is locked")
-
-    monkeypatch.setattr(cli, "MemoryServer", FailingServer)
-
-    log_file = mem_home / "serve.log"
-    code, out, err = mem("serve", "--log-file", str(log_file))
+    error_log = mem_home / "serve-error.log"
+    code, out, err = Mem(home=cfg.home, port=cfg.port, capsys=capsys)(
+        "serve", "--log-file", str(error_log), "--memory-limit", "lots"
+    )
     assert code == 1
     assert out == ""
     assert err == ""
-    assert "mem: database is locked" in log_file.read_text()
+    assert "mem: 'lots' is not a memory limit" in error_log.read_text()
 
 
 def test_shipped_launchd_template_uses_rotating_log_file():
@@ -705,61 +682,114 @@ def test_shipped_launchd_template_uses_rotating_log_file():
 # --- Upgrade ---
 
 
-def _make_running_status(cfg: Config) -> service.ServiceStatus:
-    return service.ServiceStatus(
-        platform="linux",
-        manager="systemd",
-        label="agent-memory-test.service",
-        unit_path="/tmp/agent-memory-test.service",
-        installed=True,
-        running=True,
-        pid=9999,
-        mem="/usr/bin/mem",
-        home=str(cfg.home.resolve()),
-        port=cfg.port,
-        log_path=str(cfg.home.resolve() / "serve.log"),
-    )
+def _linux_systemd_boundary(
+    cfg: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    start_server_on_start: bool = True,
+    stop_polls_before_inactive: int = 0,
+    on_stop=None,
+    on_start=None,
+) -> tuple[FakeRunner, dict[str, Any], dict[str, MemoryServer | None], str]:
+    """Wire the allowed OS service-manager boundary to a real MemoryServer."""
+    monkeypatch.setattr(service, "_platform", lambda: ("linux", "systemd"))
+    label = service.service_label(cfg.home, cfg.port, platform="linux")
+    assert label is not None
+
+    state: dict[str, Any] = {"loaded": False, "active": False, "pid": 0, "stop_polls": 0}
+    holder: dict[str, MemoryServer | None] = {"server": None}
+
+    def handler(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["systemctl", "--user", "show"]:
+            load = "loaded" if state["loaded"] else "not-found"
+            if state["stop_polls"] > 0:
+                state["stop_polls"] -= 1
+                active = "active"
+                pid = os.getpid()
+            else:
+                active = "active" if state["active"] else "inactive"
+                pid = state["pid"]
+            out = f"LoadState={load}\nActiveState={active}\nMainPID={pid}\n"
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        if cmd[:3] == ["systemctl", "--user", "daemon-reload"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["systemctl", "--user", "enable"]:
+            state["loaded"] = True
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["systemctl", "--user", "start"]:
+            if on_start is not None:
+                on_start(state, holder)
+            else:
+                if start_server_on_start and holder["server"] is None:
+                    srv = MemoryServer(cfg, export_interval_hours=0)
+                    srv.start()
+                    holder["server"] = srv
+                state["active"] = True
+                state["pid"] = os.getpid()
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["systemctl", "--user", "stop"]:
+            if holder["server"] is not None:
+                holder["server"].stop()
+                holder["server"] = None
+            state["active"] = False
+            state["pid"] = 0
+            state["stop_polls"] = stop_polls_before_inactive
+            if on_stop is not None:
+                on_stop()
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    runner = FakeRunner(handler)
+    monkeypatch.setattr(service, "_run", runner)
+    return runner, state, holder, label
 
 
-def test_upgrade_healthy_path_order(isolated_env, monkeypatch):
+def test_upgrade_healthy_without_and_with_installed_service(isolated_env, monkeypatch):
     mem, _, mem_home, port = isolated_env
     cfg = Config(home=mem_home, port=port)
     initialize_home(cfg)
 
-    steps: list[str] = []
-    monkeypatch.setattr(service, "inspect_status", lambda _: _make_running_status(cfg))
+    runner, _, holder, label = _linux_systemd_boundary(
+        cfg, monkeypatch, stop_polls_before_inactive=1
+    )
+    try:
+        # Before installing the unit, upgrade uses direct audit and migrate and skips service steps.
+        code, out, err = mem("service", "upgrade")
+        assert code == 0, err
+        assert "audit: clean" in out
+        assert "skipping stop" in out
+        assert "applied: nothing to do" in out
+        assert "skipping restart" in out
+        assert "skipping live smoke check" in out
 
-    def fake_audit(c: Config, *, service_running: bool) -> audit.AuditReport:
-        assert service_running is True
-        steps.append("audit")
-        return audit.AuditReport()
+        assert mem("service", "install", "--mem", str(mem_home / "bin" / "mem"))[0] == 0
+        assert mem("service", "start")[0] == 0
+        runner.calls.clear()
 
-    def fake_stop(c: Config) -> bool:
-        steps.append("stop")
-        return True
+        code, out, err = mem("service", "upgrade")
+        assert code == 0, err
+        assert "audit: clean (0 errors, 0 warnings)" in out
+        assert f"stopped {label}" in out
+        assert "applied: nothing to do" in out
+        assert f"started {label}" in out
+        assert "checks passed" in out
+        assert "FAIL" not in out
 
-    def fake_migrate(con) -> list[Any]:
-        steps.append("migrate")
-        return []
+        stop_idx = runner.calls.index(["systemctl", "--user", "stop", label])
+        start_idx = runner.calls.index(["systemctl", "--user", "start", label])
+        assert stop_idx < start_idx
+        show_between = [
+            c
+            for c in runner.calls[stop_idx + 1 : start_idx]
+            if c[:3] == ["systemctl", "--user", "show"]
+        ]
+        assert len(show_between) >= 2
 
-    def fake_start(c: Config) -> None:
-        steps.append("start")
-
-    def fake_smoke(c: Config) -> list[smoke.Check]:
-        steps.append("smoke")
-        return [smoke.Check("ping", True, "ok")]
-
-    monkeypatch.setattr(service, "_run_audit_preflight", fake_audit)
-    monkeypatch.setattr(service, "_stop_service", fake_stop)
-    monkeypatch.setattr(service, "_wait_for_stop", lambda _: None)
-    monkeypatch.setattr(service, "migrate", fake_migrate)
-    monkeypatch.setattr(service, "_start_service", fake_start)
-    monkeypatch.setattr(service, "_run_smoke_with_retry", fake_smoke)
-
-    code, out, err = mem("service", "upgrade")
-    assert code == 0, err
-    assert steps == ["audit", "stop", "migrate", "start", "smoke"]
-    assert "1/1 checks passed" in out
+        with MemoryClient.from_config(cfg) as client:
+            assert client.query("SELECT 1")[1] == [(1,)]
+    finally:
+        if holder["server"] is not None:
+            holder["server"].stop()
 
 
 def test_upgrade_aborts_before_stop_on_audit_failure(isolated_env, monkeypatch):
@@ -767,27 +797,79 @@ def test_upgrade_aborts_before_stop_on_audit_failure(isolated_env, monkeypatch):
     cfg = Config(home=mem_home, port=port)
     initialize_home(cfg)
 
-    monkeypatch.setattr(service, "inspect_status", lambda _: _make_running_status(cfg))
-    monkeypatch.setattr(
-        service,
-        "_run_audit_preflight",
-        lambda *a, **kw: audit.AuditReport(
-            findings=(audit.Finding("broken_edge", "memory", "m1", severity="error"),)
-        ),
-    )
+    # Seed a genuine audit error (retrieval claims returned=1 with zero retrieval_items).
+    now = datetime.now(UTC)
+    sid = new_id()
+    eid = new_id()
+    rid = new_id()
+    con = open_direct(cfg.db_path)
+    try:
+        insert_rows(
+            con,
+            {
+                "sessions": [
+                    {
+                        "session_id": sid,
+                        "agent_id": "factory-droid",
+                        "capture_completeness": "full",
+                        "started_at": now,
+                    }
+                ],
+                "events": [
+                    {
+                        "event_id": eid,
+                        "session_id": sid,
+                        "seq": 1,
+                        "kind": "memory_recall",
+                        "role": "memory",
+                        "content": "recall",
+                        "ts": now,
+                    }
+                ],
+                "retrievals": [
+                    {
+                        "retrieval_id": rid,
+                        "session_id": sid,
+                        "request_event_id": eid,
+                        "query_text": "recall",
+                        "scopes": ["global"],
+                        "strategy": "bm25",
+                        "candidates": 1,
+                        "returned": 1,
+                    }
+                ],
+            },
+        )
+    finally:
+        con.close()
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError("must not be called after audit failure")
+    runner, state, holder, label = _linux_systemd_boundary(cfg, monkeypatch)
+    try:
+        assert mem("service", "install", "--mem", str(mem_home / "bin" / "mem"))[0] == 0
+        assert mem("service", "start")[0] == 0
+        runner.calls.clear()
 
-    monkeypatch.setattr(service, "_stop_service", forbidden)
-    monkeypatch.setattr(service, "migrate", forbidden)
-    monkeypatch.setattr(service, "_start_service", forbidden)
-    monkeypatch.setattr(service, "_run_smoke_with_retry", forbidden)
+        code, out, err = mem("service", "upgrade")
+        assert code == 1
+        assert "retrieval_item_count_mismatch" in out
+        assert "Aborted before stopping" in err
+        assert ["systemctl", "--user", "stop", label] not in runner.calls
 
-    code, out, err = mem("service", "upgrade")
-    assert code == 1
-    assert "broken_edge" in out
-    assert "Aborted before stopping" in err
+        # Also verify unreachable live ledger triggers audit_read_failed (exit 2) without stopping.
+        assert holder["server"] is not None
+        holder["server"].stop()
+        holder["server"] = None
+        state["active"] = True
+        runner.calls.clear()
+
+        code, out, err = mem("service", "upgrade")
+        assert code == 2
+        assert "audit_read_failed" in out
+        assert "Aborted before stopping" in err
+        assert ["systemctl", "--user", "stop", label] not in runner.calls
+    finally:
+        if holder["server"] is not None:
+            holder["server"].stop()
 
 
 def test_upgrade_strict_aborts_on_warning(isolated_env, monkeypatch):
@@ -795,22 +877,41 @@ def test_upgrade_strict_aborts_on_warning(isolated_env, monkeypatch):
     cfg = Config(home=mem_home, port=port)
     initialize_home(cfg)
 
-    monkeypatch.setattr(service, "inspect_status", lambda _: _make_running_status(cfg))
-    monkeypatch.setattr(
-        service,
-        "_run_audit_preflight",
-        lambda *a, **kw: audit.AuditReport(
-            findings=(audit.Finding("partial_capture", "session", "s1", severity="warning"),)
-        ),
-    )
-    monkeypatch.setattr(
-        service, "_stop_service", lambda _: (_ for _ in ()).throw(AssertionError("stopped!"))
-    )
+    # A session row with no events produces a real capture_empty_session warning.
+    con = open_direct(cfg.db_path)
+    try:
+        insert_rows(
+            con,
+            {
+                "sessions": [
+                    {
+                        "session_id": new_id(),
+                        "agent_id": "factory-droid",
+                        "capture_completeness": "full",
+                        "started_at": datetime.now(UTC),
+                    }
+                ]
+            },
+        )
+    finally:
+        con.close()
 
-    code, out, err = mem("service", "upgrade", "--strict")
-    assert code == 1
-    assert "partial_capture" in out
-    assert "Aborted before stopping" in err
+    runner, _, holder, label = _linux_systemd_boundary(cfg, monkeypatch)
+    try:
+        assert mem("service", "install", "--mem", str(mem_home / "bin" / "mem"))[0] == 0
+        assert mem("service", "start")[0] == 0
+        runner.calls.clear()
+
+        code, out, err = mem("service", "upgrade", "--strict")
+        assert code == 1
+        assert "capture_empty_session" in out
+        assert "Aborted before stopping" in err
+        assert ["systemctl", "--user", "stop", label] not in runner.calls
+        with MemoryClient.from_config(cfg) as client:
+            assert client.query("SELECT 1")[1] == [(1,)]
+    finally:
+        if holder["server"] is not None:
+            holder["server"].stop()
 
 
 def test_upgrade_leaves_service_stopped_on_migration_failure(isolated_env, monkeypatch):
@@ -818,34 +919,35 @@ def test_upgrade_leaves_service_stopped_on_migration_failure(isolated_env, monke
     cfg = Config(home=mem_home, port=port)
     initialize_home(cfg)
 
-    events: list[str] = []
-    monkeypatch.setattr(service, "inspect_status", lambda _: _make_running_status(cfg))
-    monkeypatch.setattr(service, "_run_audit_preflight", lambda *a, **kw: audit.AuditReport())
-    monkeypatch.setattr(service, "_stop_service", lambda _: events.append("stop") or True)
-    monkeypatch.setattr(service, "_wait_for_stop", lambda _: None)
+    def inject_future_migration() -> None:
+        con = open_direct(cfg.db_path)
+        try:
+            con.execute(
+                "INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)",
+                [9999, "future", "0" * 64],
+            )
+        finally:
+            con.close()
 
-    def failing_migrate(con):
-        events.append("migrate")
-        raise AgentMemoryError("schema mismatch")
-
-    monkeypatch.setattr(service, "migrate", failing_migrate)
-    monkeypatch.setattr(
-        service,
-        "_start_service",
-        lambda _: (_ for _ in ()).throw(AssertionError("must not restart after failed migration")),
+    runner, _, holder, label = _linux_systemd_boundary(
+        cfg, monkeypatch, on_stop=inject_future_migration
     )
-    monkeypatch.setattr(
-        service,
-        "_run_smoke_with_retry",
-        lambda _: (_ for _ in ()).throw(AssertionError("must not smoke after failed migration")),
-    )
+    try:
+        assert mem("service", "install", "--mem", str(mem_home / "bin" / "mem"))[0] == 0
+        assert mem("service", "start")[0] == 0
+        runner.calls.clear()
 
-    code, _, err = mem("service", "upgrade")
-    assert code == 1
-    assert events == ["stop", "migrate"]
-    assert "left stopped" in err
-    assert "migrate --status" in err
-    assert "audit check --direct" in err
+        code, _, err = mem("service", "upgrade")
+        assert code == 1
+        assert ["systemctl", "--user", "stop", label] in runner.calls
+        assert ["systemctl", "--user", "start", label] not in runner.calls
+        assert "9999" in err
+        assert "left stopped" in err
+        assert "migrate --status" in err
+        assert "audit check --direct" in err
+    finally:
+        if holder["server"] is not None:
+            holder["server"].stop()
 
 
 def test_upgrade_fails_when_smoke_fails(isolated_env, monkeypatch):
@@ -853,50 +955,82 @@ def test_upgrade_fails_when_smoke_fails(isolated_env, monkeypatch):
     cfg = Config(home=mem_home, port=port)
     initialize_home(cfg)
 
-    monkeypatch.setattr(service, "inspect_status", lambda _: _make_running_status(cfg))
-    monkeypatch.setattr(service, "_run_audit_preflight", lambda *a, **kw: audit.AuditReport())
-    monkeypatch.setattr(service, "_stop_service", lambda _: True)
-    monkeypatch.setattr(service, "_wait_for_stop", lambda _: None)
-    monkeypatch.setattr(service, "_start_service", lambda _: None)
-    monkeypatch.setattr(
-        service,
-        "_run_smoke_with_retry",
-        lambda _: [smoke.Check("ping", False, "connection refused")],
-    )
+    starts = 0
 
-    code, out, _ = mem("service", "upgrade")
-    assert code == 1
-    assert "FAIL" in out
-    assert "0/1 checks passed" in out
+    def start_handler(state: dict[str, Any], holder: dict[str, MemoryServer | None]) -> None:
+        nonlocal starts
+        starts += 1
+        if starts == 1:
+            srv = MemoryServer(cfg, export_interval_hours=0)
+            srv.start()
+            holder["server"] = srv
+        # Second start (during upgrade) reports unit active without listening on the port.
+        state["active"] = True
+        state["pid"] = 5555
+
+    runner, _, holder, label = _linux_systemd_boundary(cfg, monkeypatch, on_start=start_handler)
+
+    now_clock = [0.0]
+    sleeps: list[float] = []
+    monkeypatch.setattr(service.time, "monotonic", lambda: now_clock[0])
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now_clock[0] += 6.0
+
+    monkeypatch.setattr(service.time, "sleep", fake_sleep)
+
+    try:
+        assert mem("service", "install", "--mem", str(mem_home / "bin" / "mem"))[0] == 0
+        assert mem("service", "start")[0] == 0
+        runner.calls.clear()
+
+        code, _, err = mem("service", "upgrade")
+        assert code == 1
+        assert "live smoke check failed" in err
+        assert len(sleeps) >= 1
+        assert ["systemctl", "--user", "stop", label] in runner.calls
+        assert ["systemctl", "--user", "start", label] in runner.calls
+    finally:
+        if holder["server"] is not None:
+            holder["server"].stop()
 
 
-def test_upgrade_without_installed_service_uses_direct_audit_and_migrate(isolated_env, monkeypatch):
+# --- Edge cases ---
+
+
+def test_service_cli_edge_cases_uninitialized_missing_unit_and_follow(isolated_env, monkeypatch):
     mem, _, mem_home, port = isolated_env
     cfg = Config(home=mem_home, port=port)
+    _, state, _, _ = _linux_systemd_boundary(cfg, monkeypatch, start_server_on_start=False)
+
+    for action in ("start", "restart"):
+        code, _, err = mem("service", action)
+        assert code == 1
+        assert "Service unit not installed" in err
+
+    code, out, err = mem("service", "install", "--mem", str(mem_home / "bin" / "mem"))
+    assert code == 0
+    assert "installed" in out
+    assert "warning: no database at" in err
+    assert "mem init" in err
+
     initialize_home(cfg)
+    state["active"] = True
+    state["pid"] = 4242
 
-    monkeypatch.setattr(
-        service,
-        "inspect_status",
-        lambda _: service.ServiceStatus(
-            platform="linux",
-            manager="systemd",
-            label="agent-memory-test.service",
-            unit_path="/tmp/missing.service",
-            installed=False,
-            running=False,
-            pid=None,
-            mem="/usr/bin/mem",
-            home=str(cfg.home.resolve()),
-            port=cfg.port,
-            log_path=str(cfg.home.resolve() / "serve.log"),
-        ),
-    )
-
-    code, out, err = mem("service", "upgrade")
+    code, out, err = mem("service", "status")
     assert code == 0, err
-    assert "audit: clean" in out
-    assert "skipping stop" in out
-    assert "applied: nothing to do" in out
-    assert "skipping restart" in out
-    assert "skipping live smoke check" in out
+    assert "running    yes (pid 4242)" in out
+
+    log_file = mem_home / "serve.log"
+    log_file.write_text("first\nsecond\nthird\n", encoding="utf-8")
+
+    def stop_follow(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(service.time, "sleep", stop_follow)
+        code, out, err = mem("service", "logs", "--follow", "--lines", "2")
+        assert code == 0, err
+        assert out == "second\nthird\n"
