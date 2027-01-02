@@ -38,7 +38,7 @@ def mem(tmp_path, monkeypatch, capsys) -> Mem:
 
 def test_cli_help_env_and_pre_init_guards(mem, monkeypatch):
     code, out, _ = mem("--version")
-    assert (code, out.strip()) == (0, "nucifraga 0.1.1")
+    assert (code, out.strip()) == (0, "nucifraga 0.1.1.post1")
     code, out, _ = mem("--help")
     assert code == 0
     for command in ("init", "migrate", "serve", "sql", "export", "smoke", "context", "recheck"):
