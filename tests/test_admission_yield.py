@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -16,10 +15,7 @@ from rich.console import Console
 
 from agent_memory import endpoints
 from agent_memory.admission import run
-from agent_memory.admission.examples import example_for
-from agent_memory.admission.fit import fit_approver
 from agent_memory.admission.review import ReviewController
-from agent_memory.admission.store import AdmissionStore, write_jsonl
 from agent_memory.admission.yield_audit import (
     YIELD_AUDIT_VERSION,
     classify_missing_value_kind,
@@ -51,11 +47,11 @@ from agent_memory.judge.projection import (
     diagnose_projection,
     diagnose_projection_text,
 )
-from agent_memory.judge.questions import DEFAULT_THRESHOLDS
 from agent_memory.judge.store import RunStore
 from agent_memory.judge.triggers import Candidate
 from agent_memory.lifecycle import HUMAN_AGENT, LifecyclePlan, stable_id
 from tests.support import insert_rows, seed_migrations_through
+from tests.test_admission import fit_synthetic_approver, judge_reply_for_prompt
 
 
 def _candidate(
@@ -382,92 +378,13 @@ def _capture_synthetic_turns(cfg) -> None:
         Writer(client, cfg.blob_dir, make_redactor(cfg)).write(records)
 
 
-def _fit_yield_approver(
-    cfg: Config,
-    *,
-    backend: str = "llm:synthetic",
-    embedder: str = "ollama:synthetic",
-    auto_eligible: bool = False,
-) -> dict[str, Any]:
-    def make_row(i: int, label: bool, split: str) -> dict[str, Any]:
-        p = 0.95 if label else 0.1
-        answers: dict[str, Any] = {
-            gate: {"probabilities": {"yes": p, "no": 1.0 - p}}
-            for gate in ("grounded", "faithful", "rule_supported")
-        }
-        answers["generalizable"] = {"probabilities": {"0": 0.05, "1": 0.9, "2": 0.05}}
-        answers["enforced"] = {"probabilities": {"none": 0.95, "tooling": 0.05}}
-        row = example_for(
-            {
-                "rule": f"Seed rule {i}.",
-                "kind": "project_fact" if label else "process",
-                "claims": [{"text": "Seed claim.", "cited": [1]}],
-            },
-            {"item_id": f"seed-{i}", "caller": "human"},
-            {
-                "run_id": "synthetic-seed",
-                "backend": backend,
-                "answers": answers,
-                "thresholds": DEFAULT_THRESHOLDS,
-                "projection_hash": f"seed-proj-{i}",
-                "draft_hash": f"seed-draft-{i}",
-            },
-            [1.0, 0.0, 0.0] if label else [0.0, 1.0, 0.0],
-            source=f"exp/seed/seed-{i}/drafter",
-            label=label,
-            split=split,
-        )
-        row["embedder"] = embedder
-        return row
-
-    store = AdmissionStore(cfg)
-    rows = [make_row(i, i % 2 == 0, "calibration") for i in range(6)]
-    if auto_eligible:
-        rows.extend(make_row(i, i % 2 == 0, "held_out") for i in range(6, 46))
-    write_jsonl(store.examples_path, rows)
-    return fit_approver(cfg, backend=backend, embedder=embedder)
-
-
-def _judge_json_reply(prompt: str, *, pass_gates: bool = True) -> dict[str, Any]:
-    ids = re.findall(r'- id "([^"]+)"', prompt)
-    if pass_gates:
-        return {
-            qid: {
-                "answer": (
-                    "none"
-                    if qid in ("enforced", "category")
-                    else "1"
-                    if qid == "generalizable"
-                    else "yes"
-                ),
-                "probability": 0.99,
-            }
-            for qid in ids
-        }
-    return {
-        qid: {
-            "answer": (
-                "tooling"
-                if qid == "enforced"
-                else "none"
-                if qid == "category"
-                else "0"
-                if qid == "generalizable"
-                else "no"
-            ),
-            "probability": 0.99,
-        }
-        for qid in ids
-    }
-
-
 def test_end_to_end_yield_audit_clipping_exact_values_reasons_and_no_leaks(
     cfg, monkeypatch, capsys
 ):
     server = MemoryServer(cfg, export_interval_hours=0)
     server.start()
     try:
-        _fit_yield_approver(cfg)
+        fit_synthetic_approver(cfg)
         _capture_synthetic_turns(cfg)
 
         lessons_by_marker = {
@@ -530,7 +447,7 @@ def test_end_to_end_yield_audit_clipping_exact_values_reasons_and_no_leaks(
                     }
                 }
             else:
-                content = _judge_json_reply(prompt, pass_gates=True)
+                content = judge_reply_for_prompt(prompt, pass_gates=True)
             return {"message": {"content": json.dumps(content)}, "model": "synthetic"}, 2500.0
 
         monkeypatch.setattr(endpoints, "post_json", post_http)
@@ -1220,7 +1137,7 @@ def test_yield_audit_auto_mode_duplicates_declined_discards_unclear_near_limit_a
     server = MemoryServer(cfg, export_interval_hours=0)
     server.start()
     try:
-        _fit_yield_approver(cfg, auto_eligible=True)
+        fit_synthetic_approver(cfg, auto_eligible=True)
         assert (
             main(["--home", str(cfg.home), "--port", str(cfg.port), "admit", "enable", "--auto"])
             == 0
@@ -1345,7 +1262,7 @@ def test_yield_audit_auto_mode_duplicates_declined_discards_unclear_near_limit_a
                     raise AssertionError(f"unexpected prompt: {prompt!r}")
             else:
                 pass_gates = "DISCARD_TURN" not in prompt
-                content = _judge_json_reply(prompt, pass_gates=pass_gates)
+                content = judge_reply_for_prompt(prompt, pass_gates=pass_gates)
             return {"message": {"content": json.dumps(content)}, "model": "synthetic"}, 100.0
 
         monkeypatch.setattr(endpoints, "post_json", post_http)

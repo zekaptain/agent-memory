@@ -620,7 +620,7 @@ def test_follow_log_detects_rotation_by_inode(tmp_path: Path, monkeypatch: pytes
     assert "".join(captured) == ("old-1\nold-2\nafter-rotation-line-1\nafter-rotation-line-2\n")
 
 
-def test_serve_log_file_foreground_and_startup_errors(isolated_env):
+def test_serve_log_file_foreground_and_startup_errors(isolated_env, capsys):
     _, _, mem_home, port = isolated_env
     cfg = Config(home=mem_home, port=port)
     initialize_home(cfg)
@@ -662,9 +662,8 @@ def test_serve_log_file_foreground_and_startup_errors(isolated_env):
     assert "stopped" in text
 
     error_log = mem_home / "serve-error.log"
-    code, out, err = run_serve_until_sigterm(
-        cfg,
-        args=("--log-file", str(error_log), "--memory-limit", "lots"),
+    code, out, err = Mem(home=cfg.home, port=cfg.port, capsys=capsys)(
+        "serve", "--log-file", str(error_log), "--memory-limit", "lots"
     )
     assert code == 1
     assert out == ""

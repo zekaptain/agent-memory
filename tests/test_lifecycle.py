@@ -18,7 +18,7 @@ from agent_memory.db import AgentMemoryError, MemoryClient, MemoryServer, sql_li
 from agent_memory.lifecycle import LifecycleError, LifecyclePlan, maintain_corrections
 from agent_memory.mcp_server.tools import MemoryTools, ToolError
 from agent_memory.review import reviewer
-from tests.support import RecordingClient
+from tests.support import RecordingClient, table_pairs
 
 
 @pytest.fixture
@@ -352,11 +352,7 @@ def test_concurrent_acceptance_has_one_winner(tools, live_cfg):
 
     class SynchronizedClient(MemoryClient):
         def insert(self, rows_by_table):
-            pairs = (
-                list(rows_by_table.items())
-                if isinstance(rows_by_table, dict)
-                else list(rows_by_table)
-            )
+            pairs = table_pairs(rows_by_table)
             if id(self) not in held and any(
                 table == "memories" and any(r.get("supersedes") == old for r in rs)
                 for table, rs in pairs
@@ -398,11 +394,7 @@ def test_failure_after_acceptance_rolls_back_every_write(live_cfg, tools):
 
     class FailingInsertClient(MemoryClient):
         def insert(self, rows_by_table):
-            pairs = (
-                list(rows_by_table.items())
-                if isinstance(rows_by_table, dict)
-                else list(rows_by_table)
-            )
+            pairs = table_pairs(rows_by_table)
             memory_rows = [rs for table, rs in pairs if table == "memories"]
             if memory_rows:
                 new = memory_rows[0][0]["memory_id"]
@@ -639,11 +631,7 @@ def test_transaction_conflict_retries_dedupe_and_queues_when_exhausted(live_cfg,
 
     class LosingClient(MemoryClient):
         def insert(self, rows_by_table):
-            pairs = (
-                list(rows_by_table.items())
-                if isinstance(rows_by_table, dict)
-                else list(rows_by_table)
-            )
+            pairs = table_pairs(rows_by_table)
             if not committed and any(t == "memories" for t, _ in pairs):
                 committed.append(winner.remember(text, "fact", scope=dedupe_scope))
                 raise duckdb.TransactionException("TransactionContext Error: Conflict on update!")

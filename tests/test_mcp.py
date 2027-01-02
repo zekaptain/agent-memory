@@ -14,7 +14,6 @@ from unittest.mock import create_autospec
 import pytest
 from mcp.types import CallToolResult, TextContent
 
-from agent_memory import db
 from agent_memory.capture import blobs, ids
 from agent_memory.capture.pipeline import deliver, replay_spool
 from agent_memory.capture.record import Record, SessionInfo, now
@@ -376,7 +375,9 @@ def test_recall_ranking_ties_filters_and_numbers(tools):
 def test_a_server_without_the_rebuilt_index_is_named_by_its_old_strategy(tmp_path):
     """A server started before the migration existed goes on serving the index that drops
     digits. What it returns is recorded under the name that index had."""
-    earlier = [m for m in db.available_migrations() if m.version < DIGITS_MIGRATION]
+    from tests.support import migrations_before
+
+    earlier = migrations_before(DIGITS_MIGRATION)
     cfg = Config(home=tmp_path / "home", port=free_port())
     initialize_home(cfg, migrations=earlier)
     server = MemoryServer(cfg, export_interval_hours=0, migrations=earlier)

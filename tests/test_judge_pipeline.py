@@ -33,6 +33,7 @@ from agent_memory.judge.provenance import HUMAN, SUMMARY_MIGRATION, session_agen
 from agent_memory.judge.store import JudgeError, RunStore, imports_log, sole_writer
 from agent_memory.judge.triggers import candidates_from_turns, fetch_turn_events, segment_turns
 from tests.conftest import FIXTURES
+from tests.support import migrations_before
 from tests.test_adapters import said, seen_by, write
 
 
@@ -226,7 +227,7 @@ def test_judge_requires_initialized_agent_before_work(tmp_path, capsys, command)
     from agent_memory.smoke import free_port
 
     cfg = Config(home=tmp_path / "legacy-experiment", port=free_port())
-    earlier = [m for m in db.available_migrations() if m.version < 5]
+    earlier = migrations_before(5)
     db.initialize_home(cfg, migrations=earlier)
     store = RunStore(cfg, "legacy")
     store.create({"questions_version": "questions_v4", "frozen": {"synthetic": True}})
@@ -504,7 +505,7 @@ def test_a_server_started_before_the_summary_named_callers_is_refused_before_wor
     from agent_memory.smoke import free_port
 
     cfg = Config(home=tmp_path / "older", port=free_port())
-    earlier = [m for m in db.available_migrations() if m.version < SUMMARY_MIGRATION]
+    earlier = migrations_before(SUMMARY_MIGRATION)
     db.initialize_home(cfg, migrations=earlier)
     server = db.MemoryServer(cfg, export_interval_hours=0, migrations=earlier)
     server.start()

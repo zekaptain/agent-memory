@@ -5,10 +5,8 @@ from __future__ import annotations
 import io
 import json
 import os
-import socket
 import subprocess
 import sys
-import threading
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -37,6 +35,7 @@ from agent_memory.db import MemoryClient, MemoryServer, sql_literal
 from agent_memory.graph.sql import GRAPH_STRATEGY
 from agent_memory.mcp_server import TOOL_NAMES, MemoryTools, ranking
 from agent_memory.review import reviewer
+from tests.support import hanging_tcp_port
 
 
 def q(client: MemoryClient, sql: str) -> list[tuple[Any, ...]]:
@@ -1981,23 +1980,7 @@ def test_run_context_hook_fails_open_when_unreachable_or_slow(down_cfg, tmp_path
     assert out_down.getvalue() == ""
 
     # Slow/hanging server socket: returns None within deadline without blocking.
-    release = threading.Event()
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(1)
-    port = srv.getsockname()[1]
-
-    def accept_and_hold() -> None:
-        try:
-            conn, _ = srv.accept()
-            release.wait(timeout=5.0)
-            conn.close()
-        except OSError:
-            pass
-
-    t = threading.Thread(target=accept_and_hold, daemon=True)
-    t.start()
-    try:
+    with hanging_tcp_port() as port:
         slow_cfg = replace(down_cfg, port=port)
         slow_cfg.home.mkdir(parents=True, exist_ok=True)
         slow_cfg.token_path.write_text("0123456789abcdef0123456789abcdef")
@@ -2015,9 +1998,6 @@ def test_run_context_hook_fails_open_when_unreachable_or_slow(down_cfg, tmp_path
         assert res is None
         assert out_slow.getvalue() == ""
         assert elapsed < 1.0
-    finally:
-        release.set()
-        srv.close()
 
 
 def test_bridge_memory_atlas_scopes_grouping_audit_and_wildcard(live_cfg, live_client, tmp_path):

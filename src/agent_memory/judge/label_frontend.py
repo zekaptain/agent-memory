@@ -75,6 +75,9 @@ class Frontend(Protocol):
     def close(self) -> None: ...
 
 
+type FrontendOpener = Callable[[Callable[[str], None] | None], Frontend]
+
+
 class GoFrontend:
     def __init__(self, binary: Path) -> None:
         self.request_id = 0
@@ -246,7 +249,7 @@ def drive(
     progress: Callable[[str], None] | None = None,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
-    open_go: Callable[[Callable[[str], None] | None], Frontend] | None = None,
+    open_go: FrontendOpener | None = None,
 ) -> None:
     """Show a controller's screens and hand it each answer, until it is done or interrupted.
 
@@ -286,7 +289,7 @@ def label_session(
     progress: Callable[[str], None] | None = None,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
-    open_go: Callable[[Callable[[str], None] | None], Frontend] | None = None,
+    open_go: FrontendOpener | None = None,
 ) -> LabelSummary:
     controller = LabelController(store, limit=limit, seed=seed, item_ids=item_ids, review=review)
     drive(

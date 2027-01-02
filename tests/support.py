@@ -6,11 +6,12 @@ import contextlib
 import io
 import json
 import signal
+import socket
 import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -92,10 +93,24 @@ def write_jsonl(path: Path, entries: Sequence[Mapping[str, Any] | str]) -> Path:
     return path
 
 
+def migrations_before(version: int) -> list[db.Migration]:
+    """Return shipped migrations strictly older than `version`."""
+    return [m for m in db.available_migrations() if m.version < version]
+
+
 def seed_migrations_through(con: duckdb.DuckDBPyConnection, max_version: int) -> list[db.Migration]:
     """Initialize a database with real migrations up through max_version without patching db."""
-    subset = [m for m in db.available_migrations() if m.version <= max_version]
-    return db.migrate(con, migrations=subset)
+    return db.migrate(con, migrations=migrations_before(max_version + 1))
+
+
+def table_pairs(
+    rows_by_table: Mapping[str, Sequence[Mapping[str, Any]]]
+    | Sequence[tuple[str, Sequence[Mapping[str, Any]]]],
+) -> list[tuple[str, Sequence[Mapping[str, Any]]]]:
+    """Normalize `MemoryClient.insert`'s mapping-or-pairs input into a mutable list."""
+    if isinstance(rows_by_table, Mapping):
+        return list(rows_by_table.items())
+    return list(rows_by_table)
 
 
 class RecordingClient(db.MemoryClient):
@@ -135,6 +150,78 @@ class QueuedIdClient(db.MemoryClient):
         return out
 
 
+class BarrierClient(db.MemoryClient):
+    """MemoryClient that holds each instance's first insert() at a shared barrier."""
+
+    def __init__(
+        self,
+        uri: str,
+        token: str,
+        *,
+        barrier: threading.Barrier,
+        timeout: float = 10.0,
+    ) -> None:
+        super().__init__(uri, token)
+        self._barrier = barrier
+        self._timeout = timeout
+        self._held = False
+
+    @classmethod
+    def with_barrier(
+        cls,
+        barrier: threading.Barrier,
+        *,
+        timeout: float = 10.0,
+    ) -> Callable[[Config], BarrierClient]:
+        return lambda cfg: cls(cfg.uri, cfg.read_token(), barrier=barrier, timeout=timeout)
+
+    def insert(
+        self,
+        rows_by_table: Mapping[str, Sequence[Mapping[str, Any]]]
+        | Sequence[tuple[str, Sequence[Mapping[str, Any]]]],
+    ) -> None:
+        if not self._held:
+            self._held = True
+            self._barrier.wait(self._timeout)
+        super().insert(rows_by_table)
+
+
+@contextlib.contextmanager
+def hanging_tcp_port() -> Generator[int]:
+    """Listen on a loopback TCP port and hold accepted connections open without replying."""
+    release = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(0.05)
+    port = int(srv.getsockname()[1])
+
+    def accept_and_hold() -> None:
+        conns: list[socket.socket] = []
+        try:
+            while not release.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                conns.append(conn)
+        finally:
+            for conn in conns:
+                with contextlib.suppress(OSError):
+                    conn.close()
+
+    holder = threading.Thread(target=accept_and_hold, daemon=True)
+    holder.start()
+    try:
+        yield port
+    finally:
+        release.set()
+        holder.join(timeout=2.0)
+        srv.close()
+
+
 def run_serve_until_sigterm(
     cfg: Config,
     args: Sequence[str] = (),
@@ -146,6 +233,11 @@ def run_serve_until_sigterm(
     from agent_memory.cli import main
 
     def _server_listening() -> bool:
+        try:
+            with socket.create_connection((cfg.host, cfg.port), timeout=0.05):
+                pass
+        except OSError:
+            return False
         try:
             with db.MemoryClient.from_config(cfg) as client:
                 client.query("SELECT 1")
@@ -159,6 +251,7 @@ def run_serve_until_sigterm(
 
     def _stopper() -> None:
         deadline = time.monotonic() + timeout
+        delay = 0.02
         while not done.is_set():
             if predicate():
                 if not done.is_set():
@@ -169,7 +262,8 @@ def run_serve_until_sigterm(
                 if not done.is_set():
                     signal.raise_signal(signal.SIGTERM)
                 return
-            time.sleep(0.02)
+            time.sleep(delay)
+            delay = min(delay * 1.5, 0.1)
 
     prev_sigint = signal.getsignal(signal.SIGINT)
     prev_sigterm = signal.getsignal(signal.SIGTERM)

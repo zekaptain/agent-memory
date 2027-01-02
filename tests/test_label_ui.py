@@ -943,9 +943,6 @@ def test_session_cleanup_on_disconnect_interrupt_and_clash(tmp_path, monkeypatch
     closed = []
 
     class FailingFrontend:
-        def __init__(self, _binary):
-            pass
-
         def exchange(self, screen):
             key = screen.key.partition(":")[2]
             if when == "before_save" and screen.key.endswith(":summary"):
@@ -977,7 +974,7 @@ def test_session_cleanup_on_disconnect_interrupt_and_clash(tmp_path, monkeypatch
     out = Terminal()
 
     def open_go(_progress):
-        return FailingFrontend(tmp_path / "unused")
+        return FailingFrontend()
 
     if when == "interrupt":
         assert (
@@ -1032,8 +1029,8 @@ def test_drive_loop_go_plain_interrupt_and_done_controller(monkeypatch):
         calls: list[tuple[object, ...]] = []
 
         class Frontend:
-            def __init__(self, binary):
-                calls.append(("open", binary))
+            def __init__(self) -> None:
+                calls.append(("open",))
 
             def exchange(self, screen):
                 if interrupted and screen.key == "step:1":
@@ -1049,7 +1046,7 @@ def test_drive_loop_go_plain_interrupt_and_done_controller(monkeypatch):
 
         def open_frontend(progress):
             calls.append(("build", {"progress": progress}))
-            return Frontend(Path("/helper"))
+            return Frontend()
 
         with monkeypatch.context() as mp:
             mp.delenv("TERM", raising=False)
@@ -1065,11 +1062,11 @@ def test_drive_loop_go_plain_interrupt_and_done_controller(monkeypatch):
         assert calls.pop(0) == ("build", {"progress": say})
         if interrupted:
             # What was applied stays applied, and the helper is closed without a last message.
-            assert calls == [("open", Path("/helper")), ("screen", "step:2"), ("close",)]
+            assert calls == [("open",), ("screen", "step:2"), ("close",)]
             assert (controller.applied, controller.stopped) == ([Action("answer", "y")], True)
         else:
             assert calls == [
-                ("open", Path("/helper")),
+                ("open",),
                 ("screen", "step:2"),
                 ("screen", "step:1"),
                 ("finish", "Applied 2."),

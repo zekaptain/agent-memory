@@ -42,7 +42,7 @@ from agent_memory.judge.store import JudgeError, RunStore, ServerUnreachable
 from agent_memory.lifecycle import stable_id
 from agent_memory.mcp_server.tools import MemoryTools
 from agent_memory.smoke import free_port
-from tests.support import Terminal
+from tests.support import Terminal, migrations_before
 
 
 @pytest.fixture
@@ -138,7 +138,7 @@ def _lesson_payload(lesson: Lesson | None) -> dict[str, Any]:
     }
 
 
-def _judge_reply_for_prompt(prompt: str, *, pass_gates: bool = True) -> dict[str, Any]:
+def judge_reply_for_prompt(prompt: str, *, pass_gates: bool = True) -> dict[str, Any]:
     ids = re.findall(r'- id "([^"]+)"', prompt)
     if pass_gates:
         return {
@@ -212,7 +212,7 @@ def install_http_models(
                     raise AssertionError(f"unexpected drafter prompt: {prompt!r}")
             return _chat_envelope(url, json.dumps(_lesson_payload(chosen))), 1.0
         return _chat_envelope(
-            url, json.dumps(_judge_reply_for_prompt(prompt, pass_gates=judge_pass))
+            url, json.dumps(judge_reply_for_prompt(prompt, pass_gates=judge_pass))
         ), 1.0
 
     monkeypatch.setattr(endpoints, "post_json", post)
@@ -346,7 +346,7 @@ def test_real_transport_redaction_and_decision_event_provenance(
                 }
             }
         else:
-            content = _judge_reply_for_prompt(body["messages"][1]["content"], pass_gates=True)
+            content = judge_reply_for_prompt(body["messages"][1]["content"], pass_gates=True)
         return {"message": {"content": json.dumps(content)}, "model": "synthetic"}, 1.0
 
     with monkeypatch.context() as mp:
@@ -746,7 +746,7 @@ def test_a_run_is_refused_before_a_day_begins_where_the_server_lacks_the_summary
     from agent_memory.judge.provenance import SUMMARY_MIGRATION
 
     cfg = Config(home=tmp_path / "older", port=free_port())
-    earlier = [m for m in db.available_migrations() if m.version < SUMMARY_MIGRATION]
+    earlier = migrations_before(SUMMARY_MIGRATION)
     # A server that a package without the migration started.
     db.initialize_home(cfg, migrations=earlier)
     server = MemoryServer(cfg, export_interval_hours=0, migrations=earlier)
@@ -932,7 +932,7 @@ def test_cli_preflight_guards_admission_agent_and_experiment_home(tmp_path, caps
     from agent_memory import db
 
     cfg = Config(home=tmp_path / "pre-admission", port=free_port())
-    earlier = [m for m in db.available_migrations() if m.version < 7]
+    earlier = migrations_before(7)
     db.initialize_home(cfg, migrations=earlier)
     server = MemoryServer(cfg, export_interval_hours=0, migrations=earlier)
     server.start()
@@ -1109,9 +1109,6 @@ def test_go_review_session_drives_same_screens(admission_live, http_models, monk
     screens, closed = [], []
 
     class Frontend:
-        def __init__(self, binary):
-            pass
-
         def exchange(self, screen):
             screens.append(screen.payload())
             step = screen.key.partition(":")[2]
@@ -1130,7 +1127,7 @@ def test_go_review_session_drives_same_screens(admission_live, http_models, monk
             "2026-11-10",
             stdin=Terminal(""),
             stdout=Terminal(""),
-            open_go=lambda _p: Frontend(Path("/helper")),
+            open_go=lambda _p: Frontend(),
         )["reviewed"]
         == 1
     )

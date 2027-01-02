@@ -333,7 +333,8 @@ def test_server_memory_limit_default_override_and_invalid_refusal(served, cfg):
     assert (
         served_server.con.execute("SELECT current_setting('memory_limit')").fetchall() == expected
     )
-    assert expected != duckdb.connect().execute("SELECT current_setting('memory_limit')").fetchall()
+    with duckdb.connect() as default_con:
+        assert expected != default_con.execute("SELECT current_setting('memory_limit')").fetchall()
 
     bad_server = MemoryServer(cfg, export_interval_hours=0, memory_limit="lots")
     with pytest.raises(AgentMemoryError, match="'lots' is not a memory limit"):

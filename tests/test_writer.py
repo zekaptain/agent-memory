@@ -22,6 +22,7 @@ from agent_memory.db import (
     sql_literal,
 )
 from agent_memory.smoke import free_port
+from tests.support import BarrierClient
 
 NOW = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
 
@@ -206,21 +207,13 @@ def test_writer_session_merging_tier_defaults_and_unknown_agent(writer, live_cli
 def test_two_writers_racing_on_a_new_session_both_land(live_cfg, live_client):
     hsid = "w-race"
     barrier = threading.Barrier(2)
-    held: set[int] = set()
-
-    class BarrierClient(MemoryClient):
-        def insert(self, rows_by_table):
-            # Hold each connection's first insert until both writers have done their pre-reads.
-            if id(self) not in held:
-                held.add(id(self))
-                barrier.wait(10)
-            return super().insert(rows_by_table)
-
+    # Hold each connection's first insert until both writers have done their pre-reads.
+    make_client = BarrierClient.with_barrier(barrier)
     outcomes: dict[str, Any] = {}
 
     def write(record: Record) -> None:
         try:
-            with BarrierClient.from_config(live_cfg) as client:
+            with make_client(live_cfg) as client:
                 outcomes[record.kind] = Writer(client, live_cfg.blob_dir, Redactor()).write(
                     [record]
                 )

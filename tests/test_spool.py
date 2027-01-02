@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import threading
 import time
 from dataclasses import replace
@@ -17,6 +16,7 @@ from agent_memory.capture.pipeline import catch_up_transcripts, deliver, replay_
 from agent_memory.capture.record import Record, SessionInfo
 from agent_memory.capture.spool import DONE_KEEP_DAYS, Spool
 from agent_memory.db import AgentMemoryError, MemoryClient, MemoryServer, sql_literal
+from tests.support import BarrierClient, hanging_tcp_port, table_pairs
 
 NOW = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
 
@@ -86,37 +86,12 @@ def test_deliver_spools_on_outage_and_timeout(down_cfg):
     assert "ghp_" not in text  # redacted before it touches disk
     assert "[REDACTED:github_token]" in text
 
-    release = threading.Event()
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(4)
-    port = srv.getsockname()[1]
-
-    def accept_and_hold() -> None:
-        conns: list[socket.socket] = []
-        try:
-            while not release.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except OSError:
-                    break
-                conns.append(conn)
-            release.wait(timeout=5.0)
-        finally:
-            for conn in conns:
-                conn.close()
-
-    holder = threading.Thread(target=accept_and_hold, daemon=True)
-    holder.start()
-    try:
+    with hanging_tcp_port() as port:
         slow_cfg = replace(down_cfg, port=port)
         delivery = deliver(slow_cfg, [rec("d-2", "a")], deadline=0.05)
         assert delivery.written is None
         assert delivery.spooled
         assert delivery.error == "timed out waiting for the server"
-    finally:
-        release.set()
-        srv.close()
 
 
 def test_spool_only_skips_the_server(live_cfg, live_client):
@@ -305,15 +280,7 @@ def test_replay_isolates_poison_and_writer_breaking_records(down_cfg):
 def test_two_hooks_racing_on_a_new_session_lose_nothing(live_cfg, live_client):
     hsid = "d-race"
     barrier = threading.Barrier(2)
-    held: set[int] = set()
-
-    class BarrierClient(MemoryClient):
-        def insert(self, rows_by_table):
-            if id(self) not in held:
-                held.add(id(self))
-                barrier.wait(10)
-            return super().insert(rows_by_table)
-
+    make_client = BarrierClient.with_barrier(barrier)
     hooks = {
         "SessionStart": rec(hsid, "start", kind="session_start", payload={"hook": "SessionStart"}),
         "UserPromptSubmit": rec(hsid, "m1", payload={"hook": "UserPromptSubmit"}),
@@ -323,7 +290,7 @@ def test_two_hooks_racing_on_a_new_session_lose_nothing(live_cfg, live_client):
     def run(name: str) -> None:
         try:
             deliveries[name] = deliver(
-                live_cfg, [hooks[name]], deadline=30, client_factory=BarrierClient.from_config
+                live_cfg, [hooks[name]], deadline=30, client_factory=make_client
             )
         except Exception as exc:
             deliveries[name] = exc
@@ -406,11 +373,7 @@ def test_a_capture_error_the_ledger_cannot_take_is_spooled(live_cfg, live_client
 
     class FailCaptureErrorClient(MemoryClient):
         def insert(self, rows_by_table):
-            pairs = (
-                list(rows_by_table.items())
-                if isinstance(rows_by_table, dict)
-                else list(rows_by_table)
-            )
+            pairs = table_pairs(rows_by_table)
             if any(
                 table == "events" and any(r.get("kind") == "capture_error" for r in rs)
                 for table, rs in pairs

@@ -208,7 +208,7 @@ def pending_migrations(
     *,
     migrations: Sequence[Migration] | None = None,
 ) -> list[Migration]:
-    available = list(available_migrations() if migrations is None else migrations)
+    available = available_migrations() if migrations is None else list(migrations)
     applied = applied_migrations(con)
     unknown = sorted(set(applied) - {m.version for m in available})
     if unknown:
@@ -305,6 +305,18 @@ def _migrate_lifecycle(con: duckdb.DuckDBPyConnection, sql: str) -> None:
             ],
         )
     con.execute(marker + guards)
+
+
+_maintain_corrections_fn: Callable[[duckdb.DuckDBPyConnection], int] | None = None
+
+
+def _maintain_corrections(con: duckdb.DuckDBPyConnection) -> int:
+    global _maintain_corrections_fn
+    if _maintain_corrections_fn is None:
+        from .lifecycle import maintain_corrections
+
+        _maintain_corrections_fn = maintain_corrections
+    return _maintain_corrections_fn(con)
 
 
 def _rollback_quietly(con: duckdb.DuckDBPyConnection) -> None:
@@ -628,9 +640,7 @@ class MemoryServer:
             if pending:
                 names = ", ".join(m.label for m in pending)
                 raise AgentMemoryError(f"Pending migrations: {names}. Run `mem migrate` first.")
-            from .lifecycle import maintain_corrections
-
-            maintain_corrections(con)
+            _maintain_corrections(con)
             con.execute("SET GLOBAL quack_authorization_function = 'mem_authorize'")
             con.execute("CALL quack_serve(?, token = ?)", [self.cfg.uri, token])
             # Lock down after the listener is up. The server process itself may
@@ -649,9 +659,7 @@ class MemoryServer:
     def maintain_corrections(self) -> int:
         if self.con is None:
             raise AgentMemoryError("Server is not running.")
-        from .lifecycle import maintain_corrections
-
-        return maintain_corrections(self.con)
+        return _maintain_corrections(self.con)
 
     def export(self) -> Path:
         if self.con is None:
@@ -951,6 +959,7 @@ class MemoryClient:
         holds the tables still. But the tables only grow: files with as many rows as one
         later statement counts are the tables as they were at that statement. The copies are
         made again while a table has grown, and nothing is published if they never agree.
+        `on_table_copied`, when given, runs after each table copy on every attempt.
         """
         prefix = f"{CLIENT_ALIAS}.main."
 
@@ -988,7 +997,6 @@ def retrying[T](
     action: Callable[[], T],
     *,
     conflict_retries: int = CONFLICT_RETRIES,
-    duplicate_retries: int = RACE_RETRIES,
 ) -> T:
     """Repeat a write that lost a race.
 
@@ -998,6 +1006,7 @@ def retrying[T](
     full-text index on `memories`). Reading and planning again lets the loser see what
     committed and either skip duplicate rows, deduplicate, or take its turn.
     """
+    duplicate_retries = RACE_RETRIES
     attempt = 0
     while True:
         try:

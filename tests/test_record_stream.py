@@ -6,7 +6,6 @@ import itertools
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -23,6 +22,7 @@ from agent_memory.capture.spool import Spool
 from agent_memory.capture.stream import PASS_LINES, RecordStream
 from agent_memory.config import Config
 from agent_memory.db import MemoryClient, MemoryServer, sql_literal
+from tests.support import hanging_tcp_port
 from tests.test_cli import Mem
 
 AGENT = "oh-my-pi"
@@ -347,29 +347,7 @@ def test_at_the_end_of_input_what_the_ledger_did_not_take_in_time_is_spooled(
 ):
     for var in ENVIRONMENT:
         monkeypatch.delenv(var, raising=False)
-    release = threading.Event()
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(4)
-    port = srv.getsockname()[1]
-
-    def accept_and_hold() -> None:
-        conns: list[socket.socket] = []
-        try:
-            while not release.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except OSError:
-                    break
-                conns.append(conn)
-            release.wait(timeout=5.0)
-        finally:
-            for conn in conns:
-                conn.close()
-
-    holder = threading.Thread(target=accept_and_hold, daemon=True)
-    holder.start()
-    try:
+    with hanging_tcp_port() as port:
         slow_cfg = replace(down_cfg, port=port)
         slow_mem = Mem(home=slow_cfg.home, port=slow_cfg.port, capsys=capsys)
         monkeypatch.setenv("AGENT_MEMORY_DEADLINE", "0.3")
@@ -380,9 +358,6 @@ def test_at_the_end_of_input_what_the_ledger_did_not_take_in_time_is_spooled(
         assert (code, out) == (0, "")
         assert "timed out waiting for the server" in err
         assert Spool(slow_cfg.spool_dir).status()[0].lines == 1
-    finally:
-        release.set()
-        srv.close()
 
 
 def test_records_exit_1_when_a_line_could_not_be_kept_anywhere(down_mem, monkeypatch):
@@ -486,7 +461,8 @@ def test_record_stream_catch_up_replays_in_order_after_recovery_in_process(down_
     finally:
         os.close(write_fd)
         worker.join(timeout=20)
-        os.close(read_fd)
+        if not worker.is_alive():
+            os.close(read_fd)
         if server is not None:
             server.stop()
     assert not worker.is_alive()
