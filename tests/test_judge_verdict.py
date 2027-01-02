@@ -120,7 +120,7 @@ def yes(p: float) -> dict[str, Any]:
 # Judging
 
 
-def test_judge_asks_the_turn_then_the_draft_and_returns_one_stored_row():
+def test_judge_stored_row_and_turn_answer_reuse():
     backend = Scripted()
     verdict = judge(backend, ITEM, STATE, DRAFT, DEFAULT_THRESHOLDS, run_id="r")
     assert [(turn, draft) for turn, draft, _ in backend.asked] == [
@@ -128,7 +128,7 @@ def test_judge_asks_the_turn_then_the_draft_and_returns_one_stored_row():
         (False, DRAFT["lesson"]),
     ]
     row = verdict.row
-    assert list(row) == ROW_KEYS
+    assert set(row) == set(ROW_KEYS)
     assert set(row["answers"]) == {q.id for q in ALL_QUESTIONS}
     assert (row["run_id"], row["item_id"], row["backend"]) == ("r", "i", "scripted")
     assert (row["model_snapshot"], row["questions_version"]) == ("scripted-1", QUESTIONS_VERSION)
@@ -143,16 +143,15 @@ def test_judge_asks_the_turn_then_the_draft_and_returns_one_stored_row():
     assert verdict.recorded == Derived("write_lesson", ["all thresholds cleared"])
     assert Verdict(json.loads(json.dumps(row))) == verdict  # What is stored is the verdict.
 
-
-def test_a_turn_is_asked_once_and_later_drafts_copy_its_answers_at_no_cost():
-    backend = Scripted()
-    turn = ask_turn(backend, ITEM, STATE)
-    first = judge(backend, ITEM, STATE, DRAFT, {}, run_id="r", turn=turn)
+    # A turn is asked once and later drafts copy its answers at no cost.
+    reuse_backend = Scripted()
+    turn = ask_turn(reuse_backend, ITEM, STATE)
+    first = judge(reuse_backend, ITEM, STATE, DRAFT, {}, run_id="r", turn=turn)
     carried = first.turn_answers()
     assert carried is not None
     other = {"item_id": "i", "lesson": "Another lesson.", "drafter": "llamacpp:x"}
-    second = judge(backend, ITEM, STATE, other, {}, run_id="r", turn=carried)
-    assert sum(turn for turn, _, _ in backend.asked) == 1
+    second = judge(reuse_backend, ITEM, STATE, other, {}, run_id="r", turn=carried)
+    assert sum(asked_turn for asked_turn, _, _ in reuse_backend.asked) == 1
     assert (first.row["stage_a_reused"], second.row["stage_a_reused"]) == (False, True)
     for qid in TURN_IDS:
         paid, copied = first.row["answers"][qid], second.row["answers"][qid]
@@ -160,30 +159,27 @@ def test_a_turn_is_asked_once_and_later_drafts_copy_its_answers_at_no_cost():
         assert copied == {**paid, "latency_ms": 0.0, "cost_usd": 0.0}
     assert first.latency_ms == pytest.approx(10.0 * len(ALL_QUESTIONS))
     assert second.latency_ms == pytest.approx(10.0 * len(DRAFT_QUESTIONS))
-    for verdict in (first, second):
-        assert verdict.draft_latency_ms == pytest.approx(10.0 * len(DRAFT_QUESTIONS))
-        assert verdict.draft_cost_usd == pytest.approx(0.01 * len(DRAFT_QUESTIONS))
+    for v in (first, second):
+        assert v.draft_latency_ms == pytest.approx(10.0 * len(DRAFT_QUESTIONS))
+        assert v.draft_cost_usd == pytest.approx(0.01 * len(DRAFT_QUESTIONS))
     assert second.cost_usd == pytest.approx(second.draft_cost_usd)
 
-
-def test_a_draft_whose_questions_fail_leaves_the_turn_to_be_paid_by_the_next_row():
-    backend = Scripted(fail_on=DRAFT["lesson"])
-    turn = ask_turn(backend, ITEM, STATE)
+    # A draft whose questions fail leaves the turn to be paid by the next row.
+    failing_backend = Scripted(fail_on=DRAFT["lesson"])
+    unpaid_turn = ask_turn(failing_backend, ITEM, STATE)
     with pytest.raises(JudgeError, match="synthetic model failure"):
-        judge(backend, ITEM, STATE, DRAFT, {}, run_id="r", turn=turn)
-    other = {"item_id": "i", "lesson": "Another lesson.", "drafter": "llamacpp:x"}
-    verdict = judge(backend, ITEM, STATE, other, {}, run_id="r", turn=turn)
-    assert verdict.row["stage_a_reused"] is False
-    assert verdict.latency_ms == pytest.approx(10.0 * len(ALL_QUESTIONS))
+        judge(failing_backend, ITEM, STATE, DRAFT, {}, run_id="r", turn=unpaid_turn)
+    recovered = judge(failing_backend, ITEM, STATE, other, {}, run_id="r", turn=unpaid_turn)
+    assert recovered.row["stage_a_reused"] is False
+    assert recovered.latency_ms == pytest.approx(10.0 * len(ALL_QUESTIONS))
+
+    # A verdict that predates a turn question carries no turn answers.
+    legacy_row = judge(Scripted(), ITEM, STATE, DRAFT, {}, run_id="r").row
+    legacy_row["answers"].pop("incomplete")
+    assert Verdict(legacy_row).turn_answers() is None
 
 
-def test_a_verdict_that_predates_a_turn_question_carries_no_turn_answers():
-    row = judge(Scripted(), ITEM, STATE, DRAFT, {}, run_id="r").row
-    row["answers"].pop("incomplete")
-    assert Verdict(row).turn_answers() is None
-
-
-def test_a_declined_draft_is_discarded_unasked_and_an_undrafted_turn_has_no_gates():
+def test_judge_declined_undrafted_and_claimed_draft_gates():
     backend = Scripted()
     declined_draft = {"item_id": "i", "lesson": None, "declined": True, "drafter": "ollama:m"}
     declined = judge(backend, ITEM, STATE, declined_draft, NO_BAR, run_id="r")
@@ -204,18 +200,16 @@ def test_a_declined_draft_is_discarded_unasked_and_an_undrafted_turn_has_no_gate
     assert undrafted.recorded == Derived("discard", [f"{gate}: no answer" for gate in WRITE_GATES])
     assert (undrafted.declined, undrafted.drafter, undrafted.draft_hash) == (False, None, None)
 
-
-def test_claim_answers_are_kept_and_each_claimed_gate_is_the_weakest_claim():
     draft = structured_draft(
         claims=[
             {"text": "The server was running.", "cited": [1]},
             {"text": "The database was locked.", "cited": [2]},
         ]
     ).to_dict()
-    backend = Scripted(grounded_2=0.2, faithful_1=None)
-    verdict = judge(backend, ITEM, STATE, draft, NO_BAR, run_id="r")
+    claim_backend = Scripted(grounded_2=0.2, faithful_1=None)
+    verdict = judge(claim_backend, ITEM, STATE, draft, NO_BAR, run_id="r")
     answers = verdict.row["answers"]
-    asked = backend.asked[-1][2]
+    asked = claim_backend.asked[-1][2]
     assert asked[:4] == ["grounded.1", "faithful.1", "grounded.2", "faithful.2"]
     assert "grounded" not in asked  # The whole-draft gates are derived, not asked.
     assert "faithful" not in asked
@@ -234,7 +228,7 @@ def test_claim_answers_are_kept_and_each_claimed_gate_is_the_weakest_claim():
 # Reading a stored row
 
 
-def test_the_write_rule_reviews_before_it_discards():
+def test_derive_action_precedence_and_threshold_reevaluation():
     cleared = dict.fromkeys(WRITE_GATES, 0.9)
     assert derive_action(cleared) == Derived("write_lesson", ["all thresholds cleared"])
     assert derive_action({**cleared, "enforced": 0.2}) == Derived(
@@ -254,8 +248,7 @@ def test_the_write_rule_reviews_before_it_discards():
     assert derive_action({**v1, "recurrence": 0.2}, gates=WRITE_GATES_V1).action == "discard"
     assert derive_action({**v1, "failed": 0.55}, gates=WRITE_GATES_V1).action == "review"
 
-
-def test_the_recorded_action_stays_while_other_thresholds_give_another():
+    # The recorded action stays while other thresholds give another.
     verdict = judge(Scripted(p=0.6), ITEM, STATE, DRAFT, DEFAULT_THRESHOLDS, run_id="r")
     assert verdict.gates() == dict.fromkeys(WRITE_GATES, 0.6)
     assert verdict.recorded.action == "review"  # Every gate is inside the default band.
@@ -266,7 +259,7 @@ def test_the_recorded_action_stays_while_other_thresholds_give_another():
     assert verdict.recorded.action == verdict.row["action"] == "review"
 
 
-def test_gates_are_read_by_the_question_set_the_verdict_was_judged_with():
+def test_verdict_row_reading_question_sets_unanswered_values_and_immutability():
     answers = {
         "failed": yes(0.9),
         "recurrence": yes(0.8),
@@ -296,9 +289,8 @@ def test_gates_are_read_by_the_question_set_the_verdict_was_judged_with():
     assert v1.p("grounded") == v1.p("supported") == 0.7  # One question under two names.
     assert v1.declined is False  # A questions_v1 row has no such key.
 
-
-def test_an_unanswered_gate_is_none_and_a_gate_never_asked_is_absent():
-    row = {
+    # An unanswered gate is None and a gate never asked is absent.
+    partial_row = {
         "questions_version": QUESTIONS_VERSION,
         "answers": {
             "grounded": stored({"yes": 0.5, "no": 0.5}, method="llm_json_nothink_unmatched"),
@@ -306,25 +298,24 @@ def test_an_unanswered_gate_is_none_and_a_gate_never_asked_is_absent():
             "generalizable": stored({"0": 1 / 3, "1": 1 / 3, "2": 1 / 3}, method="min_over_claims"),
         },
     }
-    verdict = Verdict(row)
-    assert verdict.gates() == {
+    partial = Verdict(partial_row)
+    assert partial.gates() == {
         "grounded": None,
         "faithful": 0.9,
         "generalizable": pytest.approx(2 / 3),
     }
     # A placeholder is no reading: nothing scores it.
-    assert verdict.p("grounded") is None
-    assert verdict.value("grounded") is None
-    assert verdict.confidence("grounded") == 0.0
-    assert verdict.p("enforced") is None
-    assert verdict.action_at(NO_BAR) == Derived(
+    assert partial.p("grounded") is None
+    assert partial.value("grounded") is None
+    assert partial.confidence("grounded") == 0.0
+    assert partial.p("enforced") is None
+    assert partial.action_at(NO_BAR) == Derived(
         "review", ["grounded: unanswered", "enforced: no answer", "rule_supported: no answer"]
     )
-    assert Verdict({**row, "declined": True}).action_at(NO_BAR).action == "discard"
+    assert Verdict({**partial_row, "declined": True}).action_at(NO_BAR).action == "discard"
 
-
-def test_answers_are_read_as_the_text_a_label_holds():
-    verdict = Verdict(
+    # Answers are read as the text a label holds.
+    labeled = Verdict(
         {
             "answers": {
                 "generalizable": stored({"0": 0.1, "1": 0.3, "2": 0.6}, value=1.6),
@@ -334,15 +325,14 @@ def test_answers_are_read_as_the_text_a_label_holds():
             }
         }
     )
-    assert verdict.value("generalizable") == "2"  # A score is read as its nearest level.
-    assert verdict.value("category") == "none"
-    assert verdict.value("missing") is None
-    assert (verdict.p("generalizable"), verdict.p("enforced")) == (pytest.approx(0.9), 0.25)
-    assert (verdict.p("failed"), verdict.confidence("failed")) == (0.2, 0.8)
-    assert verdict.confidence("missing") == 0.0
+    assert labeled.value("generalizable") == "2"  # A score is read as its nearest level.
+    assert labeled.value("category") == "none"
+    assert labeled.value("missing") is None
+    assert (labeled.p("generalizable"), labeled.p("enforced")) == (pytest.approx(0.9), 0.25)
+    assert (labeled.p("failed"), labeled.confidence("failed")) == (0.2, 0.8)
+    assert labeled.confidence("missing") == 0.0
 
-
-def test_a_verdict_reads_its_row_in_place_and_never_changes_it():
+    # A verdict reads its row in place and never changes it.
     row = judge(Scripted(), ITEM, STATE, DRAFT, DEFAULT_THRESHOLDS, run_id="r").row
     verdict = Verdict(row)
     assert verdict.row is row

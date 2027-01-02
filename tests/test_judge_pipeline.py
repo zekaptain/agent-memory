@@ -2,25 +2,23 @@
 
 from __future__ import annotations
 
-import itertools
 import json
+import os
+import re
 import shutil
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
 
 import pytest
-from rich.table import Table
 
+from agent_memory import endpoints
 from agent_memory.adapters.droid import DroidAdapter
 from agent_memory.capture import ids
 from agent_memory.capture.pipeline import deliver
 from agent_memory.capture.record import Record, SessionInfo
 from agent_memory.cli import main
-from agent_memory.db import sql_literal
-from agent_memory.judge import cli as judge_cli
+from agent_memory.config import Config
+from agent_memory.db import MemoryServer, initialize_home, sql_literal
 from agent_memory.judge import pipeline
 from agent_memory.judge.drafter import Draft
 from agent_memory.judge.lesson import Claim, Lesson
@@ -176,33 +174,66 @@ def test_import_candidates_decide_and_ledger_events(live_cfg, live_client, sessi
     assert not store.projections_dir.exists()
 
 
-def test_cli_refuses_default_home(capsys, monkeypatch):
-    monkeypatch.delenv("AGENT_MEMORY_HOME", raising=False)
-    code = main(["--home", "~/.agent-memory", "judge", "status", "--run", "x"])
-    err = capsys.readouterr().err
-    assert code == 1
-    assert "refuses to run against the default home" in err
+def test_cli_refuses_default_home_and_remote_without_opt_in(live_cfg, capsys, monkeypatch):
+    with monkeypatch.context() as mp:
+        mp.delenv("AGENT_MEMORY_HOME", raising=False)
+        code = main(["--home", "~/.agent-memory", "judge", "status", "--run", "x"])
+        err = capsys.readouterr().err
+        assert code == 1
+        assert "refuses to run against the default home" in err
+
+    with monkeypatch.context() as mp:
+        mp.delenv("AGENT_MEMORY_JUDGE_ALLOW_REMOTE", raising=False)
+        store = RunStore(live_cfg, "t2")
+        store.create({"questions_version": "questions_v4"})
+        store.write_projection("00000000-0000-0000-0000-000000000001", "state")
+        store.write_jsonl(
+            store.items_path,
+            [
+                {
+                    "item_id": "00000000-0000-0000-0000-000000000001",
+                    "stratum": "T0",
+                    "flags": ["T0"],
+                    "facts": {},
+                    "turn_event_id": "t",
+                    "projection_hash": "h",
+                }
+            ],
+        )
+        code = main(
+            [
+                "--home",
+                str(live_cfg.home),
+                "--port",
+                str(live_cfg.port),
+                "judge",
+                "decide",
+                "--run",
+                "t2",
+                "--backend",
+                "jev",
+            ]
+        )
+        err = capsys.readouterr().err
+        assert code == 1
+        assert "AGENT_MEMORY_JUDGE_ALLOW_REMOTE" in err
 
 
 @pytest.mark.parametrize("command", ["decide", "live"])
-def test_judge_requires_initialized_agent_before_work(tmp_path, monkeypatch, capsys, command):
+def test_judge_requires_initialized_agent_before_work(tmp_path, capsys, command):
     from agent_memory import db
     from agent_memory.config import Config
     from agent_memory.smoke import free_port
 
     cfg = Config(home=tmp_path / "legacy-experiment", port=free_port())
-    migrations = db.available_migrations()
-    with monkeypatch.context() as patch:
-        patch.setattr(db, "available_migrations", lambda: [m for m in migrations if m.version < 5])
-        assert main(["--home", str(cfg.home), "init"]) == 0
+    earlier = [m for m in db.available_migrations() if m.version < 5]
+    db.initialize_home(cfg, migrations=earlier)
     store = RunStore(cfg, "legacy")
     store.create({"questions_version": "questions_v4", "frozen": {"synthetic": True}})
     before = store.run_json.read_bytes()
-    server = db.MemoryServer(cfg, export_interval_hours=0)
     # Simulate a server that was started by the pre-migration package.
-    with monkeypatch.context() as patch:
-        patch.setattr(db, "available_migrations", lambda: [m for m in migrations if m.version < 5])
-        server.start()
+    server = db.MemoryServer(cfg, export_interval_hours=0, migrations=earlier)
+    server.start()
     try:
         args = ["--backend", "rules"]
         if command == "live":
@@ -237,79 +268,82 @@ def test_judge_requires_initialized_agent_before_work(tmp_path, monkeypatch, cap
         server.stop()
 
 
-def test_cli_decide_without_remote_opt_in(live_cfg, capsys, monkeypatch):
-    monkeypatch.delenv("AGENT_MEMORY_JUDGE_ALLOW_REMOTE", raising=False)
-    store = RunStore(live_cfg, "t2")
-    store.create({"questions_version": "questions_v4"})
-    store.write_projection("00000000-0000-0000-0000-000000000001", "state")
-    store.write_jsonl(
-        store.items_path,
-        [
-            {
-                "item_id": "00000000-0000-0000-0000-000000000001",
-                "stratum": "T0",
-                "flags": ["T0"],
-                "facts": {},
-                "turn_event_id": "t",
-                "projection_hash": "h",
-            }
-        ],
-    )
+def test_a_model_name_between_colons_is_not_printed_as_an_emoji(tmp_path, monkeypatch, capsys):
+    """Rich reads `:dolphin:` as the name of an emoji, so `llm:dolphin:latest` used to reach
+    the terminal as `llm`, a dolphin, and `latest`, in progress lines, warnings, and tables."""
+    from tests.test_judge import synthetic_run
+
+    monkeypatch.delenv("AGENT_MEMORY_HOME", raising=False)
+    store = synthetic_run(tmp_path, n=2)
+    drafts = store.read_jsonl(store.drafts_path)
+    for row in drafts:
+        row["drafter"] = "ollama:dolphin:latest"
+    store.write_jsonl(store.drafts_path, drafts)
+    defaults = {
+        "failed": "no",
+        "incomplete": "no",
+        "category": "none",
+        "generalizable": "1",
+        "enforced": "none",
+    }
+
+    def post(url, body, **kwargs):
+        prompt = body["messages"][-1]["content"]
+        if "PROJECTION 1 " in prompt:
+            raise endpoints.HttpStatusError("http://x: HTTP 500", 500)
+        data = {
+            qid: {"answer": defaults.get(qid, "yes"), "probability": 0.9}
+            for qid in re.findall(r'- id "([^"]+)"', prompt)
+        }
+        return {"model": body["model"], "message": {"content": json.dumps(data)}}, 10.0
+
+    monkeypatch.setattr(endpoints, "post_json", post)
+    home = str(store.cfg.home)
     code = main(
         [
             "--home",
-            str(live_cfg.home),
-            "--port",
-            str(live_cfg.port),
+            home,
             "judge",
             "decide",
             "--run",
-            "t2",
+            "syn",
             "--backend",
-            "jev",
+            "llm:dolphin:latest",
+            "--no-events",
         ]
     )
-    err = capsys.readouterr().err
-    assert code == 1
-    assert "AGENT_MEMORY_JUDGE_ALLOW_REMOTE" in err
-
-
-def test_a_model_name_between_colons_is_not_printed_as_an_emoji(capsys):
-    """Rich reads `:dolphin:` as the name of an emoji, so the backend `llm:dolphin:latest`
-    reached the terminal as `llm`, a dolphin, and `latest`, in progress lines and tables."""
-    judge_cli._log("llm:dolphin:latest 1/3: review (0.0s)")
-    judge_cli._warn("llm:m: item i failed: down")
-    table = Table()
-    table.add_row("verdicts llm:dolphin:latest")
-    judge_cli.console.print(table)
     out, err = capsys.readouterr()
-    assert "llm:dolphin:latest 1/3: review (0.0s)" in out
-    assert "verdicts llm:dolphin:latest" in out
-    assert "llm:m: item i failed: down" in err
+    assert code == 1
+    assert "llm:dolphin:latest" in out
+    assert "llm:dolphin:latest" in err
+    assert "🐬" not in out
+    assert "🐬" not in err
+
+    assert main(["--home", home, "judge", "status", "--run", "syn"]) == 0
+    status_out, status_err = capsys.readouterr()
+    assert "ollama:dolphin:latest" in status_out
+    assert "🐬" not in status_out
+    assert "🐬" not in status_err
 
 
-def test_import_writes_what_the_ledger_accepts_and_retries_the_file(
-    live_cfg, tmp_path, monkeypatch
-):
+def test_import_writes_what_the_ledger_accepts_and_retries_the_file(live_cfg, tmp_path):
     project = tmp_path / "-Users-tester-code-demo"
     project.mkdir()
     shutil.copy(FIXTURES / "droid_session_judge.jsonl", project / "judge-session-refused.jsonl")
-    real = DroidAdapter.from_transcript
 
-    def with_a_refused_record(adapter, path, **options):
-        records = real(adapter, path, **options)
-        refused = replace(
-            records[0],
-            kind="memory_write",
-            source_key="refused",
-            memory={"content": ""},
-            observation=None,
-        )
-        return [*records, refused]
+    class RefusingAdapter(DroidAdapter):
+        def from_transcript(self, path, **options):
+            records = super().from_transcript(path, **options)
+            refused = replace(
+                records[0],
+                kind="memory_write",
+                source_key="refused",
+                memory={"content": ""},
+                observation=None,
+            )
+            return [*records, refused]
 
-    with monkeypatch.context() as patch:
-        patch.setattr(DroidAdapter, "from_transcript", with_a_refused_record)
-        first = import_sessions(live_cfg, tmp_path)
+    first = import_sessions(live_cfg, tmp_path, adapter=RefusingAdapter())
     assert first.files == 0
     assert first.inserted > 0
     (error,) = first.errors
@@ -321,42 +355,25 @@ def test_import_writes_what_the_ledger_accepts_and_retries_the_file(
     assert second.errors == []
 
 
-def test_a_second_candidates_for_one_run_is_refused_at_once(live_cfg, sessions_dir, monkeypatch):
-    """Two commands used to project the same turns and each write the run's items."""
-    import_sessions(live_cfg, sessions_dir)
-    started, release = threading.Event(), threading.Event()
-    real = pipeline.project_candidate
-    calls = itertools.count()
-
-    def held(*args, **kwargs):
-        if next(calls) == 0:
-            started.set()
-            assert release.wait(30)
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(pipeline, "project_candidate", held)
-    build = partial(build_candidates, live_cfg, "t-two-builders", n=4, seed=1)
-    with ThreadPoolExecutor(1) as pool:
-        first = pool.submit(build)
-        assert started.wait(30)
-        try:
-            with pytest.raises(JudgeError, match="another command is writing"):
-                build()
-        finally:
-            release.set()
-        built = first.result(60).items
-    assert built == len(RunStore(live_cfg, "t-two-builders").items()) > 0
-    with pytest.raises(JudgeError, match="already has items"):
-        build()
-
-
-def test_a_second_import_into_one_home_is_refused_at_once(live_cfg, sessions_dir):
+def test_concurrent_import_and_candidates_are_refused_at_once(live_cfg, sessions_dir):
+    """Concurrent import_sessions and build_candidates on the same target are refused at once."""
     with (
         sole_writer(imports_log(live_cfg)),
         pytest.raises(JudgeError, match="another command is writing"),
     ):
         import_sessions(live_cfg, sessions_dir)
     assert import_sessions(live_cfg, sessions_dir).errors == []
+
+    store = RunStore(live_cfg, "t-two-builders")
+    with (
+        sole_writer(store.items_path),
+        pytest.raises(JudgeError, match="another command is writing"),
+    ):
+        build_candidates(live_cfg, "t-two-builders", n=4, seed=1)
+    built = build_candidates(live_cfg, "t-two-builders", n=4, seed=1).items
+    assert built == len(store.items()) > 0
+    with pytest.raises(JudgeError, match="already has items"):
+        build_candidates(live_cfg, "t-two-builders", n=4, seed=1)
 
 
 def test_a_session_another_session_started_is_read_as_an_agents(live_cfg, live_client, tmp_path):
@@ -480,7 +497,7 @@ def test_a_session_the_hooks_captured_gets_its_callers_role_from_its_import(
 
 
 def test_a_server_started_before_the_summary_named_callers_is_refused_before_work(
-    tmp_path, monkeypatch, capsys, sessions_dir
+    tmp_path, capsys, sessions_dir
 ):
     from agent_memory import db
     from agent_memory.config import Config
@@ -488,11 +505,9 @@ def test_a_server_started_before_the_summary_named_callers_is_refused_before_wor
 
     cfg = Config(home=tmp_path / "older", port=free_port())
     earlier = [m for m in db.available_migrations() if m.version < SUMMARY_MIGRATION]
-    server = db.MemoryServer(cfg, export_interval_hours=0)
-    with monkeypatch.context() as patch:
-        patch.setattr(db, "available_migrations", lambda: earlier)
-        db.initialize_home(cfg)
-        server.start()
+    db.initialize_home(cfg, migrations=earlier)
+    server = db.MemoryServer(cfg, export_interval_hours=0, migrations=earlier)
+    server.start()
     store = RunStore(cfg, "older")
     store.create({"questions_version": "questions_v4", "frozen": {"synthetic": True}})
     live = ["judge", "live", "--run", "older", "--since", "2026-01-01"]
@@ -900,3 +915,367 @@ def test_fetch_turn_events_build_candidates_and_session_ids_since_multi_harness(
     items = RunStore(live_cfg, "multi-harness-run").items()
     by_agent = {(row["agent_id"], row["stratum"]) for row in items}
     assert by_agent == {("amp", "T2"), ("oh-my-pi", "T0")}
+
+
+def test_cli_import_candidates_live_drafter_purge_and_bad_since(
+    live_cfg, tmp_path, monkeypatch, capsys
+):
+    from tests.test_judge import lesson_reply
+
+    monkeypatch.delenv("AGENT_MEMORY_HOME", raising=False)
+    base = ["--home", str(live_cfg.home), "--port", str(live_cfg.port), "judge"]
+    cli_sessions = tmp_path / "cli-sessions"
+    project = cli_sessions / "-Users-tester-code-cli-demo"
+    project.mkdir(parents=True)
+    shutil.copy(FIXTURES / "droid_session_judge.jsonl", project / "cli-session-1.jsonl")
+
+    # Bad --since fails with Typer BadParameter (exit code 2).
+    code = main([*base, "import", "--sessions-dir", str(cli_sessions), "--since", "not-a-date"])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "is not an ISO date or datetime" in err
+
+    # Real `mem judge import` CLI.
+    assert main([*base, "import", "--sessions-dir", str(cli_sessions)]) == 0
+    out = capsys.readouterr().out
+    assert "files imported" in out
+    assert "rows inserted" in out
+
+    # Real `mem judge candidates` CLI.
+    assert main([*base, "candidates", "--run", "cli-e2e", "--n", "4", "--seed", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "items," in out
+    assert "session started by" in out
+    store = RunStore(live_cfg, "cli-e2e")
+    assert len(store.items()) == 4
+
+    # Real `mem judge live --drafter` CLI on a frozen run with a fresh session.
+    store.update_run(frozen={"frozen_at": "2026-01-01T00:00:00+00:00", "backends": {}})
+    now = datetime.now(UTC)
+    assert (
+        deliver(
+            live_cfg,
+            [
+                Record("factory-droid", "cli-live-1", "user_msg", now, "u1", content="Fix lock."),
+                Record(
+                    "factory-droid",
+                    "cli-live-1",
+                    "assistant_msg",
+                    now + timedelta(seconds=1),
+                    "a1",
+                    content="Stopped mem serve first.",
+                ),
+                Record(
+                    "factory-droid",
+                    "cli-live-1",
+                    "outcome",
+                    now + timedelta(seconds=2),
+                    "o1",
+                    content="completed",
+                ),
+            ],
+        ).written
+        is not None
+    )
+
+    def post_draft(url, body, **kwargs):
+        reply = json.dumps(lesson_reply("Stop mem serve before migrating.", cited=(1,)))
+        return {"model": body["model"], "message": {"content": reply}}, 10.0
+
+    monkeypatch.setattr(endpoints, "post_json", post_draft)
+    empty_dir = tmp_path / "empty-live"
+    empty_dir.mkdir()
+    code = main(
+        [
+            *base,
+            "live",
+            "--run",
+            "cli-e2e",
+            "--since",
+            (now - timedelta(minutes=5)).isoformat(),
+            "--sessions-dir",
+            str(empty_dir),
+            "--drafter",
+            "ollama:m",
+            "--backend",
+            "rules",
+            "--day",
+            "2026-12-25",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "live day 2026-12-25:" in out
+    day = store.live_day("2026-12-25")
+    assert f"drafted {len(day.items())}" in out
+    assert any(d["drafter"] == "ollama:m" for d in day.drafts())
+
+    # Real `mem judge purge` CLI removes projections from both main run and live days.
+    expected_removed = len(store.items()) + len(day.items())
+    assert main([*base, "purge", "--run", "cli-e2e"]) == 0
+    out = capsys.readouterr().out
+    assert f"removed {expected_removed} projection file(s)" in out
+    assert not store.projections_dir.exists()
+    assert not day.projections_dir.exists()
+
+
+def test_live_step_refuses_unfrozen_run_and_runs_drafters_when_frozen(
+    live_cfg, tmp_path, monkeypatch
+):
+    from tests.test_judge import lesson_reply
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    unfrozen = RunStore(live_cfg, "live-unfrozen")
+    unfrozen.create({"questions_version": "questions_v4"})
+    with pytest.raises(JudgeError, match="thresholds are not frozen"):
+        pipeline.live_step(
+            live_cfg,
+            "live-unfrozen",
+            sessions_dir=empty_dir,
+            since=datetime(2026, 1, 1, tzinfo=UTC),
+            backends=["rules"],
+            day="2026-12-26",
+        )
+
+    frozen = RunStore(live_cfg, "live-frozen-drafter")
+    frozen.create({"questions_version": "questions_v4", "frozen": {"synthetic": True}})
+    now = datetime.now(UTC)
+    assert (
+        deliver(
+            live_cfg,
+            [
+                Record(
+                    "factory-droid",
+                    "live-draft-s1",
+                    "user_msg",
+                    now,
+                    "u1",
+                    content="Run migration safely.",
+                ),
+                Record(
+                    "factory-droid",
+                    "live-draft-s1",
+                    "assistant_msg",
+                    now + timedelta(seconds=1),
+                    "a1",
+                    content="Done.",
+                ),
+                Record(
+                    "factory-droid",
+                    "live-draft-s1",
+                    "outcome",
+                    now + timedelta(seconds=2),
+                    "o1",
+                    content="completed",
+                ),
+            ],
+        ).written
+        is not None
+    )
+
+    def post_draft(url, body, **kwargs):
+        reply = json.dumps(lesson_reply("Check active server before migrate.", cited=(1,)))
+        return {"model": body["model"], "message": {"content": reply}}, 8.0
+
+    monkeypatch.setattr(endpoints, "post_json", post_draft)
+    summary = pipeline.live_step(
+        live_cfg,
+        "live-frozen-drafter",
+        sessions_dir=empty_dir,
+        since=now - timedelta(minutes=5),
+        backends=["rules"],
+        drafter_specs=["ollama:m"],
+        day="2026-12-26",
+    )
+    assert summary.drafted >= 1
+    assert summary.failed == 0
+    child = frozen.live_day("2026-12-26")
+    assert all(v["has_draft"] is True for v in child.verdicts("rules"))
+
+
+def test_import_sessions_filters_skips_invalid_and_enforces_limit(live_cfg, tmp_path):
+    with pytest.raises(JudgeError, match="is not a directory"):
+        import_sessions(live_cfg, tmp_path / "does-not-exist")
+
+    root = tmp_path / "batch-sessions"
+    proj_a = root / "-Users-tester-code-proj-a"
+    proj_b = root / "-Users-tester-code-proj-b"
+    proj_a.mkdir(parents=True)
+    proj_b.mkdir(parents=True)
+
+    def make_transcript(path, session_id: str, ts: str):
+        entries = [
+            {"type": "session_start", "id": session_id, "timestamp": ts},
+            said("u1", "user", "Run checks.", ts),
+            said("a1", "assistant", "Checks passed.", ts),
+            {
+                "type": "agent_turn_outcome",
+                "turnId": "u1",
+                "reason": "completed",
+                "resultKind": "text",
+            },
+        ]
+        write(path, entries)
+
+    old_file = proj_a / "old.jsonl"
+    new_file = proj_a / "new.jsonl"
+    other_file = proj_b / "other.jsonl"
+    empty_file = proj_a / "empty.jsonl"
+    unsupported_file = proj_a / "unsupported.jsonl"
+
+    make_transcript(old_file, "filter-old", "2024-01-01T10:00:00Z")
+    make_transcript(new_file, "filter-new", "2026-06-01T10:00:00Z")
+    make_transcript(other_file, "filter-other", "2026-06-01T10:00:00Z")
+    empty_file.write_text("", encoding="utf-8")
+    unsupported_file.write_text('{"type": "not_a_droid_transcript"}\n', encoding="utf-8")
+
+    old_ts = datetime(2024, 1, 2, tzinfo=UTC).timestamp()
+    new_ts = datetime(2026, 6, 2, tzinfo=UTC).timestamp()
+    os.utime(old_file, (old_ts, old_ts))
+    for path in (new_file, other_file, empty_file, unsupported_file):
+        os.utime(path, (new_ts, new_ts))
+
+    filtered = import_sessions(
+        live_cfg,
+        root,
+        project="-Users-tester-code-proj-a",
+        since=datetime(2025, 1, 1, tzinfo=UTC),
+    )
+    assert filtered.files == 1
+    assert filtered.skipped_files == 2  # empty + unsupported
+    assert filtered.errors == []
+
+    # Two valid unimported files remain (old_file and other_file); limit=1 stops after one.
+    capped = import_sessions(live_cfg, root, limit=1)
+    assert capped.files == 1
+    assert capped.errors == []
+
+
+def test_decide_spools_decision_events_and_warns_when_ledger_goes_down(tmp_path, monkeypatch):
+    from agent_memory.smoke import free_port
+
+    cfg = Config(home=tmp_path / "spool-exp", port=free_port())
+    initialize_home(cfg)
+    server = MemoryServer(cfg, export_interval_hours=0)
+    server.start()
+    try:
+        store = RunStore(cfg, "spool-run")
+        store.create({"questions_version": "questions_v4", "thresholds": {}})
+        item_id = "00000000-0000-0000-0000-000000000099"
+        store.write_projection(item_id, "PROJECTION 0 with SENTINEL_STATE_TEXT")
+        store.write_items(
+            [
+                {
+                    "item_id": item_id,
+                    "project": "p",
+                    "stratum": "T0",
+                    "flags": ["T0"],
+                    "facts": {"tool_count": 0},
+                    "turn_event_id": "t0",
+                    "projection_hash": "h0",
+                    "split": "calibration",
+                }
+            ]
+        )
+        defaults = {
+            "failed": "no",
+            "incomplete": "no",
+            "category": "none",
+            "generalizable": "1",
+            "enforced": "none",
+        }
+        stopped_server = False
+
+        def post_and_stop(url, body, **kwargs):
+            nonlocal stopped_server
+            if not stopped_server:
+                stopped_server = True
+                server.stop()
+            prompt = body["messages"][-1]["content"]
+            data = {
+                qid: {"answer": defaults.get(qid, "yes"), "probability": 0.9}
+                for qid in re.findall(r'- id "([^"]+)"', prompt)
+            }
+            return {"model": "m", "message": {"content": json.dumps(data)}}, 10.0
+
+        monkeypatch.setattr(endpoints, "post_json", post_and_stop)
+        warnings: list[str] = []
+        summary = decide_items(
+            cfg, "spool-run", ["llm:m"], store=store, record_events=True, warn=warnings.append
+        )
+        assert summary.written == {"llm:m": 1}
+        assert len(store.verdicts("llm:m")) == 1
+        assert any("ledger unavailable; 1 decision event(s) spooled" in w for w in warnings)
+        assert list(cfg.spool_dir.rglob("*.jsonl"))
+    finally:
+        server.stop()
+
+
+def test_blob_backed_user_message_is_completed_for_segmentation_and_projection(
+    live_cfg, live_client
+):
+    t0 = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    padding = "x" * 17_000
+    long_user_msg = (
+        f"<system-reminder>{padding}</system-reminder>\n"
+        "HUMAN_REQUEST_AFTER_4K_BLOB: fix the migration lock."
+    )
+    records = [
+        Record(
+            agent_id="factory-droid",
+            harness_session_id="blob-user-1",
+            kind="session_start",
+            ts=t0,
+            source_key="start",
+            role="harness",
+            session=SessionInfo(project="blob-demo"),
+        ),
+        Record(
+            agent_id="factory-droid",
+            harness_session_id="blob-user-1",
+            kind="user_msg",
+            ts=t0 + timedelta(seconds=1),
+            source_key="u1",
+            role="user",
+            content=long_user_msg,
+            session=SessionInfo(project="blob-demo"),
+        ),
+        Record(
+            agent_id="factory-droid",
+            harness_session_id="blob-user-1",
+            kind="assistant_msg",
+            ts=t0 + timedelta(seconds=2),
+            source_key="a1",
+            role="assistant",
+            content="Fixed the lock.",
+            session=SessionInfo(project="blob-demo"),
+        ),
+        Record(
+            agent_id="factory-droid",
+            harness_session_id="blob-user-1",
+            kind="outcome",
+            ts=t0 + timedelta(seconds=3),
+            source_key="o1",
+            role="harness",
+            content="completed",
+            session=SessionInfo(project="blob-demo"),
+        ),
+    ]
+    assert deliver(live_cfg, records).written is not None
+    sid = ids.session_id("factory-droid", "blob-user-1")
+    _, check_rows = live_client.query(
+        "SELECT truncated, blob_ref FROM events "
+        f"WHERE session_id = {sql_literal(sid)} AND kind = 'user_msg'"
+    )
+    [(truncated, blob_ref)] = check_rows
+    assert truncated is True
+    assert blob_ref
+
+    summary = build_candidates(live_cfg, "blob-complete", n=None, session_ids=[sid])
+    assert summary.harness_turns == 0
+    assert summary.items == 1
+    store = RunStore(live_cfg, "blob-complete")
+    (item,) = store.items()
+    projection = store.read_projection(item["item_id"])
+    assert "HUMAN_REQUEST_AFTER_4K_BLOB: fix the migration lock." in projection

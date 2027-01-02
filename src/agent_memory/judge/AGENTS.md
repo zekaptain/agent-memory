@@ -85,7 +85,8 @@ uv run mem --home "$HOME/.agent-memory-judge" --port 9495 judge status --run exp
   loop shows either's screens (`drive` in `judge/label_frontend.py`). It
   chooses the plain interface or the Go helper, stops the controller on
   an interrupt, and closes the helper. Do not write that loop a second
-  time; a test that replaces a frontend replaces it in `label_frontend`.
+  time; a test that replaces a frontend passes `open_go` (or `stdin`/`stdout`)
+  to `drive`.
 
 ## The Go labeling helper
 

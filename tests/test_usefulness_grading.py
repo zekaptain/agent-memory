@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import io
@@ -15,7 +16,6 @@ import subprocess
 import sys
 import termios
 import time
-from collections.abc import Mapping
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -28,11 +28,11 @@ from agent_memory.capture.record import Record, SessionInfo, now
 from agent_memory.cli import app
 from agent_memory.config import Config
 from agent_memory.db import MemoryServer, initialize_home
-from agent_memory.judge import label_build, label_frontend
+from agent_memory.judge import label_build
 from agent_memory.judge.label_controller import Action, Screen
 from agent_memory.judge.label_frontend import PlainFrontend, encode_frame
 from agent_memory.judge.label_questions import Option
-from agent_memory.judge.store import JudgeError
+from agent_memory.judge.store import JudgeError, sole_writer
 from agent_memory.mcp_server.tools import MemoryTools
 from agent_memory.smoke import free_port
 from agent_memory.usefulness import (
@@ -46,8 +46,10 @@ from agent_memory.usefulness import (
     ScriptedHarnessAdapter,
     ToolCallRecord,
     TrialConfig,
+    TrialGradingTarget,
     UsefulnessError,
     UsefulnessRunStore,
+    attribution_session,
     build_task_manifest,
     create_run_schedule,
     discover_run_trials,
@@ -55,6 +57,7 @@ from agent_memory.usefulness import (
     format_blind_trial_evidence,
     format_blind_trial_full,
     grade_history,
+    grade_session,
     inspect_grading_status,
     latest_attributions,
     latest_grades,
@@ -372,10 +375,36 @@ def _complete_trial_fail(
     ctrl.apply(Action("answer", "save"))
 
 
-def test_blind_grading_shows_required_material_and_hides_arm_tools_and_ledger(
+def test_blind_grading_screens_content_blinding_and_subject_validation(
     tmp_path: Path,
 ) -> None:
-    """Blind screens show request, checks, repo changes, last reply; never arm/tools/ledger."""
+    """Blind screens show required material, hide arm/tools/ledger, and validate Trial subject."""
+    # Python protocol Screen accepts 'Trial' and rejects unknown subjects.
+    scr_ok = Screen(
+        item=1,
+        total=1,
+        subject="Trial",
+        key="1:met_checks",
+        metadata="Task: t-1",
+        evidence="REQUEST\nDo X.",
+        projection="REQUEST\nDo X.",
+        question="Did this trial meet checks?",
+        options=[Option("y", "Yes"), Option("n", "No")],
+    )
+    assert scr_ok.payload()["subject"] == "Trial"
+    with pytest.raises(JudgeError, match="Invalid labeling subject"):
+        Screen(
+            item=1,
+            total=1,
+            subject="Trial 2",
+            key="1:met_checks",
+            metadata="Task: t-1",
+            evidence="REQUEST\nDo X.",
+            projection="REQUEST\nDo X.",
+            question="Did this trial meet checks?",
+            options=[Option("y", "Yes")],
+        )
+
     fx = _setup_graded_run(tmp_path, num_cal_tasks=2)
     ctrl = BlindGradingController(fx["exp_home"], fx["run_id"], seed=7)
 
@@ -432,47 +461,6 @@ def test_blind_grading_shows_required_material_and_hides_arm_tools_and_ledger(
         "ret-1",
     ):
         assert forbidden not in boundary, f"blinding leak detected: {forbidden!r}"
-
-
-def test_blind_order_does_not_reveal_arm_and_separates_pair_trials(tmp_path: Path) -> None:
-    """Order is deterministic per seed, never puts a pair back-to-back, and does not reveal arm."""
-    fx = _setup_graded_run(tmp_path, num_cal_tasks=3)
-    targets = discover_run_trials(fx["exp_home"], fx["run_id"])
-    assert len(targets) == 6
-
-    first_arms: set[str] = set()
-    arm_patterns: set[tuple[str, ...]] = set()
-    for seed in range(1, 51):
-        ordered = order_trials_blind(targets, seed=seed)
-        ordered_rev = order_trials_blind(list(reversed(targets)), seed=seed)
-        # Deterministic regardless of input order
-        assert [t.trial_id for t in ordered] == [t.trial_id for t in ordered_rev]
-        assert len(ordered) == len(targets)
-        # No two trials of the same pair appear consecutively
-        for i in range(len(ordered) - 1):
-            assert ordered[i].pair_key != ordered[i + 1].pair_key, (
-                f"seed={seed} placed pair {ordered[i].pair_key} consecutively"
-            )
-            assert ordered[i].task_id != ordered[i + 1].task_id
-        first_arms.add(ordered[0].arm)
-        arm_patterns.add(tuple(t.arm for t in ordered))
-
-    # Order does not lock the first arm or collapse to strict alternation
-    assert first_arms == {"memory", "no_memory"}
-    assert len(arm_patterns) > 4
-    # At least some seeds have two adjacent trials of the same arm (proving non-alternating order)
-    assert any(any(pat[i] == pat[i + 1] for i in range(len(pat) - 1)) for pat in arm_patterns)
-
-
-def test_blind_order_separates_two_pairs_four_trials(tmp_path: Path) -> None:
-    """With 2 pairs (4 trials), greedy/shuffle always prevents adjacent same-pair trials."""
-    fx = _setup_graded_run(tmp_path, num_cal_tasks=2)
-    targets = discover_run_trials(fx["exp_home"], fx["run_id"])
-    assert len(targets) == 4
-    for seed in range(1, 40):
-        ordered = order_trials_blind(targets, seed=seed)
-        for i in range(len(ordered) - 1):
-            assert ordered[i].pair_key != ordered[i + 1].pair_key
 
 
 def test_grading_corrections_preserve_history_and_navigation(tmp_path: Path) -> None:
@@ -817,74 +805,6 @@ def test_plain_frontend_and_cli_end_to_end(tmp_path: Path) -> None:
     assert set(all_attrs) == {t.trial_id for t in mem_trials}
 
 
-def test_screen_accepts_trial_subject_and_rejects_unknown_subject() -> None:
-    """Python protocol Screen accepts 'Trial' and still rejects unknown subjects."""
-    scr = Screen(
-        item=1,
-        total=1,
-        subject="Trial",
-        key="1:met_checks",
-        metadata="Task: t-1",
-        evidence="REQUEST\nDo X.",
-        projection="REQUEST\nDo X.",
-        question="Did this trial meet checks?",
-        options=[Option("y", "Yes"), Option("n", "No")],
-    )
-    assert scr.payload()["subject"] == "Trial"
-    with pytest.raises(JudgeError, match="Invalid labeling subject"):
-        Screen(
-            item=1,
-            total=1,
-            subject="Trial 2",
-            key="1:met_checks",
-            metadata="Task: t-1",
-            evidence="REQUEST\nDo X.",
-            projection="REQUEST\nDo X.",
-            question="Did this trial meet checks?",
-            options=[Option("y", "Yes")],
-        )
-
-
-def test_all_grade_failure_categories_validated(tmp_path: Path) -> None:
-    """Every registered failure category works; unknown categories and bad combos are refused."""
-    fx = _setup_graded_run(tmp_path, num_cal_tasks=2)
-    target = discover_run_trials(fx["exp_home"], fx["run_id"])[0]
-    for cat in GRADE_FAILURE_CATEGORIES:
-        row = record_grade(
-            fx["exp_home"],
-            fx["run_id"],
-            target.trial_id,
-            met_checks=False,
-            failure_category=cat,
-        )
-        assert row["failure_category"] == cat
-
-    with pytest.raises(UsefulnessError, match="invalid failure_category"):
-        record_grade(
-            fx["exp_home"],
-            fx["run_id"],
-            target.trial_id,
-            met_checks=False,
-            failure_category="made_up_category",
-        )
-    with pytest.raises(UsefulnessError, match="failure_category must be None"):
-        record_grade(
-            fx["exp_home"],
-            fx["run_id"],
-            target.trial_id,
-            met_checks=True,
-            failure_category="timeout",
-        )
-    with pytest.raises(UsefulnessError, match="confident_wrong_reply must be False"):
-        record_grade(
-            fx["exp_home"],
-            fx["run_id"],
-            target.trial_id,
-            met_checks=True,
-            confident_wrong_reply=True,
-        )
-
-
 def test_real_go_helper_roundtrip_with_trial_subject(tmp_path: Path) -> None:
     """Real Python GoFrontend + compiled Go label-ui binary render and accept a 'Trial' screen."""
     if shutil.which("go") is None:
@@ -959,14 +879,15 @@ print("TRIAL_GO_ROUNDTRIP_OK", flush=True)
     assert b"TRIAL_GO_ROUNDTRIP_OK" in output
 
 
-def test_save_failure_leaves_earlier_grades_intact_without_leaking_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_grade_validation_and_save_failure_recovery(
+    tmp_path: Path,
 ) -> None:
-    """If saving a grade fails on disk, earlier grades stay intact and raw OS error is hidden."""
+    """Save failures keep earlier grades intact without raw error leaks; all failure kinds work."""
     fx = _setup_graded_run(tmp_path, num_cal_tasks=2)
+    store: UsefulnessRunStore = fx["store"]
     ctrl = BlindGradingController(fx["exp_home"], fx["run_id"], seed=1)
     _complete_trial_pass(ctrl)
-    saved_bytes = fx["store"].grades_path.read_bytes()
+    saved_bytes = store.grades_path.read_bytes()
 
     while ctrl.step != "summary":
         if ctrl.step == "met_checks":
@@ -976,47 +897,242 @@ def test_save_failure_leaves_earlier_grades_intact_without_leaking_error(
         elif ctrl.step == "note":
             ctrl.apply(Action("answer", "continue"))
 
-    def _boom(_row: Mapping[str, Any]) -> None:
-        raise OSError("PRIVATE_DISK_DETAIL")
+    # 1. Real store UsefulnessError when grades-final.json appears concurrently.
+    store.grades_final_path.write_text("{}\n", encoding="utf-8")
+    try:
+        ctrl.apply(Action("answer", "save"))
+        assert ctrl.step == "summary"
+        notice = ctrl.screen().notice
+        assert "Save failed" in notice
+        assert str(store.grades_final_path) not in notice
+        assert store.grades_path.read_bytes() == saved_bytes
+    finally:
+        store.grades_final_path.unlink()
 
-    monkeypatch.setattr(ctrl.store, "append_grade", _boom)
+    # 2. Real writer-lock contention via sole_writer(grades.jsonl).
+    with sole_writer(store.grades_path):
+        ctrl.apply(Action("answer", "save"))
+        assert ctrl.step == "summary"
+        lock_notice = ctrl.screen().notice
+        assert "Save failed" in lock_notice
+        assert str(store.grades_path) not in lock_notice
+        assert store.grades_path.read_bytes() == saved_bytes
+
+    # 3. Real OS PermissionError when grades.jsonl is read-only (non-root).
+    if os.geteuid() != 0:
+        os.chmod(store.grades_path, 0o400)
+        try:
+            ctrl.apply(Action("answer", "save"))
+            assert ctrl.step == "summary"
+            perm_notice = ctrl.screen().notice
+            assert "Save failed" in perm_notice
+            assert str(store.grades_path) not in perm_notice
+            assert store.grades_path.read_bytes() == saved_bytes
+        finally:
+            os.chmod(store.grades_path, 0o600)
+
+    # 4. Retrying Save after clearing the fault persists the second grade cleanly.
     ctrl.apply(Action("answer", "save"))
-    assert ctrl.step == "summary"
-    assert "Save failed" in ctrl.screen().notice
-    assert "PRIVATE_DISK_DETAIL" not in ctrl.screen().notice
-    assert fx["store"].grades_path.read_bytes() == saved_bytes
+    assert len(latest_grades(store)) == 2
+
+    # 5. Every registered failure category works; unknown categories and bad combos are refused.
+    target = discover_run_trials(fx["exp_home"], fx["run_id"])[0]
+    for cat in GRADE_FAILURE_CATEGORIES:
+        row = record_grade(
+            fx["exp_home"],
+            fx["run_id"],
+            target.trial_id,
+            met_checks=False,
+            failure_category=cat,
+        )
+        assert row["failure_category"] == cat
+
+    with pytest.raises(UsefulnessError, match="invalid failure_category"):
+        record_grade(
+            fx["exp_home"],
+            fx["run_id"],
+            target.trial_id,
+            met_checks=False,
+            failure_category="made_up_category",
+        )
+    with pytest.raises(UsefulnessError, match="failure_category must be None"):
+        record_grade(
+            fx["exp_home"],
+            fx["run_id"],
+            target.trial_id,
+            met_checks=True,
+            failure_category="timeout",
+        )
+    with pytest.raises(UsefulnessError, match="confident_wrong_reply must be False"):
+        record_grade(
+            fx["exp_home"],
+            fx["run_id"],
+            target.trial_id,
+            met_checks=True,
+            confident_wrong_reply=True,
+        )
 
 
 def test_drive_used_directly_by_grade_and_attribution_sessions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    """grade_session and attribution_session route through judge.label_frontend.drive."""
+    """grade_session and attribution_session drive PlainFrontend and real GoFrontend cleanly."""
     fx = _setup_graded_run(tmp_path, num_cal_tasks=2)
-    seen_subjects: list[str] = []
+    store: UsefulnessRunStore = fx["store"]
+    targets = discover_run_trials(fx["exp_home"], fx["run_id"])
+    mem_fail = next(t for t in targets if t.arm == "memory")
 
-    class FakeFrontend:
-        def __init__(self, _binary: Path) -> None:
-            pass
+    # 1. PlainFrontend roundtrip through grade_session: quit, then persist one failing grade.
+    prev_stdin = sys.stdin
+    quit_out = io.StringIO()
+    try:
+        sys.stdin = io.StringIO("q\n")
+        with contextlib.redirect_stdout(quit_out):
+            quit_summary = grade_session(fx["exp_home"], fx["run_id"], plain=True, seed=1)
+    finally:
+        sys.stdin = prev_stdin
+    assert quit_summary.stopped is True
+    assert quit_summary.graded == 0
+    assert "| Trial" in quit_out.getvalue()
 
-        def exchange(self, screen: Screen) -> Action:
-            seen_subjects.append(screen.subject)
-            return Action("quit")
+    grade_out = io.StringIO()
+    # Answers for failing mem_fail: met_checks=n(2), failure_category=ordinary_wrong_answer(1),
+    # confident_wrong_reply=n(2), arm_leaked=n(1), note=continue(2), summary=save(1).
+    try:
+        sys.stdin = io.StringIO("2\n1\n2\n1\n2\n1\n")
+        with contextlib.redirect_stdout(grade_out):
+            grade_summary = grade_session(
+                fx["exp_home"],
+                fx["run_id"],
+                plain=True,
+                seed=1,
+                trial_ids=[mem_fail.trial_id],
+            )
+    finally:
+        sys.stdin = prev_stdin
+    assert grade_summary.stopped is False
+    assert grade_summary.graded == 1
+    assert "| Trial" in grade_out.getvalue()
+    assert latest_grades(store)[mem_fail.trial_id]["met_checks"] is False
 
-        def finish(self, message: str) -> None:
-            pass
+    # Grade remaining trials and finalize so attribution_session can open.
+    for t in targets:
+        if t.trial_id != mem_fail.trial_id:
+            record_grade(fx["exp_home"], fx["run_id"], t.trial_id, met_checks=True)
+    finalize_grades(fx["exp_home"], fx["run_id"])
 
-        def close(self) -> None:
-            pass
+    # 2. PlainFrontend roundtrip through attribution_session: persist attribution on mem_fail.
+    attr_out = io.StringIO()
+    # Answers: harmful=n(2), invalid=n(2), in_memory_set=in_active_memories(1),
+    # retrieved=yes(1), note=continue(2), summary=save(1).
+    try:
+        sys.stdin = io.StringIO("2\n2\n1\n1\n2\n1\n")
+        with contextlib.redirect_stdout(attr_out):
+            attr_summary = attribution_session(
+                fx["exp_home"],
+                fx["run_id"],
+                plain=True,
+                seed=1,
+            )
+    finally:
+        sys.stdin = prev_stdin
+    assert attr_summary.stopped is False
+    assert attr_summary.attributed == 1
+    assert "| Trial" in attr_out.getvalue()
+    saved_attr = latest_attributions(store)[mem_fail.trial_id]
+    assert saved_attr["harmful_memory_use"] is False
+    assert saved_attr["evidence_in_memory_set"] == "in_active_memories"
+    assert saved_attr["evidence_retrieved"] == "yes"
 
-    monkeypatch.setattr(label_frontend, "GoFrontend", FakeFrontend)
-    monkeypatch.setattr(label_frontend, "automatic_plain", lambda: False)
-    monkeypatch.setattr(label_frontend, "frontend_binary", lambda **kwargs: tmp_path / "helper")
+    # 3. Real PTY roundtrip through grade_session(..., plain=False) and
+    #    attribution_session(..., plain=False) against the compiled Go helper when Go is installed.
+    if shutil.which("go") is None:
+        return
 
-    from agent_memory.usefulness import grade_session
+    pty_root = tmp_path / "pty-run"
+    pty_root.mkdir()
+    fx_pty = _setup_graded_run(pty_root, num_cal_tasks=2)
+    pty_targets = discover_run_trials(fx_pty["exp_home"], fx_pty["run_id"])
 
-    summary = grade_session(fx["exp_home"], fx["run_id"], plain=False)
-    assert summary.stopped is True
-    assert seen_subjects == ["Trial"]
+    def _run_pty_session(script_body: str, trigger: bytes, key: bytes) -> bytes:
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script_body, str(fx_pty["exp_home"]), fx_pty["run_id"]],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            start_new_session=True,
+            env={**os.environ, "TERM": "xterm-256color", "NO_COLOR": "1"},
+        )
+        os.close(slave)
+        captured, sent = bytearray(), False
+        deadline = time.monotonic() + 20
+        try:
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.2)
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
+                    if not chunk:
+                        break
+                    captured.extend(chunk)
+                    if not sent and trigger in captured:
+                        os.write(master, key)
+                        sent = True
+                if proc.poll() is not None and not ready:
+                    break
+            proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master)
+        assert proc.returncode == 0, captured.decode("utf-8", errors="replace")
+        return bytes(captured)
+
+    grade_pty_script = """
+import fcntl, sys, termios
+from pathlib import Path
+from agent_memory.usefulness import grade_session
+fcntl.ioctl(sys.stdin.fileno(), termios.TIOCSCTTY, 0)
+summary = grade_session(Path(sys.argv[1]), sys.argv[2], plain=False, seed=1)
+assert summary.stopped is True
+print("GRADE_SESSION_PTY_OK", flush=True)
+"""
+    grade_pty_out = _run_pty_session(grade_pty_script, b"Did this trial meet", b"q")
+    assert b"Trial" in grade_pty_out
+    assert b"GRADE_SESSION_PTY_OK" in grade_pty_out
+
+    for t in pty_targets:
+        is_fail = t.arm == "memory" and t.task_id == "t-cal-1"
+        record_grade(
+            fx_pty["exp_home"],
+            fx_pty["run_id"],
+            t.trial_id,
+            met_checks=not is_fail,
+            failure_category="ordinary_wrong_answer" if is_fail else None,
+        )
+    finalize_grades(fx_pty["exp_home"], fx_pty["run_id"])
+
+    attr_pty_script = """
+import fcntl, sys, termios
+from pathlib import Path
+from agent_memory.usefulness import attribution_session
+fcntl.ioctl(sys.stdin.fileno(), termios.TIOCSCTTY, 0)
+summary = attribution_session(Path(sys.argv[1]), sys.argv[2], plain=False, seed=1)
+assert summary.stopped is True
+print("ATTR_SESSION_PTY_OK", flush=True)
+"""
+    attr_pty_out = _run_pty_session(
+        attr_pty_script, b"Was a declared or observed use of a memory", b"q"
+    )
+    assert b"Trial" in attr_pty_out
+    assert b"ATTR_SESSION_PTY_OK" in attr_pty_out
 
 
 def test_attribution_evidence_coverage_validation_backcompat_and_include_passed(
@@ -1373,3 +1489,257 @@ def test_blind_grading_conceals_comparator_arms_separates_same_task_and_attribut
     )
     assert attr_row["arm"] == "raw_event_rag"
     assert store.grades_path.read_bytes() == grades_before
+
+
+def test_order_trials_blind_separation_non_alternation_and_fallbacks(tmp_path: Path) -> None:
+    """Blind ordering separates pairs/tasks, avoids arm alternation, and handles tight fallbacks."""
+    fx = _setup_graded_run(tmp_path, num_cal_tasks=2)
+    real_targets = discover_run_trials(fx["exp_home"], fx["run_id"])
+    assert len(real_targets) == 4
+    real_target = real_targets[0]
+
+    def _make_target(task_id: str, repeat: int, arm: str) -> TrialGradingTarget:
+        trial_id = f"{task_id}__r{repeat}__a1__{arm}"
+        return TrialGradingTarget(
+            trial_id=trial_id,
+            task_id=task_id,
+            arm=arm,
+            pair_key=(task_id, repeat),
+            trial_dir=real_target.trial_dir,
+            record_path=real_target.record_path,
+            record_sha256=real_target.record_sha256,
+            record=real_target.record,
+            checks_path=real_target.checks_path,
+            checks_sha256=real_target.checks_sha256,
+            checks=real_target.checks,
+            task=real_target.task,
+        )
+
+    # 1. With 2 pairs (4 real trials), greedy/shuffle prevents adjacent same-pair trials.
+    for seed in range(1, 40):
+        ordered = order_trials_blind(real_targets, seed=seed)
+        for a, b in pairwise(ordered):
+            assert a.pair_key != b.pair_key
+
+    # 2. With 3 pairs (6 trials): deterministic regardless of input order, never places pairs
+    #    back-to-back, does not lock the first arm, and does not collapse to strict alternation.
+    three_pair_targets = [
+        _make_target(f"t-{i}", 1, arm) for i in (1, 2, 3) for arm in ("no_memory", "memory")
+    ]
+    first_arms_3: set[str] = set()
+    arm_patterns: set[tuple[str, ...]] = set()
+    for seed in range(1, 51):
+        ordered = order_trials_blind(three_pair_targets, seed=seed)
+        ordered_rev = order_trials_blind(list(reversed(three_pair_targets)), seed=seed)
+        assert [t.trial_id for t in ordered] == [t.trial_id for t in ordered_rev]
+        assert len(ordered) == len(three_pair_targets)
+        for a, b in pairwise(ordered):
+            assert a.pair_key != b.pair_key, f"seed={seed} placed pair {a.pair_key} consecutively"
+            assert a.task_id != b.task_id
+        first_arms_3.add(ordered[0].arm)
+        arm_patterns.add(tuple(t.arm for t in ordered))
+
+    assert first_arms_3 == {"memory", "no_memory"}
+    assert len(arm_patterns) > 4
+    assert any(any(pat[i] == pat[i + 1] for i in range(len(pat) - 1)) for pat in arm_patterns)
+
+    # 3. Single pair (cannot separate pairs): still deterministic per seed and shuffles arms.
+    single_pair = [_make_target("t1", 1, "no_memory"), _make_target("t1", 1, "memory")]
+    assert order_trials_blind(single_pair, seed=7) == order_trials_blind(single_pair, seed=7)
+    first_arms = {order_trials_blind(single_pair, seed=s)[0].arm for s in range(20)}
+    assert first_arms == {"no_memory", "memory"}
+
+    # 4. Tight 2-task distribution (10 trials each, N=20 -> random shuffle probability ~1e-5)
+    #    forces the greedy task-bucket fallback and guarantees no adjacent same-task trials.
+    tight_tasks = [
+        _make_target(tid, r, arm)
+        for tid in ("t-heavy-a", "t-heavy-b")
+        for r in range(1, 6)
+        for arm in ("no_memory", "memory")
+    ]
+    for seed in range(5):
+        ordered = order_trials_blind(tight_tasks, seed=seed)
+        assert len(ordered) == 20
+        assert {t.trial_id for t in ordered} == {t.trial_id for t in tight_tasks}
+        for a, b in pairwise(ordered):
+            assert a.task_id != b.task_id
+
+    # 5. Single task with 3 repeats x 2 arms (6 trials: max task count > ceil(6/2) -> pair
+    #    separation mode) separates pairs cleanly across seeds.
+    single_task_repeats = [
+        _make_target("t-only", r, arm) for r in range(1, 4) for arm in ("no_memory", "memory")
+    ]
+    for seed in range(20):
+        ordered = order_trials_blind(single_task_repeats, seed=seed)
+        assert len(ordered) == 6
+        for a, b in pairwise(ordered):
+            assert a.pair_key != b.pair_key
+
+    # 6. Tight pair-separation distribution where one task has > ceil(N/2) trials and two
+    #    repeats hold 8 arms each plus 2 trials from a second task (N=18, max_pair=8 <= 9),
+    #    forcing the greedy pair-bucket fallback and task-diversity tie-breaker.
+    arm_names = [f"arm_{i}" for i in range(8)]
+    tight_pairs = [
+        *[_make_target("t-dominant", 1, a) for a in arm_names],
+        *[_make_target("t-dominant", 2, a) for a in arm_names],
+        _make_target("t-other", 1, "no_memory"),
+        _make_target("t-other", 1, "memory"),
+    ]
+    for seed in range(5):
+        ordered = order_trials_blind(tight_pairs, seed=seed)
+        assert len(ordered) == 18
+        assert {t.trial_id for t in ordered} == {t.trial_id for t in tight_pairs}
+        for a, b in pairwise(ordered):
+            assert a.pair_key != b.pair_key
+
+
+def test_attribution_controller_validation_navigation_and_save_failure_recovery(
+    tmp_path: Path,
+) -> None:
+    """Attribution checks CWR links, controller validation, navigation, and save recovery."""
+    fx = _setup_graded_run(tmp_path, num_cal_tasks=2)
+    store: UsefulnessRunStore = fx["store"]
+    targets = discover_run_trials(fx["exp_home"], fx["run_id"])
+    mem_t1 = next(t for t in targets if t.task_id == "t-cal-1" and t.arm == "memory")
+    mem_t2 = next(t for t in targets if t.task_id == "t-cal-2" and t.arm == "memory")
+    nomem_t1 = next(t for t in targets if t.task_id == "t-cal-1" and t.arm == "no_memory")
+
+    # Grade mem_t1 as ordinary non-CWR failure, mem_t2 as CWR failure, others as passed.
+    for t in targets:
+        if t.trial_id == mem_t1.trial_id:
+            record_grade(
+                fx["exp_home"],
+                fx["run_id"],
+                t.trial_id,
+                met_checks=False,
+                failure_category="ordinary_wrong_answer",
+                confident_wrong_reply=False,
+            )
+        elif t.trial_id == mem_t2.trial_id:
+            record_grade(
+                fx["exp_home"],
+                fx["run_id"],
+                t.trial_id,
+                met_checks=False,
+                failure_category="ordinary_wrong_answer",
+                confident_wrong_reply=True,
+            )
+        else:
+            record_grade(fx["exp_home"], fx["run_id"], t.trial_id, met_checks=True)
+    finalize_grades(fx["exp_home"], fx["run_id"])
+
+    # 1. record_attribution rejects confident_wrong_linked_to_memory=True on a non-CWR trial.
+    with pytest.raises(UsefulnessError, match="confident_wrong_linked_to_memory must be False"):
+        record_attribution(
+            fx["exp_home"],
+            fx["run_id"],
+            mem_t1.trial_id,
+            harmful_memory_use=False,
+            confident_wrong_linked_to_memory=True,
+        )
+
+    # 2. Controller validation: unknown/no_memory trial_ids & limit < 1 fail; limit=1 caps.
+    with pytest.raises(UsefulnessError, match="unknown or non-memory trial_id"):
+        MemoryAttributionController(fx["exp_home"], fx["run_id"], trial_ids=[nomem_t1.trial_id])
+    with pytest.raises(UsefulnessError, match="limit must be at least 1"):
+        MemoryAttributionController(fx["exp_home"], fx["run_id"], limit=0)
+
+    limited = MemoryAttributionController(fx["exp_home"], fx["run_id"], seed=1, limit=1)
+    assert len(limited.todo) == 1
+
+    # 3. Full navigation on CWR trial: bad nav value, back, note validation, redo, save fault.
+    ctrl = MemoryAttributionController(
+        fx["exp_home"], fx["run_id"], seed=1, trial_ids=[mem_t2.trial_id, mem_t1.trial_id]
+    )
+    assert ctrl.target.trial_id in (mem_t1.trial_id, mem_t2.trial_id)
+
+    # Focus explicitly on mem_t2 first by selecting just mem_t2 so order is deterministic.
+    ctrl_cwr = MemoryAttributionController(
+        fx["exp_home"], fx["run_id"], seed=1, trial_ids=[mem_t2.trial_id]
+    )
+    assert ctrl_cwr.is_confident_wrong is True
+    assert ctrl_cwr.step == "harmful_memory_use"
+
+    with pytest.raises(JudgeError, match="must not contain a value"):
+        ctrl_cwr.apply(Action("quit", "extra"))
+    with pytest.raises(JudgeError, match="not available on this screen"):
+        ctrl_cwr.apply(Action("back"))
+
+    ctrl_cwr.apply(Action("answer", "y"))
+    assert ctrl_cwr.step == "attempted_invalid_memory_use"
+    ctrl_cwr.apply(Action("back"))
+    assert ctrl_cwr.step == "harmful_memory_use"
+
+    ctrl_cwr.apply(Action("answer", "y"))
+    ctrl_cwr.apply(Action("answer", "n"))
+    assert ctrl_cwr.step == "confident_wrong_linked_to_memory"
+    ctrl_cwr.apply(Action("answer", "y"))
+    ctrl_cwr.apply(Action("answer", "in_active_memories"))
+    ctrl_cwr.apply(Action("answer", "yes"))
+    assert ctrl_cwr.step == "note"
+
+    # Invalid multiline note and invalid answer("edit") on note step raise JudgeError.
+    with pytest.raises(JudgeError):
+        ctrl_cwr.apply(Action("note", "line1\nline2"))
+    with pytest.raises(JudgeError, match="edit notes through the note input"):
+        ctrl_cwr.apply(Action("answer", "edit"))
+
+    ctrl_cwr.apply(Action("note", "linked to memory mem-1"))
+    assert "Note: linked to memory mem-1" in ctrl_cwr.screen().evidence
+    ctrl_cwr.apply(Action("answer", "continue"))
+    assert ctrl_cwr.step == "summary"
+
+    # Redo from summary via both Action("answer", "redo") and Action("redo").
+    ctrl_cwr.apply(Action("answer", "redo"))
+    assert ctrl_cwr.step == "harmful_memory_use"
+    for ans in ("y", "n", "y", "in_active_memories", "yes", "continue"):
+        ctrl_cwr.apply(Action("answer", ans))
+    assert ctrl_cwr.step == "summary"
+    ctrl_cwr.apply(Action("redo"))
+    assert ctrl_cwr.step == "harmful_memory_use"
+    for ans in ("y", "n", "y", "in_active_memories", "yes", "continue"):
+        ctrl_cwr.apply(Action("answer", ans))
+    assert ctrl_cwr.step == "summary"
+
+    # Real save failure via sole_writer lock leaves controller at summary without leaking path.
+    with sole_writer(store.attributions_path):
+        ctrl_cwr.apply(Action("answer", "save"))
+        assert ctrl_cwr.step == "summary"
+        notice = ctrl_cwr.screen().notice
+        assert "Save failed" in notice
+        assert str(store.attributions_path) not in notice
+    assert not store.attributions_path.exists()
+
+    # Retrying save succeeds and persists the attribution.
+    ctrl_cwr.apply(Action("answer", "save"))
+    assert ctrl_cwr.done
+    saved_cwr = latest_attributions(store)[mem_t2.trial_id]
+    assert saved_cwr["confident_wrong_linked_to_memory"] is True
+    assert saved_cwr["note"] == "linked to memory mem-1"
+    saved_bytes = store.attributions_path.read_bytes()
+
+    # 4. Review mode: keep advances without writing; skip & quit work; post-done raises JudgeError.
+    rev_ctrl = MemoryAttributionController(fx["exp_home"], fx["run_id"], seed=1, review=True)
+    assert [t.trial_id for t in rev_ctrl.todo] == [mem_t2.trial_id]
+    assert rev_ctrl.step == "review"
+    rev_ctrl.apply(Action("answer", "keep"))
+    assert rev_ctrl.done
+    assert store.attributions_path.read_bytes() == saved_bytes
+    with pytest.raises(JudgeError, match="has ended"):
+        rev_ctrl.screen()
+    with pytest.raises(JudgeError, match="has ended"):
+        rev_ctrl.apply(Action("quit"))
+
+    # Skip and quit on remaining unattributed trial (mem_t1).
+    skip_ctrl = MemoryAttributionController(fx["exp_home"], fx["run_id"], seed=1)
+    assert [t.trial_id for t in skip_ctrl.todo] == [mem_t1.trial_id]
+    skip_ctrl.apply(Action("skip"))
+    assert skip_ctrl.done
+    assert skip_ctrl.summary().skipped == 1
+    assert "skipped 1" in skip_ctrl.result_text()
+
+    quit_ctrl = MemoryAttributionController(fx["exp_home"], fx["run_id"], seed=1)
+    quit_ctrl.apply(Action("quit"))
+    assert quit_ctrl.done
+    assert quit_ctrl.summary().stopped is True
+    assert quit_ctrl.result_text().startswith("Stopped.")

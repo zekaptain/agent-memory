@@ -117,9 +117,11 @@ def test_store_refuses_default_home_and_enforces_write_once_and_append_only(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("omit_key", "expected_name"),
-    [
+def test_load_task_refuses_missing_parts_files_and_invalid_fields(tmp_path: Path) -> None:
+    tasks_dir = tmp_path / "tasks"
+
+    # Missing required metadata part is refused and named.
+    for omit_key, expected_name in (
         ("repository", "repository"),
         ("commit", "commit"),
         ("project", "project"),
@@ -127,20 +129,10 @@ def test_store_refuses_default_home_and_enforces_write_once_and_append_only(
         ("task_family", "task_family"),
         ("strata", "strata"),
         ("checks", "checks"),
-    ],
-)
-def test_load_task_refuses_missing_metadata_part_and_names_it(
-    tmp_path: Path,
-    omit_key: str,
-    expected_name: str,
-) -> None:
-    task_dir = _write_task(tmp_path / "tasks", "t1", omit_meta_keys=(omit_key,))
-    with pytest.raises(UsefulnessError, match=expected_name):
-        load_task(task_dir)
-
-
-def test_load_task_refuses_missing_files_and_invalid_fields(tmp_path: Path) -> None:
-    tasks_dir = tmp_path / "tasks"
+    ):
+        task_dir = _write_task(tasks_dir, f"missing-{omit_key}", omit_meta_keys=(omit_key,))
+        with pytest.raises(UsefulnessError, match=expected_name):
+            load_task(task_dir)
 
     # Missing task.json.
     bare = tasks_dir / "no-meta"
@@ -204,7 +196,7 @@ def test_load_task_refuses_missing_files_and_invalid_fields(tmp_path: Path) -> N
 # ---------------------------------------------------------------------------
 
 
-def test_split_puts_calibration_before_held_out_and_keeps_families_disjoint(
+def test_split_chronological_family_disjoint_and_refusals(
     tmp_path: Path,
 ) -> None:
     tasks_dir = tmp_path / "tasks"
@@ -235,10 +227,6 @@ def test_split_puts_calibration_before_held_out_and_keeps_families_disjoint(
 
     with pytest.raises(UsefulnessError, match="straddles"):
         split_tasks([t1, t2, t3, t4, t5, t6], split_after="2026-11-02T12:00:00Z")
-
-
-def test_split_refuses_unsplittable_task_sets_and_bad_explicit_splits(tmp_path: Path) -> None:
-    tasks_dir = tmp_path / "tasks"
 
     # 1. Only one family -> cannot split.
     one_fam = [
@@ -472,3 +460,95 @@ def test_hidden_tests_absent_during_work_and_installed_afterwards(tmp_path: Path
     )
     with pytest.raises(UsefulnessError, match="changed on disk"):
         install_hidden_tests(task, clone2)
+
+
+def test_tasks_reject_symlinks_escapes_and_excluded_manifest_verification(tmp_path: Path) -> None:
+    """Symlinks in hidden_tests or clone target paths and excluded manifest tasks are refused."""
+    import os
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret_file = outside / "secret.py"
+    secret_file.write_text("SECRET = 1\n", encoding="utf-8")
+
+    # 1. Symlinked hidden_tests directory itself is rejected by load_task.
+    t_link_root = _write_task(tmp_path / "tasks1", "task-link-root")
+    os.symlink(outside, t_link_root / "hidden_tests")
+    with pytest.raises(UsefulnessError, match="symlinks are not allowed for hidden_tests"):
+        load_task(t_link_root)
+
+    # 2. Regular file named hidden_tests (not a directory) is rejected.
+    t_file_root = _write_task(tmp_path / "tasks2", "task-file-root")
+    (t_file_root / "hidden_tests").write_text("not a dir", encoding="utf-8")
+    with pytest.raises(UsefulnessError, match="hidden_tests must be a real directory"):
+        load_task(t_file_root)
+
+    # 3. Symlinked subdirectory inside hidden_tests is rejected.
+    t_link_sub = _write_task(tmp_path / "tasks3", "task-link-sub")
+    (t_link_sub / "hidden_tests").mkdir()
+    os.symlink(outside, t_link_sub / "hidden_tests" / "linked_dir")
+    with pytest.raises(UsefulnessError, match="symlinks are not allowed in hidden_tests"):
+        load_task(t_link_sub)
+
+    # 4. Symlinked file inside hidden_tests is rejected.
+    t_link_file = _write_task(tmp_path / "tasks4", "task-link-file")
+    (t_link_file / "hidden_tests").mkdir()
+    os.symlink(secret_file, t_link_file / "hidden_tests" / "test_sym.py")
+    with pytest.raises(UsefulnessError, match="symlinks are not allowed in hidden_tests"):
+        load_task(t_link_file)
+
+    # 5. Symlink planted inside clone_dir at a hidden-test target prefix is refused without writing.
+    t_valid = _write_task(
+        tmp_path / "tasks5",
+        "task-clone-sym",
+        hidden_tests={"tests/hidden/test_secret.py": "def test_s(): assert True\n"},
+    )
+    spec = load_task(t_valid)
+    escape_dir = tmp_path / "escape-target"
+    escape_dir.mkdir()
+    clone_dir = tmp_path / "clone-sym"
+    clone_dir.mkdir()
+    os.symlink(escape_dir, clone_dir / "tests")
+    with pytest.raises(UsefulnessError, match="clone contains a symlink at hidden test path"):
+        assert_hidden_tests_absent(spec, clone_dir)
+    with pytest.raises(UsefulnessError, match="clone contains a symlink at hidden test path"):
+        install_hidden_tests(spec, clone_dir)
+    assert list(escape_dir.iterdir()) == []
+
+    # 6. Post-load replacement of hidden test file with symlink is rejected by install_hidden_tests.
+    clean_clone = tmp_path / "clone-clean"
+    clean_clone.mkdir()
+    hidden_src = t_valid / "hidden_tests" / "tests" / "hidden" / "test_secret.py"
+    hidden_src.unlink()
+    os.symlink(secret_file, hidden_src)
+    with pytest.raises(UsefulnessError, match="hidden test missing or not a file"):
+        install_hidden_tests(spec, clean_clone)
+
+    # 7. verify_task_against_manifest rejects a task listed in manifest["excluded"].
+    tasks_excl = tmp_path / "tasks-excl"
+    _write_task(
+        tasks_excl,
+        "task-cal-ok",
+        task_family="fam-a",
+        work_done_at="2026-11-05T10:00:00Z",
+    )
+    _write_task(
+        tasks_excl,
+        "task-held-ok",
+        task_family="fam-b",
+        work_done_at="2026-11-20T10:00:00Z",
+    )
+    excl_dir = _write_task(
+        tasks_excl,
+        "task-excluded-one",
+        task_family="fam-c",
+        work_done_at="2026-11-21T10:00:00Z",
+    )
+    manifest = build_task_manifest(
+        tasks_excl,
+        split_after="2026-11-15T00:00:00Z",
+        excluded={"task-excluded-one": "flaky_check"},
+    )
+    excl_spec = load_task(excl_dir)
+    with pytest.raises(UsefulnessError, match="is excluded by the task manifest"):
+        verify_task_against_manifest(excl_spec, manifest)

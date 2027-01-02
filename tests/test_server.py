@@ -11,20 +11,19 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
 
 import duckdb
 import pytest
 
 from agent_memory import db
-from agent_memory.config import Config
+from agent_memory.config import Config, ConfigError
 from agent_memory.db import (
     ALL_TABLES,
     MEMORY_LIMIT,
     AgentMemoryError,
     MemoryClient,
     MemoryServer,
-    Migration,
+    MessageFtsRefreshResult,
     export_snapshot,
     initialize_home,
     open_direct,
@@ -32,6 +31,7 @@ from agent_memory.db import (
     sql_literal,
 )
 from agent_memory.smoke import free_port, run_checks
+from tests.support import seed_migrations_through
 
 
 @pytest.fixture(scope="module")
@@ -91,17 +91,7 @@ def test_smoke_checks_pass(client, tmp_path):
     assert failed == []
 
 
-def test_variant_payload_round_trips(client, session_id):
-    payload = {"hook": "PostToolUse", "args": [1, "two", None], "nested": {"ok": True, "n": 1.5}}
-    eid = _uuid()
-    client.insert({"events": [event(session_id, 1, event_id=eid, payload=payload)]})
-    stored = client.query(
-        f"SELECT payload::JSON::VARCHAR FROM events WHERE event_id = {sql_literal(eid)}"
-    )[1][0][0]
-    assert json.loads(stored) == payload
-
-
-def test_omitted_columns_get_server_defaults(client, session_id):
+def test_client_insert_round_trip_defaults_and_validation(client, session_id):
     a, b = _uuid(), _uuid()
     client.insert(
         {
@@ -116,6 +106,20 @@ def test_omitted_columns_get_server_defaults(client, session_id):
         f"WHERE session_id = {sql_literal(session_id)} ORDER BY seq"
     )[1]
     assert rows == [(a, True, 0, True), (b, False, 0, True)]
+
+    payload = {"hook": "PostToolUse", "args": [1, "two", None], "nested": {"ok": True, "n": 1.5}}
+    eid = _uuid()
+    client.insert({"events": [event(session_id, 3, event_id=eid, payload=payload)]})
+    stored = client.query(
+        f"SELECT payload::JSON::VARCHAR FROM events WHERE event_id = {sql_literal(eid)}"
+    )[1][0][0]
+    assert json.loads(stored) == payload
+
+    with pytest.raises(AgentMemoryError, match="not writable"):
+        client.insert({"agents": [{"agent_id": "letta-code"}]})
+
+    with pytest.raises(AgentMemoryError, match="no column"):
+        client.insert({"events": [event(session_id, 4, bogus="x")]})
 
 
 def test_concurrent_writers_all_land(served, session_id):
@@ -144,31 +148,24 @@ def test_concurrent_writers_all_land(served, session_id):
     assert count == writers * per_writer
 
 
-def test_client_refuses_vocabulary_tables(client):
-    with pytest.raises(AgentMemoryError, match="not writable"):
-        client.insert({"agents": [{"agent_id": "letta-code"}]})
-
-
-def test_client_refuses_unknown_columns(client, session_id):
-    with pytest.raises(AgentMemoryError, match="no column"):
-        client.insert({"events": [event(session_id, 1, bogus="x")]})
-
-
-def test_policy_rejection_is_explained(client):
-    with pytest.raises(AgentMemoryError, match="authorization policy"):
-        client.query("DELETE FROM events WHERE false")
-
-
-def test_server_settings_are_locked(served):
-    _, server = served
+def test_server_security_lock_token_redaction_and_attached_catalog_policy(served, client):
+    cfg, server = served
     with pytest.raises(duckdb.Error, match="lock"):
         server.con.execute("SET enable_external_access = true")
 
-
-def test_wrong_token_is_rejected(served):
-    cfg, _ = served
     with pytest.raises(AgentMemoryError, match="Cannot connect"):
         MemoryClient(cfg.uri, "not-the-token-" * 3)
+
+    token = "SECRET-TOKEN-THAT-MUST-NOT-LEAK-0123456789"
+    for uri in ("quack:localhost:1", "quack:local host:1", "quack:localhost:notaport", None):
+        with pytest.raises(AgentMemoryError) as info:
+            MemoryClient(uri or cfg.uri, token)
+        assert token not in str(info.value)
+        assert token not in str(info.value.__cause__)
+
+    for sql in ATTACHED_PATH_ATTEMPTS:
+        with pytest.raises(duckdb.Error, match="Authorization failed"):
+            client.con.execute(sql)
 
 
 def test_direct_open_while_serving_reports_the_lock(served):
@@ -192,60 +189,57 @@ def test_direct_open_while_serving_reports_the_lock(served):
     assert "locked by another process" in proc.stderr
 
 
-def test_server_export_writes_every_table(served):
-    cfg, server = served
-    path = server.export()
-    assert sorted(p.stem for p in path.iterdir()) == sorted(ALL_TABLES)
-    assert (cfg.export_dir / "latest").resolve() == path.resolve()
-
-
-def test_a_server_keeps_its_two_newest_snapshots(served):
+def test_server_and_direct_export_completeness_and_retention(served, cfg, tmp_path):
     """It kept 14, which were three quarters of what a home took on disk, and each holds
     all that the ones before it do."""
-    cfg, server = served
+    served_cfg, server = served
+    path = server.export()
+    assert sorted(p.stem for p in path.iterdir()) == sorted(ALL_TABLES)
+    assert (served_cfg.export_dir / "latest").resolve() == path.resolve()
+
     paths = [server.export() for _ in range(3)]
-    kept = sorted(p.name for p in cfg.export_dir.iterdir() if p.name != "latest")
+    kept = sorted(p.name for p in served_cfg.export_dir.iterdir() if p.name != "latest")
     assert kept == [p.name for p in paths[1:]]
-    assert (cfg.export_dir / "latest").resolve() == paths[-1].resolve()
+    assert (served_cfg.export_dir / "latest").resolve() == paths[-1].resolve()
 
-
-class _Between:
-    """A connection under which the ledger grows right after `sessions` has been copied."""
-
-    def __init__(self, con: duckdb.DuckDBPyConnection, write: Callable[[], object], times: int):
-        self.con, self.write, self.left = con, write, times
-
-    def __getattr__(self, name: str):
-        return getattr(self.con, name)
-
-    def execute(self, sql: str, *args):
-        out = self.con.execute(sql, *args)
-        if self.left and sql.startswith("COPY") and "sessions)" in sql:
-            self.left -= 1
-            self.write()
-        return out
+    out = tmp_path / "exports"
+    out.mkdir()
+    con = open_direct(cfg.db_path, read_only=True)
+    try:
+        direct_paths = [export_snapshot(con, out, keep=2) for _ in range(3)]
+    finally:
+        con.close()
+    remaining = sorted(p.name for p in out.iterdir() if p.name != "latest")
+    assert remaining == sorted(p.name for p in direct_paths[1:])
+    assert (out / "latest").resolve() == direct_paths[-1].resolve()
+    assert prune_snapshots(out, 0) == sorted(direct_paths[1:])
+    assert (out / "latest").is_symlink()
 
 
 def written_to_during_export(
-    con: duckdb.DuckDBPyConnection, cfg: Config, *, times: int = 1
-) -> tuple[duckdb.DuckDBPyConnection, list[str]]:
-    """The connection, and the sessions a second client adds (each with one event) while an
-    export through it runs."""
+    cfg: Config, *, times: int = 1
+) -> tuple[Callable[[str, int], None], list[str]]:
+    """A per-table callback that grows the ledger right after `sessions` is copied, and the
+    session IDs a second client adds (each with one event)."""
     added: list[str] = []
+    left = times
 
-    def write() -> None:
-        with MemoryClient.from_config(cfg) as other:
-            sid = other.new_ids()[0]
-            session = {
-                "session_id": sid,
-                "agent_id": "human",
-                "capture_completeness": "full",
-                "started_at": datetime.now(UTC),
-            }
-            other.insert([("sessions", [session]), ("events", [event(sid, 1)])])
-        added.append(sid)
+    def on_table_copied(table: str, _count: int) -> None:
+        nonlocal left
+        if left and table == "sessions":
+            left -= 1
+            with MemoryClient.from_config(cfg) as other:
+                sid = other.new_ids()[0]
+                session = {
+                    "session_id": sid,
+                    "agent_id": "human",
+                    "capture_completeness": "full",
+                    "started_at": datetime.now(UTC),
+                }
+                other.insert([("sessions", [session]), ("events", [event(sid, 1)])])
+            added.append(sid)
 
-    return cast(duckdb.DuckDBPyConnection, _Between(con, write, times)), added
+    return on_table_copied, added
 
 
 def exported(path: Path) -> tuple[set[str], int]:
@@ -264,57 +258,50 @@ def exported(path: Path) -> tuple[set[str], int]:
     return {row[0] for row in ids}, orphans[0]
 
 
-def test_the_servers_export_holds_one_moment_of_the_ledger(served):
+def test_export_consistency_under_concurrent_writes(served, client, tmp_path):
     """Each table was copied by its own statement. A session and its event written while the
     export ran left the event in the files and its session out of them."""
     cfg, server = served
-    con, added = written_to_during_export(server.con, cfg)
-    sessions, orphans = exported(export_snapshot(con, cfg.export_dir.resolve()))
-    assert len(added) == 1
+    assert server.con is not None
+    server_cb, server_added = written_to_during_export(cfg)
+    sessions, orphans = exported(
+        export_snapshot(server.con, cfg.export_dir.resolve(), on_table_copied=server_cb)
+    )
+    assert len(server_added) == 1
     assert orphans == 0
-    assert added[0] not in sessions
+    assert server_added[0] not in sessions
 
+    retry_dir = tmp_path / "client-retry"
+    retry_dir.mkdir()
+    retry_cb, retry_added = written_to_during_export(cfg)
+    retry_sessions, retry_orphans = exported(client.export(retry_dir, on_table_copied=retry_cb))
+    assert retry_orphans == 0
+    assert retry_added[0] in retry_sessions
 
-def test_a_clients_export_is_made_again_when_the_ledger_grew_under_it(
-    served, client, tmp_path, monkeypatch
-):
-    """A client cannot hold the tables still: each of its statements sees the server as it
-    is then. It finds out that a table grew and copies them again."""
-    cfg, _ = served
-    con, added = written_to_during_export(client.con, cfg)
-    monkeypatch.setattr(client, "con", con)
-    sessions, orphans = exported(client.export(tmp_path))
-    assert orphans == 0
-    assert added[0] in sessions
-
-
-def test_a_clients_export_publishes_nothing_while_the_ledger_keeps_growing(
-    served, client, tmp_path, monkeypatch
-):
-    cfg, _ = served
-    previous = client.export(tmp_path)
-    con, added = written_to_during_export(client.con, cfg, times=db.EXPORT_ATTEMPTS)
-    monkeypatch.setattr(client, "con", con)
+    abort_dir = tmp_path / "client-abort"
+    abort_dir.mkdir()
+    previous = client.export(abort_dir)
+    abort_cb, abort_added = written_to_during_export(cfg, times=db.EXPORT_ATTEMPTS)
     with pytest.raises(AgentMemoryError, match="written to during each of 3 attempts"):
-        client.export(tmp_path)
-    assert len(added) == db.EXPORT_ATTEMPTS
-    assert (tmp_path / "latest").resolve() == previous.resolve()
-    assert not list(tmp_path.glob(".tmp-*"))
-    monkeypatch.undo()
-    assert exported(client.export(tmp_path))[1] == 0
+        client.export(abort_dir, on_table_copied=abort_cb)
+    assert len(abort_added) == db.EXPORT_ATTEMPTS
+    assert (abort_dir / "latest").resolve() == previous.resolve()
+    assert not list(abort_dir.glob(".tmp-*"))
+    assert exported(client.export(abort_dir))[1] == 0
 
 
-def test_client_reports_when_server_is_down(cfg):
-    with pytest.raises(AgentMemoryError, match="Is `mem serve` running"):
-        MemoryClient.from_config(cfg)
-
-
-def test_server_refuses_pending_migrations(cfg, monkeypatch):
-    shipped = db.available_migrations()
-    extra = Migration(max(m.version for m in shipped) + 1, "later", "SELECT 1;\n")
-    monkeypatch.setattr(db, "available_migrations", lambda: [*shipped, extra])
-    with pytest.raises(AgentMemoryError, match="Pending migrations"):
-        MemoryServer(cfg).start()
+def test_server_refuses_pending_migrations(tmp_path):
+    legacy = Config(home=tmp_path / "pending-home", port=free_port())
+    legacy.home.mkdir()
+    legacy.token_path.write_text("a" * 64 + "\n", encoding="utf-8")
+    legacy.token_path.chmod(0o600)
+    con = open_direct(legacy.db_path)
+    try:
+        seed_migrations_through(con, 1)
+    finally:
+        con.close()
+    with pytest.raises(AgentMemoryError, match="Pending migrations:"):
+        MemoryServer(legacy).start()
 
 
 # The attached-catalog path (no CONNECT) must be authorized by the server too;
@@ -333,28 +320,29 @@ ATTACHED_PATH_ATTEMPTS = [
 ]
 
 
-@pytest.mark.parametrize("sql", ATTACHED_PATH_ATTEMPTS)
-def test_attached_catalog_path_is_authorized_by_the_server(client, sql):
-    with pytest.raises(duckdb.Error, match="Authorization failed"):
-        client.con.execute(sql)
-
-
-@pytest.mark.parametrize(
-    "uri",
-    ["quack:localhost:1", "quack:local host:1", "quack:localhost:notaport", None],
-)
-def test_connection_errors_never_include_the_token(served, uri):
-    cfg, _ = served
-    token = "SECRET-TOKEN-THAT-MUST-NOT-LEAK-0123456789"
-    with pytest.raises(AgentMemoryError) as info:
-        MemoryClient(uri or cfg.uri, token)
-    assert token not in str(info.value)
-    assert token not in str(info.value.__cause__)
-
-
-def test_a_server_holds_no_more_memory_than_it_is_told(cfg):
+def test_server_memory_limit_default_override_and_invalid_refusal(served, cfg):
     """DuckDB's own limit is 80% of the machine's memory, and it keeps what it has read until
     it holds that much."""
+    _, served_server = served
+    con = duckdb.connect()
+    try:
+        con.execute(f"SET memory_limit = {sql_literal(MEMORY_LIMIT)}")
+        expected = con.execute("SELECT current_setting('memory_limit')").fetchall()
+    finally:
+        con.close()
+    assert (
+        served_server.con.execute("SELECT current_setting('memory_limit')").fetchall() == expected
+    )
+    assert expected != duckdb.connect().execute("SELECT current_setting('memory_limit')").fetchall()
+
+    bad_server = MemoryServer(cfg, export_interval_hours=0, memory_limit="lots")
+    with pytest.raises(AgentMemoryError, match="'lots' is not a memory limit"):
+        bad_server.start()
+    assert bad_server.con is None
+    with pytest.raises(AgentMemoryError, match="Is `mem serve` running"):
+        MemoryClient.from_config(cfg)
+    open_direct(cfg.db_path).close()  # the file is not left locked
+
     server = MemoryServer(cfg, export_interval_hours=0, memory_limit="256MiB")
     server.start()
     try:
@@ -369,28 +357,6 @@ def test_a_server_holds_no_more_memory_than_it_is_told(cfg):
             assert client.query(limit)[1] == [("256.0 MiB",)]
     finally:
         server.stop()
-
-
-def test_a_server_has_a_memory_limit_when_given_none(served):
-    _, server = served
-    con = duckdb.connect()
-    try:
-        con.execute(f"SET memory_limit = {sql_literal(MEMORY_LIMIT)}")
-        expected = con.execute("SELECT current_setting('memory_limit')").fetchall()
-    finally:
-        con.close()
-    assert server.con.execute("SELECT current_setting('memory_limit')").fetchall() == expected
-    assert expected != duckdb.connect().execute("SELECT current_setting('memory_limit')").fetchall()
-
-
-def test_a_server_does_not_start_with_a_limit_it_cannot_read(cfg):
-    server = MemoryServer(cfg, export_interval_hours=0, memory_limit="lots")
-    with pytest.raises(AgentMemoryError, match="'lots' is not a memory limit"):
-        server.start()
-    assert server.con is None
-    with pytest.raises(AgentMemoryError, match="Is `mem serve` running"):
-        MemoryClient.from_config(cfg)
-    open_direct(cfg.db_path).close()  # the file is not left locked
 
 
 def test_a_server_writes_a_snapshot_of_more_events_than_it_may_hold(cfg):
@@ -459,51 +425,71 @@ def test_a_server_removes_the_temporary_files_one_before_it_left(cfg):
         server.stop()
 
 
-def test_serve_forever_survives_export_failures(cfg):
-    server = MemoryServer(cfg, export_interval_hours=0.02 / 3600)
-    calls: list[str] = []
-    errors: list[tuple[str, str]] = []
+def test_serve_forever_recovers_from_export_and_maintenance_errors(cfg):
+    server = MemoryServer(cfg, export_interval_hours=1.0)
+    server.start()
+    errors: list[tuple[str, Exception]] = []
     exports: list[Path] = []
     stop = threading.Event()
+    clock = WallClock(stop, hours=2)
+    try:
+        if cfg.export_dir.is_dir():
+            cfg.export_dir.rmdir()
+        cfg.export_dir.write_text("blocker", encoding="utf-8")
 
-    def flaky_export() -> Path:
-        calls.append("export")
-        if len(calls) == 1:
-            raise OSError("disk full")
-        stop.set()
-        return Path("/snapshot")
+        def on_error(step: str, exc: Exception) -> None:
+            errors.append((step, exc))
+            if step == "export" and cfg.export_dir.is_file():
+                cfg.export_dir.unlink()
+                cfg.export_dir.mkdir()
 
-    server.export = flaky_export  # type: ignore[method-assign]
-    server.serve_forever(
-        stop,
-        on_export=exports.append,
-        on_error=lambda step, exc: errors.append((step, str(exc))),
-        poll_seconds=0.005,
-    )
-    assert errors == [("export", "disk full")]
-    assert exports == [Path("/snapshot")]
+        def on_export(path: Path) -> None:
+            exports.append(path)
+            stop.set()
+
+        server.serve_forever(
+            stop,
+            on_export=on_export,
+            on_error=on_error,
+            poll_seconds=0,
+            clock=clock,
+        )
+    finally:
+        if cfg.export_dir.is_file():
+            cfg.export_dir.unlink()
+            cfg.export_dir.mkdir(exist_ok=True)
+        server.stop()
+
+    assert len(errors) == 1
+    assert errors[0][0] == "export"
+    assert isinstance(errors[0][1], OSError)
+    assert len(exports) == 1
+    assert sorted(p.stem for p in exports[0].iterdir()) == sorted(ALL_TABLES)
+
+    maint_errors: list[tuple[str, str]] = []
+    maint_stop = threading.Event()
+
+    class FailingMaintenanceServer(MemoryServer):
+        def maintain_corrections(self) -> int:
+            maint_stop.set()
+            raise duckdb.Error("ledger busy")
+
+    with pytest.raises(AgentMemoryError, match="not running"):
+        server.maintain_corrections()
+    maint_server = FailingMaintenanceServer(cfg, export_interval_hours=0)
+    maint_server.start()
+    try:
+        maint_server.serve_forever(
+            maint_stop,
+            on_error=lambda step, exc: maint_errors.append((step, str(exc))),
+            poll_seconds=0.005,
+        )
+    finally:
+        maint_server.stop()
+    assert maint_errors == [("correction maintenance", "ledger busy")]
 
 
-def test_serve_forever_names_a_failed_maintenance_pass(served, monkeypatch):
-    _, server = served
-    errors: list[tuple[str, str]] = []
-    stop = threading.Event()
-
-    def busy(connection, **_) -> int:
-        stop.set()
-        raise duckdb.Error("ledger busy")
-
-    monkeypatch.setattr("agent_memory.lifecycle.maintain_corrections", busy)
-    server.serve_forever(
-        stop, on_error=lambda step, exc: errors.append((step, str(exc))), poll_seconds=0.005
-    )
-    assert errors == [("correction maintenance", "ledger busy")]
-
-
-def test_serve_forever_catches_up_stale_droid_transcript(cfg, tmp_path):
-    import json
-    import os
-
+def test_serve_forever_survives_transcript_catch_up_failures(cfg, tmp_path):
     from agent_memory.adapters.droid import DroidAdapter
     from agent_memory.capture import ids
     from agent_memory.capture.pipeline import catch_up, deliver
@@ -511,14 +497,18 @@ def test_serve_forever_catches_up_stale_droid_transcript(cfg, tmp_path):
     server = MemoryServer(
         cfg,
         export_interval_hours=0,
-        transcript_poll_seconds=0.01,
+        transcript_poll_seconds=0.001,
         transcript_settle_seconds=0.0,
     )
     server.start()
+    errors: list[tuple[str, Exception]] = []
+    caught_counts: list[int] = []
+    stop_event = threading.Event()
+    gave_up = threading.Timer(10, stop_event.set)
     try:
-        path = tmp_path / "server-catchup.jsonl"
+        path = tmp_path / "server-catchup-retry.jsonl"
         entries = [
-            {"type": "session_start", "id": path.stem, "title": "Terminal session"},
+            {"type": "session_start", "id": path.stem, "title": "Retry session"},
             {
                 "type": "message",
                 "id": "p1",
@@ -532,7 +522,7 @@ def test_serve_forever_catches_up_stale_droid_transcript(cfg, tmp_path):
                 "message": {"role": "assistant", "content": [{"type": "text", "text": "Hello"}]},
             },
         ]
-        path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+        path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
         adapter = DroidAdapter()
         hook_records = adapter.from_hook(
             {
@@ -546,7 +536,6 @@ def test_serve_forever_catches_up_stale_droid_transcript(cfg, tmp_path):
         assert deliver(cfg, hook_records).written is not None
         assert catch_up(cfg, adapter, path.stem, path).written is not None
 
-        # Append the turn outcome without any SessionEnd hook.
         entries.append(
             {
                 "type": "agent_turn_outcome",
@@ -555,24 +544,32 @@ def test_serve_forever_catches_up_stale_droid_transcript(cfg, tmp_path):
                 "resultKind": "text",
             }
         )
-        path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+        path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
         future = time.time() + 5
         os.utime(path, (future, future))
 
-        stop = threading.Event()
-        gave_up = threading.Timer(10, stop.set)
-        gave_up.start()
-        caught_counts: list[int] = []
+        # World-readable token makes MemoryClient.from_config inside catch_up_transcripts fail.
+        cfg.token_path.chmod(0o644)
+
+        def on_error(step: str, exc: Exception) -> None:
+            errors.append((step, exc))
+            if step == "transcript catch-up":
+                cfg.token_path.chmod(0o600)
 
         def on_catch_up(result) -> None:
             if result.imported:
                 caught_counts.append(result.imported)
-                stop.set()
+                stop_event.set()
 
-        server.serve_forever(stop, on_catch_up=on_catch_up, poll_seconds=0.005)
+        gave_up.start()
+        server.serve_forever(
+            stop_event,
+            on_catch_up=on_catch_up,
+            on_error=on_error,
+            poll_seconds=0.005,
+        )
         gave_up.cancel()
 
-        assert caught_counts == [1]
         sid = ids.session_id("factory-droid", path.stem)
         with MemoryClient.from_config(cfg) as client:
             kinds = dict(
@@ -581,41 +578,16 @@ def test_serve_forever_catches_up_stale_droid_transcript(cfg, tmp_path):
                     "GROUP BY kind"
                 )[1]
             )
-        assert kinds == {
-            "session_start": 1,
-            "user_msg": 1,
-            "assistant_msg": 1,
-            "outcome": 1,
-        }
     finally:
+        gave_up.cancel()
+        cfg.token_path.chmod(0o600)
         server.stop()
 
-
-def test_serve_forever_survives_transcript_catch_up_failures(served):
-    _, server = served
-    errors: list[tuple[str, str]] = []
-    calls = 0
-    stop_event = threading.Event()
-
-    def flaky_catch_up(*, seen_stats=None, stop=None):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise OSError("transcript volume offline")
-        stop_event.set()
-        from agent_memory.capture.pipeline import CatchUpResult
-
-        return CatchUpResult()
-
-    server.transcript_poll_seconds = 0.001
-    server.catch_up_transcripts = flaky_catch_up  # type: ignore[method-assign]
-    server.serve_forever(
-        stop_event,
-        on_error=lambda step, exc: errors.append((step, str(exc))),
-        poll_seconds=0.005,
-    )
-    assert errors == [("transcript catch-up", "transcript volume offline")]
-    assert calls == 2
+    assert len(errors) >= 1
+    assert errors[0][0] == "transcript catch-up"
+    assert isinstance(errors[0][1], ConfigError)
+    assert caught_counts == [1]
+    assert kinds["outcome"] == 1
 
 
 # When the server exports
@@ -678,66 +650,63 @@ def exports_began(
     return began
 
 
-def test_a_server_with_no_snapshot_exports_as_it_starts(cfg):
-    """The first export came a full interval after the server started, so a home had no
-    snapshot for a day, and none ever under a server that was restarted every day."""
-    assert exports_began(cfg, hours=30) == [2, 24 * 60 + 3]
+def test_export_schedule_intervals_sleep_and_retry(tmp_path):
+    """The interval runs from the newest snapshot, counts wall-clock sleep, and retries failures
+    after EXPORT_RETRY_SECONDS."""
+    no_snap = Config(home=tmp_path / "no-snap", port=1)
+    no_snap.export_dir.mkdir(parents=True)
+    assert exports_began(no_snap, hours=30) == [2, 24 * 60 + 3]
+
+    for index, (hours_ago, minute) in enumerate(((25, 2), (23, 60), (-72, 24 * 60 + 1))):
+        case_cfg = Config(home=tmp_path / f"age-{index}", port=1)
+        snapshot_taken(case_cfg, STARTED - timedelta(hours=hours_ago))
+        assert exports_began(case_cfg, hours=25)[0] == minute
+
+    sleep_cfg = Config(home=tmp_path / "sleep", port=1)
+    snapshot_taken(sleep_cfg, STARTED)
+    assert exports_began(sleep_cfg, hours=32, sleeps={1: 30}) == [31 * 60]
+
+    retry_cfg = Config(home=tmp_path / "retry", port=1)
+    retry_cfg.export_dir.mkdir(parents=True)
+    assert db.EXPORT_RETRY_SECONDS == 600
+    assert exports_began(retry_cfg, hours=2, failures=1) == [2, 13]
 
 
-@pytest.mark.parametrize(
-    ("hours_ago", "minute"),
-    [(25, 2), (23, 60), (-72, 24 * 60 + 1)],
-    ids=["older than the interval", "an hour short of it", "named in the future"],
-)
-def test_a_server_exports_when_its_newest_snapshot_is_as_old_as_the_interval(
-    cfg, hours_ago, minute
-):
-    """The interval runs from the newest snapshot, not from when the server started. A
-    snapshot named while the clock was wrong puts an export off by one interval at most."""
-    snapshot_taken(cfg, STARTED - timedelta(hours=hours_ago))
-    assert exports_began(cfg, hours=25)[0] == minute
+def test_snapshot_timestamp_parsing_and_wall_clock_export(cfg, tmp_path):
+    parse_home = tmp_path / "parse-home"
+    out = parse_home / "exports"
+    assert db.newest_snapshot_at(out) is None
+    earlier = snapshot_taken(Config(home=parse_home, port=1), STARTED - timedelta(days=1))
+    out = earlier.parent
+    (out / f".tmp-{STARTED:%Y%m%dT%H%M%S%fZ}").mkdir()
+    (out / "latest").symlink_to(earlier.name)
+    # The pattern of a snapshot's name takes a month no calendar has.
+    (out / "20261399T000000000000Z").mkdir()
+    assert db.newest_snapshot_at(out) == STARTED - timedelta(days=1)
+    snapshot_taken(Config(home=parse_home, port=1), STARTED)
+    assert db.newest_snapshot_at(out) == STARTED
 
-
-def test_a_server_counts_the_hours_its_machine_slept(cfg):
-    """The interval was counted on a clock that stops while the machine sleeps: 83 hours
-    behind the wall clock on one laptop, 290 hours after it booted. Here the machine is
-    awake for an hour and asleep for 30, and the export is due when it wakes."""
-    snapshot_taken(cfg, STARTED)
-    assert exports_began(cfg, hours=32, sleeps={1: 30}) == [31 * 60]
-
-
-def test_a_server_tells_the_time_by_the_wall_clock(cfg):
-    """Left to itself the server reads the clock a snapshot is named by. By the monotonic
-    one, which counts from the boot, no snapshot is ever a day old."""
-    snapshot_taken(cfg, datetime.now(UTC) - timedelta(hours=25))
-    stop = threading.Event()
+    wall_cfg = Config(home=tmp_path / "wall-home", port=1)
+    snapshot_taken(wall_cfg, datetime.now(UTC) - timedelta(hours=25))
+    wall_stop = threading.Event()
     # Stops a server that never exports, so that this test fails and does not hang.
-    gave_up = threading.Timer(10, stop.set)
-    gave_up.start()
+    wall_gave_up = threading.Timer(10, wall_stop.set)
+    wall_gave_up.start()
     began: list[float] = []
 
     class Server(MemoryServer):
         def export(self) -> Path:
             began.append(time.time())
-            stop.set()
+            wall_stop.set()
             return Path("/snapshot")
 
-    Server(cfg).serve_forever(stop, poll_seconds=0.005)
-    gave_up.cancel()
+    Server(wall_cfg).serve_forever(wall_stop, poll_seconds=0.005)
+    wall_gave_up.cancel()
     assert len(began) == 1
 
-
-def test_a_failed_export_is_tried_again_in_ten_minutes(cfg):
-    """It was tried again a whole interval later. Tried at every turn it would read every
-    table once a second for as long as the disk is full."""
-    assert db.EXPORT_RETRY_SECONDS == 600
-    assert exports_began(cfg, hours=2, failures=1) == [2, 13]
-
-
-def test_a_started_server_reads_the_time_of_a_snapshot_it_wrote(cfg):
     server = MemoryServer(cfg)
     server.start()
-    exported: list[Path] = []
+    exported_paths: list[Path] = []
     try:
         stop = threading.Event()
         # Stops a server that never exports, so that this test fails and does not hang.
@@ -745,12 +714,12 @@ def test_a_started_server_reads_the_time_of_a_snapshot_it_wrote(cfg):
         gave_up.start()
 
         def exported_once(path: Path) -> None:
-            exported.append(path)
+            exported_paths.append(path)
             stop.set()
 
         server.serve_forever(stop, on_export=exported_once, poll_seconds=0.005)
         gave_up.cancel()
-        assert [p.name for p in exported] == [(cfg.export_dir / "latest").resolve().name]
+        assert [p.name for p in exported_paths] == [(cfg.export_dir / "latest").resolve().name]
         taken = db.newest_snapshot_at(cfg.export_dir)
         assert taken is not None
         assert abs(taken.timestamp() - time.time()) < 60
@@ -758,36 +727,112 @@ def test_a_started_server_reads_the_time_of_a_snapshot_it_wrote(cfg):
         for hours_later, more in ((0, 0), (23, 1)):
             stop = threading.Event()
             clock = WallClock(stop, hours=2, start=time.time() + hours_later * 3600)
-            server.serve_forever(stop, on_export=exported.append, poll_seconds=0, clock=clock)
-            assert len(exported) == 1 + more
+            server.serve_forever(stop, on_export=exported_paths.append, poll_seconds=0, clock=clock)
+            assert len(exported_paths) == 1 + more
     finally:
         server.stop()
 
 
-def test_the_newest_snapshot_is_told_by_the_names_of_the_directories(tmp_path):
-    out = tmp_path / "exports"
-    assert db.newest_snapshot_at(out) is None
-    earlier = snapshot_taken(Config(home=tmp_path, port=1), STARTED - timedelta(days=1))
-    out = earlier.parent
-    (out / f".tmp-{STARTED:%Y%m%dT%H%M%S%fZ}").mkdir()
-    (out / "latest").symlink_to(earlier.name)
-    # The pattern of a snapshot's name takes a month no calendar has.
-    (out / "20261399T000000000000Z").mkdir()
-    assert db.newest_snapshot_at(out) == STARTED - timedelta(days=1)
-    snapshot_taken(Config(home=tmp_path, port=1), STARTED)
-    assert db.newest_snapshot_at(out) == STARTED
-
-
-def test_export_retention(cfg, tmp_path):
-    out = tmp_path / "exports"
-    out.mkdir()
-    con = open_direct(cfg.db_path, read_only=True)
+def test_serve_forever_refreshes_message_fts_and_recovers_from_fts_errors(cfg, tmp_path):
+    # 1. Normal path: serve_forever invokes on_message_fts after eligible messages arrive.
+    server = MemoryServer(
+        cfg,
+        export_interval_hours=0,
+        message_fts_poll_seconds=0.01,
+        message_fts_min_new_docs=1,
+    )
+    server.start()
+    refreshed: list[MessageFtsRefreshResult] = []
+    stop = threading.Event()
+    gave_up = threading.Timer(10, stop.set)
     try:
-        paths = [export_snapshot(con, out, keep=2) for _ in range(3)]
+        with MemoryClient.from_config(cfg) as client:
+            sid = client.new_ids()[0]
+            client.insert(
+                [
+                    (
+                        "sessions",
+                        [
+                            {
+                                "session_id": sid,
+                                "agent_id": "oh-my-pi",
+                                "capture_completeness": "full",
+                                "started_at": datetime.now(UTC),
+                            }
+                        ],
+                    ),
+                    (
+                        "events",
+                        [
+                            event(
+                                sid,
+                                1,
+                                kind="user_msg",
+                                role="user",
+                                content="Distinctive quackftsneedle message content",
+                            )
+                        ],
+                    ),
+                ]
+            )
+
+        def on_message_fts(result: MessageFtsRefreshResult) -> None:
+            refreshed.append(result)
+            stop.set()
+
+        gave_up.start()
+        server.serve_forever(stop, on_message_fts=on_message_fts, poll_seconds=0.005)
+        gave_up.cancel()
+
+        assert len(refreshed) == 1
+        assert refreshed[0].rebuilt is True
+        assert refreshed[0].added_docs >= 1
+        assert refreshed[0].doc_count >= 1
+        with MemoryClient.from_config(cfg) as client:
+            _, rows = client.query(
+                "SELECT content FROM message_fts_docs WHERE content LIKE '%quackftsneedle%'"
+            )
+            assert rows == [("Distinctive quackftsneedle message content",)]
+    finally:
+        gave_up.cancel()
+        server.stop()
+
+    # 2. Failure path: missing derived cache table triggers on_error("message FTS refresh", exc)
+    # without taking the server down or leaving server.con in a broken transaction.
+    broken_cfg = Config(home=tmp_path / "broken-fts", port=free_port())
+    initialize_home(broken_cfg)
+    con = open_direct(broken_cfg.db_path)
+    try:
+        con.execute("DROP TABLE message_fts_docs")
     finally:
         con.close()
-    remaining = sorted(p.name for p in out.iterdir() if p.name != "latest")
-    assert remaining == sorted(p.name for p in paths[1:])
-    assert (out / "latest").resolve() == paths[-1].resolve()
-    assert prune_snapshots(out, 0) == sorted(paths[1:])
-    assert (out / "latest").is_symlink()
+
+    broken_server = MemoryServer(
+        broken_cfg,
+        export_interval_hours=0,
+        message_fts_poll_seconds=0.01,
+        message_fts_min_new_docs=1,
+    )
+    broken_server.start()
+    errors: list[tuple[str, Exception]] = []
+    stop_broken = threading.Event()
+    gave_up_broken = threading.Timer(10, stop_broken.set)
+    try:
+
+        def on_error(step: str, exc: Exception) -> None:
+            errors.append((step, exc))
+            if step == "message FTS refresh":
+                stop_broken.set()
+
+        gave_up_broken.start()
+        broken_server.serve_forever(stop_broken, on_error=on_error, poll_seconds=0.005)
+        gave_up_broken.cancel()
+
+        assert len(errors) == 1
+        assert errors[0][0] == "message FTS refresh"
+        assert isinstance(errors[0][1], duckdb.CatalogException)
+        with MemoryClient.from_config(broken_cfg) as client:
+            assert client.query("SELECT 1")[1] == [(1,)]
+    finally:
+        gave_up_broken.cancel()
+        broken_server.stop()

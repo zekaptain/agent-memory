@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 import duckdb
 
@@ -128,7 +128,11 @@ class InitResult:
     applied: list[Migration]
 
 
-def initialize_home(cfg: Config) -> InitResult:
+def initialize_home(
+    cfg: Config,
+    *,
+    migrations: Sequence[Migration] | None = None,
+) -> InitResult:
     """Create the data directory, token, and database. Safe to re-run."""
     for directory in (cfg.home, cfg.export_dir, cfg.spool_dir, cfg.blob_dir):
         directory.mkdir(parents=True, exist_ok=True)
@@ -148,7 +152,7 @@ def initialize_home(cfg: Config) -> InitResult:
                 f"Could not install the fts and quack extensions (first run needs network): {exc}"
             ) from exc
         con.execute("LOAD fts")
-        applied = migrate(con)
+        applied = migrate(con, migrations=migrations)
     finally:
         con.close()
     return InitResult(created_token=created_token, applied=applied)
@@ -199,8 +203,12 @@ def applied_migrations(con: duckdb.DuckDBPyConnection) -> dict[int, str]:
     return dict(con.execute("SELECT version, checksum FROM schema_migrations").fetchall())
 
 
-def pending_migrations(con: duckdb.DuckDBPyConnection) -> list[Migration]:
-    available = available_migrations()
+def pending_migrations(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    migrations: Sequence[Migration] | None = None,
+) -> list[Migration]:
+    available = list(available_migrations() if migrations is None else migrations)
     applied = applied_migrations(con)
     unknown = sorted(set(applied) - {m.version for m in available})
     if unknown:
@@ -220,10 +228,14 @@ def pending_migrations(con: duckdb.DuckDBPyConnection) -> list[Migration]:
     return pending
 
 
-def migrate(con: duckdb.DuckDBPyConnection) -> list[Migration]:
+def migrate(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    migrations: Sequence[Migration] | None = None,
+) -> list[Migration]:
     con.execute(_BOOTSTRAP)
     applied = []
-    for migration in pending_migrations(con):
+    for migration in pending_migrations(con, migrations=migrations):
         con.execute("BEGIN TRANSACTION")
         try:
             if migration.label == "0002_memory_lifecycle":
@@ -320,7 +332,13 @@ EXPORT_RETRY_SECONDS = 600.0
 EXPORT_KEEP = 2
 
 
-def export_snapshot(con: duckdb.DuckDBPyConnection, export_dir: Path, keep: int = 0) -> Path:
+def export_snapshot(
+    con: duckdb.DuckDBPyConnection,
+    export_dir: Path,
+    keep: int = 0,
+    *,
+    on_table_copied: Callable[[str, int], None] | None = None,
+) -> Path:
     """Write every table to Parquet under export_dir/<timestamp>/ and repoint export_dir/latest.
 
     For a connection to the database file. The copies share one transaction, so the files
@@ -331,7 +349,7 @@ def export_snapshot(con: duckdb.DuckDBPyConnection, export_dir: Path, keep: int 
     def copy(staging: Path) -> None:
         con.execute("BEGIN TRANSACTION")
         try:
-            _copy_tables(con, staging)
+            _copy_tables(con, staging, on_table_copied=on_table_copied)
         finally:
             _rollback_quietly(con)
 
@@ -348,7 +366,13 @@ def export_snapshot(con: duckdb.DuckDBPyConnection, export_dir: Path, keep: int 
 _EVENTS_COPY = "FORMAT parquet, PRESERVE_ORDER false, ROW_GROUP_SIZE_BYTES '8MB'"
 
 
-def _copy_tables(con: duckdb.DuckDBPyConnection, staging: Path, prefix: str = "") -> dict[str, int]:
+def _copy_tables(
+    con: duckdb.DuckDBPyConnection,
+    staging: Path,
+    prefix: str = "",
+    *,
+    on_table_copied: Callable[[str, int], None] | None = None,
+) -> dict[str, int]:
     """Copy every table into the directory. Returns how many rows each file holds."""
     copied = {}
     for table in ALL_TABLES:
@@ -357,7 +381,10 @@ def _copy_tables(con: duckdb.DuckDBPyConnection, staging: Path, prefix: str = ""
         row = con.execute(
             f"COPY (SELECT * FROM {prefix}{table}) TO {target} ({options})"
         ).fetchone()
-        copied[table] = int(row[0]) if row else 0
+        count = int(row[0]) if row else 0
+        copied[table] = count
+        if on_table_copied is not None:
+            on_table_copied(table, count)
     return copied
 
 
@@ -569,6 +596,7 @@ class MemoryServer:
         transcript_settle_seconds: float = TRANSCRIPT_SETTLE_SECONDS,
         message_fts_poll_seconds: float = MESSAGE_FTS_POLL_SECONDS,
         message_fts_min_new_docs: int = MESSAGE_FTS_MIN_NEW_DOCS,
+        migrations: Sequence[Migration] | None = None,
     ) -> None:
         self.cfg = cfg
         self.export_interval_hours = export_interval_hours
@@ -578,6 +606,7 @@ class MemoryServer:
         self.transcript_settle_seconds = transcript_settle_seconds
         self.message_fts_poll_seconds = message_fts_poll_seconds
         self.message_fts_min_new_docs = message_fts_min_new_docs
+        self.migrations = migrations
         self.removed_temporary_bytes = 0
         self.con: duckdb.DuckDBPyConnection | None = None
 
@@ -595,7 +624,7 @@ class MemoryServer:
                     "or a share of the machine's memory such as 10%."
                 ) from exc
             con.execute("LOAD quack")
-            pending = pending_migrations(con)
+            pending = pending_migrations(con, migrations=self.migrations)
             if pending:
                 names = ", ".join(m.label for m in pending)
                 raise AgentMemoryError(f"Pending migrations: {names}. Run `mem migrate` first.")
@@ -616,6 +645,13 @@ class MemoryServer:
             con.close()
             raise
         self.con = con
+
+    def maintain_corrections(self) -> int:
+        if self.con is None:
+            raise AgentMemoryError("Server is not running.")
+        from .lifecycle import maintain_corrections
+
+        return maintain_corrections(self.con)
 
     def export(self) -> Path:
         if self.con is None:
@@ -687,12 +723,11 @@ class MemoryServer:
         fts_at = start_now if (watch_message_fts and self.con is not None) else None
         fts_initialized = False
         seen_stats: dict[tuple[str, str], tuple[int, int]] = {}
-        from .lifecycle import maintain_corrections
 
         while not stop.wait(poll_seconds):
             if self.con is not None:
                 try:
-                    maintain_corrections(self.con)
+                    self.maintain_corrections()
                 except Exception as exc:
                     if on_error:
                         on_error("correction maintenance", exc)
@@ -790,13 +825,13 @@ class MemoryClient:
         self._stage_counter = 0
 
     @classmethod
-    def from_config(cls, cfg: Config) -> MemoryClient:
+    def from_config(cls, cfg: Config) -> Self:
         return cls(cfg.uri, cfg.read_token())
 
     def close(self) -> None:
         self.con.close()
 
-    def __enter__(self) -> MemoryClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -903,7 +938,13 @@ class MemoryClient:
             self.con.execute("DISCONNECT")
         return columns, rows
 
-    def export(self, export_dir: Path, keep: int = 0) -> Path:
+    def export(
+        self,
+        export_dir: Path,
+        keep: int = 0,
+        *,
+        on_table_copied: Callable[[str, int], None] | None = None,
+    ) -> Path:
         """Write every table to Parquet, as export_snapshot does for the database file.
 
         Each statement a client sends sees the server as it is then, so no transaction here
@@ -915,7 +956,10 @@ class MemoryClient:
 
         def copy(staging: Path) -> None:
             for _ in range(EXPORT_ATTEMPTS):
-                if _copy_tables(self.con, staging, prefix) == self._row_counts():
+                if (
+                    _copy_tables(self.con, staging, prefix, on_table_copied=on_table_copied)
+                    == self._row_counts()
+                ):
                     return
             raise AgentMemoryError(
                 f"The ledger was written to during each of {EXPORT_ATTEMPTS} attempts to export "
@@ -940,7 +984,12 @@ CONFLICT_BASE_SECONDS = 0.015
 CONFLICT_MAX_SECONDS = 0.25
 
 
-def retrying[T](action: Callable[[], T]) -> T:
+def retrying[T](
+    action: Callable[[], T],
+    *,
+    conflict_retries: int = CONFLICT_RETRIES,
+    duplicate_retries: int = RACE_RETRIES,
+) -> T:
     """Repeat a write that lost a race.
 
     Another writer can commit the same session, event, or memory between our pre-read
@@ -949,8 +998,6 @@ def retrying[T](action: Callable[[], T]) -> T:
     full-text index on `memories`). Reading and planning again lets the loser see what
     committed and either skip duplicate rows, deduplicate, or take its turn.
     """
-    duplicate_retries = RACE_RETRIES
-    conflict_retries = CONFLICT_RETRIES
     attempt = 0
     while True:
         try:

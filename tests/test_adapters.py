@@ -113,7 +113,7 @@ def test_droid_transcript_maps_every_entry_type():
     assert all(x.harness_session_id == "droid_session" for x in records)
 
 
-def test_droid_transcript_thinking_is_opt_in():
+def test_droid_transcript_options_and_unsupported_file(tmp_path):
     without = DroidAdapter().from_transcript(TRANSCRIPT)
     assert not any(r.source_key.endswith("#thinking") for r in without)
     with_thinking = DroidAdapter().from_transcript(TRANSCRIPT, include_thinking=True)
@@ -121,8 +121,6 @@ def test_droid_transcript_thinking_is_opt_in():
     assert thinking.content == "I should run pytest."
     assert thinking.payload == {"part": "thinking", "durationMs": 120}
 
-
-def test_droid_transcript_since_key_skips_known_entries():
     records = DroidAdapter().from_transcript(TRANSCRIPT, since_key="msg-a2")
     keys = [(r.kind, r.source_key) for r in records]
     assert ("user_msg", "msg-u1") not in keys
@@ -130,6 +128,11 @@ def test_droid_transcript_since_key_skips_known_entries():
     assert ("compaction", "compact-1") in keys
     assert ("user_msg", "msg-u2") in keys
     assert records[0].session is None  # nothing re-sends the session block
+
+    other = tmp_path / "worker-transcripts.json"
+    other.write_text("{}")
+    with pytest.raises(UnsupportedTranscript):
+        DroidAdapter().from_transcript(other)
 
 
 def said(entry_id: str, role: str, text: str, at: str) -> dict:
@@ -168,69 +171,60 @@ def covered(records) -> dict:
     return records[0].observation
 
 
-def test_droid_session_start_without_a_time_is_placed_just_before_the_first_timed_entry(tmp_path):
-    path = write(tmp_path / "two.jsonl", two_turns())
-    records = DroidAdapter().from_transcript(path)
-    start = records[0]
+def test_droid_transcript_timestamps_and_incremental_cursors(tmp_path):
+    entries = two_turns()
+    full_path = write(tmp_path / "two.jsonl", entries)
+    whole = DroidAdapter().from_transcript(full_path)
+    start = whole[0]
     assert start.kind == "session_start"
     assert start.ts.isoformat() == "2026-11-11T10:00:00.999000+00:00"
     assert start.session is not None
     assert start.session.started_at == start.ts
     # What the read covered is what the file says, not when it was read.
-    assert covered(records)["covered_from"] == start.ts
-    assert covered(records)["covered_through"].isoformat() == "2026-11-11T10:05:02+00:00"
+    assert covered(whole)["covered_from"] == start.ts
+    assert covered(whole)["covered_through"].isoformat() == "2026-11-11T10:05:02+00:00"
     # The file says the same thing however often it is read.
-    again = DroidAdapter().from_transcript(path)
-    assert [r.to_json() for r in again] == [r.to_json() for r in records]
+    again = DroidAdapter().from_transcript(full_path)
+    assert [r.to_json() for r in again] == [r.to_json() for r in whole]
 
-
-def test_droid_transcript_is_read_on_from_the_line_an_earlier_read_ended_on(tmp_path):
-    entries = two_turns()
-    path = write(tmp_path / "two.jsonl", entries[:4])
-    earlier = covered(DroidAdapter().from_transcript(path))
+    # Incremental read resumes from (since_key, since_line) after an earlier read.
+    inc_path = write(tmp_path / "incremental.jsonl", entries[:4])
+    earlier = covered(DroidAdapter().from_transcript(inc_path))
     # The read ended on an outcome, and so on the id of its turn's prompt, two lines up.
     assert (earlier["cursor_end"], earlier["range_end"]) == ("p1", 4)
-    write(path, entries)
-    records = DroidAdapter().from_transcript(path, since_key="p1", since_line=4)
+    write(inc_path, entries)
+    records = DroidAdapter().from_transcript(inc_path, since_key="p1", since_line=4)
     assert keys_of(records) == [("user_msg", "p2"), ("assistant_msg", "r2")]
     assert [
         covered(records)[name]
         for name in ("cursor_start", "cursor_end", "range_start", "range_end")
     ] == ["p1", "r2", 5, 6]
     # By the id alone the read goes on from the prompt and brings its reply again.
-    assert ("assistant_msg", "r1") in keys_of(DroidAdapter().from_transcript(path, since_key="p1"))
+    assert ("assistant_msg", "r1") in keys_of(
+        DroidAdapter().from_transcript(inc_path, since_key="p1")
+    )
     # Nothing was written after the last line.
-    assert DroidAdapter().from_transcript(path, since_key="r2", since_line=6) == []
+    assert DroidAdapter().from_transcript(inc_path, since_key="r2", since_line=6) == []
 
+    # Unplaceable cursors fall back to reading the whole file.
+    for since_key, since_line in (("gone", 4), ("p1", 3), ("r2", 9)):
+        fallback = DroidAdapter().from_transcript(
+            full_path, since_key=since_key, since_line=since_line
+        )
+        assert keys_of(fallback) == keys_of(whole)
+        assert (covered(fallback)["cursor_start"], covered(fallback)["range_start"]) == (None, 1)
 
-@pytest.mark.parametrize(
-    ("since_key", "since_line"),
-    [("gone", 4), ("p1", 3), ("r2", 9)],
-    ids=["no such entry", "entry on another line", "file is shorter"],
-)
-def test_droid_transcript_is_read_whole_when_an_earlier_read_cannot_be_placed(
-    tmp_path, since_key, since_line
-):
-    path = write(tmp_path / "two.jsonl", two_turns())
-    whole = DroidAdapter().from_transcript(path)
-    records = DroidAdapter().from_transcript(path, since_key=since_key, since_line=since_line)
-    assert keys_of(records) == keys_of(whole)
-    assert (covered(records)["cursor_start"], covered(records)["range_start"]) == (None, 1)
-
-
-def test_droid_transcript_line_cut_short_is_brought_by_the_next_read(tmp_path):
     # A file read while Droid writes to it can end part way through a line.
-    entries = two_turns()
-    path = tmp_path / "two.jsonl"
+    trunc_path = tmp_path / "truncated.jsonl"
     whole_lines = "".join(json.dumps(entry) + "\n" for entry in entries[:3])
-    path.write_text(whole_lines + json.dumps(entries[3])[:20])
-    earlier = DroidAdapter().from_transcript(path)
-    assert earlier[-1].kind == "capture_error"
-    assert (covered(earlier)["cursor_end"], covered(earlier)["range_end"]) == ("r1", 4)
-    write(path, entries)
-    records = DroidAdapter().from_transcript(path, since_key="r1", since_line=4)
-    assert ("outcome", "p1") in keys_of(records)
-    assert ("assistant_msg", "r2") in keys_of(records)
+    trunc_path.write_text(whole_lines + json.dumps(entries[3])[:20])
+    partial = DroidAdapter().from_transcript(trunc_path)
+    assert partial[-1].kind == "capture_error"
+    assert (covered(partial)["cursor_end"], covered(partial)["range_end"]) == ("r1", 4)
+    write(trunc_path, entries)
+    resumed = DroidAdapter().from_transcript(trunc_path, since_key="r1", since_line=4)
+    assert ("outcome", "p1") in keys_of(resumed)
+    assert ("assistant_msg", "r2") in keys_of(resumed)
 
 
 def hook_run(entry_id: str, event: str, parent: str, at: str) -> dict:
@@ -253,7 +247,7 @@ def hook_run(entry_id: str, event: str, parent: str, at: str) -> dict:
     }
 
 
-def test_droid_transcript_entry_for_a_hook_run_is_not_an_event(tmp_path):
+def test_droid_transcript_ignores_hook_runs_and_untrusted_attribution(tmp_path):
     # With a hook registered Droid writes an entry for each run of it. The one for a Stop
     # hook falls between a reply and the outcome of its turn.
     path = tmp_path / "hooked.jsonl"
@@ -288,6 +282,40 @@ def test_droid_transcript_entry_for_a_hook_run_is_not_an_event(tmp_path):
     assert (reply.attribution["turn_id"], reply.attribution["turn_complete"]) == ("p1", True)
     assert "said by the hook" not in "".join(r.to_json() for r in records)
 
+    # Nothing recorded from Droid names a turn or a channel on a message, or a turn, a
+    # channel, or a final message in a hook payload. Where one is named it is not read.
+    named_path = tmp_path / "named.jsonl"
+    named_entries = [
+        {"type": "session_start", "id": "named", "timestamp": "2026-11-11T10:00:00Z"},
+        {
+            "type": "message",
+            "id": "r1",
+            "timestamp": "2026-11-11T10:00:02Z",
+            "turnId": "t9",
+            "channel": "final",
+            "message": {
+                "role": "assistant",
+                "turnId": "t9",
+                "channel": "final",
+                "content": [{"type": "text", "text": "Done."}],
+            },
+        },
+    ]
+    named_path.write_text("\n".join(json.dumps(entry) for entry in named_entries) + "\n")
+    named_reply = by_key(DroidAdapter().from_transcript(named_path))[("assistant_msg", "r1")]
+    assert named_reply.attribution == {"message_id": "r1", "has_tool_calls": False}
+    payload = {
+        "session_id": "abc-123",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "hi",
+        "message_id": "m7",
+        "turn_id": "t9",
+        "channel": "final",
+        "final_message_id": "m8",
+    }
+    (prompt,) = DroidAdapter().from_hook(payload)
+    assert prompt.attribution == {"message_id": "m7"}
+
 
 def seen_by(entry: dict, visibility: str) -> dict:
     """The entry as Droid marks one that the user and the agent did not both see."""
@@ -314,7 +342,7 @@ def returns(entry_id: str, tool_id: str, at: str, **part) -> dict:
     }
 
 
-def test_droid_transcript_keeps_who_saw_a_text_and_which_script_made_a_call(tmp_path):
+def test_droid_transcript_visibility_script_calls_and_notices(tmp_path):
     # As Droid writes them. Text it gives the agent and does not show the user is
     # `llm_only`, and what a person or a calling agent wrote has no visibility. A call a
     # Script made is `user_only` and names the Script's own call.
@@ -344,33 +372,33 @@ def test_droid_transcript_keeps_who_saw_a_text_and_which_script_made_a_call(tmp_
         "outer_tool_use_id": "outer",
     }
 
-
-def test_droid_notice_only_the_user_saw_is_a_note_inside_its_turn(tmp_path):
-    # As Droid writes it. The provider refuses a request, Droid says so on the user's screen
-    # in a message marked `user_only`, and the agent, which is not given that text, goes on.
+    # The provider refuses a request, Droid says so on the user's screen in a message marked
+    # `user_only`, and the agent, which is not given that text, goes on.
     refused = "The model provider declined this request again."
-    entries = [
+    notice_entries = [
         {"type": "session_start", "id": "notice", "timestamp": "2026-11-13T10:00:00Z"},
         said("p1", "user", "Run it.", "2026-11-13T10:00:01Z"),
         seen_by(said("n1", "user", refused, "2026-11-13T10:00:02Z"), "user_only"),
         said("r1", "assistant", "Done.", "2026-11-13T10:00:03Z"),
         {"type": "agent_turn_outcome", "turnId": "p1", "reason": "completed", "resultKind": "text"},
     ]
-    records = DroidAdapter().from_transcript(write(tmp_path / "notice.jsonl", entries))
-    assert keys_of(records) == [
+    notice_records = DroidAdapter().from_transcript(
+        write(tmp_path / "notice.jsonl", notice_entries)
+    )
+    assert keys_of(notice_records) == [
         ("session_start", "notice"),
         ("user_msg", "p1"),
         ("note", "n1"),
         ("assistant_msg", "r1"),
         ("outcome", "p1"),
     ]
-    r = by_key(records)
-    assert r[("note", "n1")].content == refused
-    assert r[("note", "n1")].payload == {"visibility": "user_only"}
+    nr = by_key(notice_records)
+    assert nr[("note", "n1")].content == refused
+    assert nr[("note", "n1")].payload == {"visibility": "user_only"}
     # The agent was not given the notice, so no turn ends at it: the prompt before it and
     # the reply after it are both of the turn the outcome names.
     for key in (("user_msg", "p1"), ("note", "n1"), ("assistant_msg", "r1")):
-        attribution = r[key].attribution
+        attribution = nr[key].attribution
         assert attribution is not None
         assert (attribution["turn_id"], attribution["turn_complete"]) == ("p1", True)
 
@@ -426,49 +454,6 @@ def test_droid_tool_result_is_the_text_the_agent_got(tmp_path):
     assert covered(records)["adapter_version"] == "droid_transcript_v4"
 
 
-def test_droid_attribution_holds_only_what_droid_sends(tmp_path):
-    # Nothing recorded from Droid names a turn or a channel on a message, or a turn, a
-    # channel, or a final message in a hook payload. Where one is named it is not read.
-    path = tmp_path / "named.jsonl"
-    entries = [
-        {"type": "session_start", "id": "named", "timestamp": "2026-11-11T10:00:00Z"},
-        {
-            "type": "message",
-            "id": "r1",
-            "timestamp": "2026-11-11T10:00:02Z",
-            "turnId": "t9",
-            "channel": "final",
-            "message": {
-                "role": "assistant",
-                "turnId": "t9",
-                "channel": "final",
-                "content": [{"type": "text", "text": "Done."}],
-            },
-        },
-    ]
-    path.write_text("\n".join(json.dumps(entry) for entry in entries) + "\n")
-    reply = by_key(DroidAdapter().from_transcript(path))[("assistant_msg", "r1")]
-    assert reply.attribution == {"message_id": "r1", "has_tool_calls": False}
-    payload = {
-        "session_id": "abc-123",
-        "hook_event_name": "UserPromptSubmit",
-        "prompt": "hi",
-        "message_id": "m7",
-        "turn_id": "t9",
-        "channel": "final",
-        "final_message_id": "m8",
-    }
-    (prompt,) = DroidAdapter().from_hook(payload)
-    assert prompt.attribution == {"message_id": "m7"}
-
-
-def test_droid_transcript_rejects_other_files(tmp_path):
-    other = tmp_path / "worker-transcripts.json"
-    other.write_text("{}")
-    with pytest.raises(UnsupportedTranscript):
-        DroidAdapter().from_transcript(other)
-
-
 # Droid hooks
 
 
@@ -483,9 +468,8 @@ def hook(event: str, **extra) -> dict:
     }
 
 
-def test_droid_session_start_hook():
-    records = DroidAdapter().from_hook(hook("SessionStart", source="resume", message_id="m0"))
-    (r,) = records
+def test_droid_session_start_hook_variants_and_caller():
+    (r,) = DroidAdapter().from_hook(hook("SessionStart", source="resume", message_id="m0"))
     assert r.kind == "session_start"
     assert r.source_key == "SessionStart:resume:m0"
     assert r.harness_session_id == "abc-123"
@@ -503,33 +487,33 @@ def test_droid_session_start_hook():
         "permission_mode": "default",
     }
 
-
-def test_droid_start_hook_of_a_session_another_session_started_names_the_caller():
     # What Droid sends for a session the Task tool started: once at its start and, within a
     # second and before anything is said, once more as a resume that names no message.
     for source in ("startup", "resume"):
         payload = hook("SessionStart", source=source, calling_session_id="parent-1")
-        (r,) = DroidAdapter().from_hook(payload)
-        assert r.session is not None
-        assert r.session.metadata == {
+        (called,) = DroidAdapter().from_hook(payload)
+        assert called.session is not None
+        assert called.session.metadata == {
             "transcript_path": "/Users/tester/.factory/sessions/x/abc-123.jsonl",
             "permission_mode": "default",
             "calling_session_id": "parent-1",
         }
-        assert r.payload is not None
-        assert r.payload["calling_session_id"] == "parent-1"
+        assert called.payload is not None
+        assert called.payload["calling_session_id"] == "parent-1"
     # No other hook of such a session names the caller, and none is made up for one.
     (prompt,) = DroidAdapter().from_hook(hook("UserPromptSubmit", prompt="hi", message_id="m1"))
     assert prompt.session is not None
     assert "calling_session_id" not in (prompt.session.metadata or {})
 
-
-def test_droid_startup_hook_is_the_start_the_transcript_records():
     # A session starts once, and the transcript's first entry names that start by the
     # session's id. The hook says the same thing, so it says it under the same key.
-    (r,) = DroidAdapter().from_hook(hook("SessionStart", source="startup"))
-    assert (r.kind, r.source_key) == ("session_start", "abc-123")
-    assert r.payload == {"hook": "SessionStart", "source": "startup", "permission_mode": "default"}
+    (startup,) = DroidAdapter().from_hook(hook("SessionStart", source="startup"))
+    assert (startup.kind, startup.source_key) == ("session_start", "abc-123")
+    assert startup.payload == {
+        "hook": "SessionStart",
+        "source": "startup",
+        "permission_mode": "default",
+    }
     # `/clear` starts a new session too, and in a terminal its start says so.
     (cleared,) = DroidAdapter().from_hook(
         hook("SessionStart", source="clear", previous_session_id="abc-122")
@@ -542,53 +526,17 @@ def test_droid_startup_hook_is_the_start_the_transcript_records():
     assert unsaid.source_key == "SessionStart:startup:m0"
 
 
-def test_droid_prompt_hook():
+def test_droid_prompt_hook_text_and_non_text():
     (r,) = DroidAdapter().from_hook(hook("UserPromptSubmit", prompt="hi there", message_id="m1"))
     assert (r.kind, r.content, r.source_key) == ("user_msg", "hi there", "m1")
     assert r.payload is not None
     assert "prompt" not in r.payload
 
-
-def test_droid_prompt_hook_flattens_a_prompt_that_is_not_text():
     parts = [{"type": "text", "text": "look at this"}, {"type": "image", "source": "clipboard"}]
     (r,) = DroidAdapter().from_hook(hook("UserPromptSubmit", prompt=parts, message_id="m2"))
     assert r.content == 'look at this\n{"source": "clipboard", "type": "image"}'
     (r,) = DroidAdapter().from_hook(hook("UserPromptSubmit", message_id="m3"))
     assert r.content == ""
-
-
-def test_droid_post_tool_hook_records_nothing():
-    # Droid names no call in this hook, so what it wrote could not be told from the
-    # transcript's record of the same call. The transcript is the record of tool calls.
-    payload = hook(
-        "PostToolUse",
-        tool_name="Read",
-        tool_input={"file_path": "/x"},
-        tool_response=[{"type": "text", "text": "data"}],
-    )
-    assert DroidAdapter().from_hook(payload) == []
-    assert DroidAdapter().from_hook({**payload, "tool_use_id": "toolu_9"}) == []
-
-
-def test_droid_pre_tool_hook_is_off_by_default():
-    payload = hook("PreToolUse", tool_name="Read", tool_input={})
-    assert DroidAdapter().from_hook(payload) == []
-    (note,) = DroidAdapter(record_pre_tool=True).from_hook(payload)
-    assert (note.kind, note.source_key) == ("note", f"PreToolUse:{note.ts.isoformat()}")
-    assert note.content == "Read {}"
-
-
-def test_droid_subagent_stop_hook_records_nothing():
-    # Droid sends a finished task's name and result and names neither the task nor a
-    # message. The parent's transcript gains a message that holds both, so what the hook
-    # wrote could not be told from the transcript's record of the same task.
-    payload = hook(
-        "SubagentStop",
-        stop_hook_active=False,
-        task_name="Explore the capture path",
-        task_result="A report of some thousand words.",
-    )
-    assert DroidAdapter().from_hook(payload) == []
 
 
 @pytest.mark.parametrize("event", ["Notification", "PreToolUse", "BrandNewEvent"])
@@ -605,16 +553,33 @@ def test_droid_hooks_one_message_can_raise_twice_are_separate_events(event, monk
     assert first.attribution == {"message_id": "m7"}
 
 
-@pytest.mark.parametrize("event", ["Stop"])
-def test_droid_turn_end_hooks_record_nothing(event):
-    assert DroidAdapter().from_hook(hook(event, stop_hook_active=False)) == []
+def test_droid_hook_event_filtering_and_transcript_due():
+    adapter = DroidAdapter()
 
+    # Droid names no call in PostToolUse; the transcript is the record of tool calls.
+    post_payload = hook(
+        "PostToolUse",
+        tool_name="Read",
+        tool_input={"file_path": "/x"},
+        tool_response=[{"type": "text", "text": "data"}],
+    )
+    assert adapter.from_hook(post_payload) == []
+    assert adapter.from_hook({**post_payload, "tool_use_id": "toolu_9"}) == []
 
-def test_droid_says_at_which_hooks_its_transcript_is_read():
+    # PreToolUse is off by default and emits a note when opted in.
+    pre_payload = hook("PreToolUse", tool_name="Read", tool_input={})
+    assert adapter.from_hook(pre_payload) == []
+    (note,) = DroidAdapter(record_pre_tool=True).from_hook(pre_payload)
+    assert (note.kind, note.source_key) == ("note", f"PreToolUse:{note.ts.isoformat()}")
+    assert note.content == "Read {}"
+
+    # Stop emits no event of its own; it triggers a transcript read instead.
+    assert adapter.from_hook(hook("Stop", stop_hook_active=False)) == []
+
     # The reply is on disk when Stop runs and the last turn's outcome when the session ends.
     transcript = Path("/Users/tester/.factory/sessions/x/abc-123.jsonl")
     for event in ("Stop", "SessionEnd"):
-        assert DroidAdapter().transcript_due(hook(event)) == transcript
+        assert adapter.transcript_due(hook(event)) == transcript
     for event in (
         "SessionStart",
         "UserPromptSubmit",
@@ -624,12 +589,10 @@ def test_droid_says_at_which_hooks_its_transcript_is_read():
         "PreToolUse",
         "PostToolUse",
     ):
-        assert DroidAdapter().transcript_due(hook(event)) is None
-    assert DroidAdapter().transcript_due({"session_id": "s", "hook_event_name": "Stop"}) is None
+        assert adapter.transcript_due(hook(event)) is None
+    assert adapter.transcript_due({"session_id": "s", "hook_event_name": "Stop"}) is None
 
-
-def test_droid_names_the_hook_events_capture_needs():
-    # Those at which the adapter records something or reads the transcript, and no other.
+    # HOOK_EVENTS names the events at which the adapter records something or reads the transcript.
     known = [
         "SessionStart",
         "SessionEnd",
@@ -641,7 +604,6 @@ def test_droid_names_the_hook_events_capture_needs():
         "PostToolUse",
         "SubagentStop",
     ]
-    adapter = DroidAdapter()
     needed = [
         event
         for event in known
@@ -659,7 +621,7 @@ def test_droid_names_the_hook_events_capture_needs():
     assert list(noting.hook_events) == known[:7]
 
 
-def test_droid_precompact_and_session_end():
+def test_droid_precompact_and_session_end_hooks():
     (c,) = DroidAdapter().from_hook(
         hook("PreCompact", trigger="auto", custom_instructions="keep decisions", message_id="m3")
     )
@@ -668,33 +630,7 @@ def test_droid_precompact_and_session_end():
     assert (c.kind, c.content, c.source_key) == ("note", "keep decisions", "PreCompact:m3")
     assert c.payload is not None
     assert c.payload["trigger"] == "auto"
-    (e,) = DroidAdapter().from_hook(hook("SessionEnd", reason="exit"))
-    assert e.kind == "session_end"
-    assert e.payload == {"hook": "SessionEnd", "reason": "exit", "permission_mode": "default"}
 
-
-def test_droid_session_end_is_placed_by_the_last_message():
-    # What Droid sends when it ends a session nobody has used for half an hour. The id is
-    # that of the session's last message, which the hook for a resume names too.
-    payload = hook(
-        "SessionEnd", reason="other", message_id="m9", message_count=4, session_duration_ms=9.5
-    )
-    (e,) = DroidAdapter().from_hook(payload)
-    assert (e.kind, e.source_key, e.content) == ("session_end", "SessionEnd:m9", None)
-    assert e.payload == {
-        "hook": "SessionEnd",
-        "reason": "other",
-        "message_id": "m9",
-        "message_count": 4,
-        "session_duration_ms": 9.5,
-        "permission_mode": "default",
-    }
-    # Ended again with nothing said since, the session has ended nowhere new.
-    (again,) = DroidAdapter().from_hook(payload)
-    assert again.source_key == e.source_key
-
-
-def test_droid_precompact_instructions_that_are_not_text_become_text():
     (as_object,) = DroidAdapter().from_hook(
         hook("PreCompact", custom_instructions={"keep": "decisions"}, message_id="m4")
     )
@@ -710,8 +646,35 @@ def test_droid_precompact_instructions_that_are_not_text_become_text():
     (empty,) = DroidAdapter().from_hook(hook("PreCompact", custom_instructions="", message_id="m6"))
     assert empty.content is None
 
+    (e,) = DroidAdapter().from_hook(hook("SessionEnd", reason="exit"))
+    assert e.kind == "session_end"
+    assert e.payload == {"hook": "SessionEnd", "reason": "exit", "permission_mode": "default"}
 
-def test_droid_notification_hook_keeps_what_it_said():
+    # What Droid sends when it ends a session nobody has used for half an hour. The id is
+    # that of the session's last message, which the hook for a resume names too.
+    payload = hook(
+        "SessionEnd", reason="other", message_id="m9", message_count=4, session_duration_ms=9.5
+    )
+    (placed,) = DroidAdapter().from_hook(payload)
+    assert (placed.kind, placed.source_key, placed.content) == (
+        "session_end",
+        "SessionEnd:m9",
+        None,
+    )
+    assert placed.payload == {
+        "hook": "SessionEnd",
+        "reason": "other",
+        "message_id": "m9",
+        "message_count": 4,
+        "session_duration_ms": 9.5,
+        "permission_mode": "default",
+    }
+    # Ended again with nothing said since, the session has ended nowhere new.
+    (again,) = DroidAdapter().from_hook(payload)
+    assert again.source_key == placed.source_key
+
+
+def test_droid_notification_unknown_hook_and_missing_identity():
     (n,) = DroidAdapter().from_hook(
         hook(
             "Notification",
@@ -724,15 +687,11 @@ def test_droid_notification_hook_keeps_what_it_said():
     assert n.payload["notification_type"] == "elicitation_dialog"
     assert n.attribution == {}
 
+    (unknown,) = DroidAdapter().from_hook(hook("BrandNewEvent", detail=1))
+    assert unknown.kind == "note"
+    assert unknown.payload is not None
+    assert unknown.payload["detail"] == 1
 
-def test_droid_unknown_hook_becomes_a_note():
-    (n,) = DroidAdapter().from_hook(hook("BrandNewEvent", detail=1))
-    assert n.kind == "note"
-    assert n.payload is not None
-    assert n.payload["detail"] == 1
-
-
-def test_droid_hook_requires_identity():
     with pytest.raises(ValueError, match="session_id"):
         DroidAdapter().from_hook({"hook_event_name": "Stop"})
 

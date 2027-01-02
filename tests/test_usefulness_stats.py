@@ -46,7 +46,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # ---------------------------------------------------------------------------
 
 
-def test_stats_module_uses_stdlib_only() -> None:
+def test_usefulness_package_hygiene_and_isolation() -> None:
     stats_path = REPO_ROOT / "src" / "agent_memory" / "usefulness" / "stats.py"
     tree = ast.parse(stats_path.read_text(encoding="utf-8"))
     imported: set[str] = set()
@@ -61,13 +61,11 @@ def test_stats_module_uses_stdlib_only() -> None:
     non_stdlib = imported - sys.stdlib_module_names
     assert non_stdlib == set(), f"unexpected non-stdlib imports: {sorted(non_stdlib)}"
 
-
-def test_judge_and_admission_do_not_import_usefulness() -> None:
     for pkg in ("judge", "admission"):
         pkg_dir = REPO_ROOT / "src" / "agent_memory" / pkg
         for path in pkg_dir.rglob("*.py"):
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
+            pkg_tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(pkg_tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         assert "usefulness" not in alias.name.split("."), str(path)
@@ -76,33 +74,11 @@ def test_judge_and_admission_do_not_import_usefulness() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Quantiles (Hyndman & Fan type 7 / R default)
-# ---------------------------------------------------------------------------
-
-
-def test_quantile_worked_examples() -> None:
-    # Odd n = 5: [10, 20, 30, 40, 50]; pos = (5 - 1) * q = 4 * q.
-    odd = [50.0, 10.0, 40.0, 20.0, 30.0]
-    assert quantile(odd, 0.0) == pytest.approx(10.0)
-    assert quantile(odd, 0.25) == pytest.approx(20.0)
-    assert quantile(odd, 0.5) == pytest.approx(30.0)
-    assert quantile(odd, 0.9) == pytest.approx(46.0)  # 40 + 0.6 * (50 - 40)
-    assert quantile(odd, 0.95) == pytest.approx(48.0)  # 40 + 0.8 * (50 - 40)
-    assert quantile(odd, 1.0) == pytest.approx(50.0)
-
-    # Even n = 4: [1, 2, 4, 10]; pos = 3 * q.
-    even = [10.0, 1.0, 4.0, 2.0]
-    assert quantile(even, 0.5) == pytest.approx(3.0)  # 2 + 0.5 * (4 - 2)
-    assert quantile(even, 0.9) == pytest.approx(8.2)  # 4 + 0.7 * (10 - 4)
-    assert quantile([42.0], 0.95) == pytest.approx(42.0)
-
-
-# ---------------------------------------------------------------------------
 # Exact paired tests (small samples)
 # ---------------------------------------------------------------------------
 
 
-def test_exact_binomial_and_mcnemar_worked_examples() -> None:
+def test_exact_paired_tests_worked_examples() -> None:
     # Classic small-sample McNemar table: n11=3, n10=7, n01=1, n00=2 (k=8 discordant).
     # Exact P(X <= 1 | Bin(8, 0.5)) = (C(8,0) + C(8,1)) / 256 = 9 / 256 = 0.03515625.
     # Exact two-sided p = 18 / 256 = 9 / 128 = 0.0703125.
@@ -141,8 +117,6 @@ def test_exact_binomial_and_mcnemar_worked_examples() -> None:
     # Large k does not overflow floating point.
     assert exact_binomial_two_sided_p(750, 1500) == pytest.approx(1.0)
 
-
-def test_exact_family_sign_test_respects_families_vs_repeats() -> None:
     # Two families repeated 5 times identically: naive McNemar treats 10 pairs as
     # independent (p = 2/1024 = 1/512), while family sign test sees 2 families (p = 2/4 = 0.5).
     repeated = [BinaryPair("fam_a", True, False) for _ in range(5)] + [
@@ -267,83 +241,75 @@ def test_cluster_summary_worked_examples() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_paired_success_exact_finite_bootstrap_distribution() -> None:
-    # Two families with unequal sizes:
-    #   A: 3 pairs of (True, False) -> diff sum = +3, count = 3
-    #   B: 1 pair of (False, True)  -> diff sum = -1, count = 1
-    # Point estimate: (3 - 1) / 4 = +0.5.
-    # Exact whole-family bootstrap draws (each prob 0.25):
-    #   (A, A) -> +6 / 6 = +1.0
-    #   (A, B) -> +2 / 4 = +0.5
-    #   (B, A) -> +2 / 4 = +0.5
-    #   (B, B) -> -2 / 2 = -1.0
-    # Exact 95% percentile CI is [-1.0, +1.0].
-    pairs = [
+def test_paired_success_summary_bootstrap_missing_and_determinism() -> None:
+    # 1. Exact finite whole-family bootstrap distribution with unequal family sizes:
+    #    A: 3 pairs of (True, False) -> diff sum = +3, count = 3
+    #    B: 1 pair of (False, True)  -> diff sum = -1, count = 1
+    #    Point estimate: (3 - 1) / 4 = +0.5.
+    #    Exact draws (each prob 0.25): (A,A)->+1.0, (A,B)/(B,A)->+0.5, (B,B)->-1.0.
+    #    Exact 95% percentile CI is [-1.0, +1.0].
+    finite_pairs = [
         BinaryPair("A", True, False, task_id="t1"),
         BinaryPair("A", True, False, task_id="t1"),
         BinaryPair("A", True, False, task_id="t1"),
         BinaryPair("B", False, True, task_id="t2"),
     ]
-    res = paired_success_summary(pairs, seed=12345, n_resamples=10_000, confidence=0.95)
-    assert res.n_pairs == 4
-    assert res.n_missing_pairs == 0
-    assert res.memory_rate == pytest.approx(0.75)
-    assert res.no_memory_rate == pytest.approx(0.25)
-    assert res.difference.estimate == pytest.approx(0.5)
-    assert res.difference.interval is not None
-    assert res.difference.interval.low == pytest.approx(-1.0)
-    assert res.difference.interval.high == pytest.approx(1.0)
-    assert res.clustering.n_families == 2
+    finite = paired_success_summary(finite_pairs, seed=12345, n_resamples=10_000, confidence=0.95)
+    assert finite.n_pairs == 4
+    assert finite.n_missing_pairs == 0
+    assert finite.memory_rate == pytest.approx(0.75)
+    assert finite.no_memory_rate == pytest.approx(0.25)
+    assert finite.difference.estimate == pytest.approx(0.5)
+    assert finite.difference.interval is not None
+    assert finite.difference.interval.low == pytest.approx(-1.0)
+    assert finite.difference.interval.high == pytest.approx(1.0)
+    assert finite.clustering.n_families == 2
     # sum(m^2) = 9 + 1 = 10 -> m_w = 2.5 -> DEFF = 2.5 -> N_eff = 4 / 2.5 = 1.6.
-    assert res.clustering.effective_sample_size == pytest.approx(1.6)
+    assert finite.clustering.effective_sample_size == pytest.approx(1.6)
 
-
-def test_paired_success_bootstrap_keeps_repeated_trials_in_family() -> None:
-    # 8 families: 4 families with 4 identical (True, False) repeats (diff=+1) and
-    # 4 families with 4 identical (True, True) repeats (diff=0). N=32, G=8.
-    # Whole-family bootstrap distribution is (1/8) * Binomial(8, 0.5):
-    #   P(X = 0) = 1/256 = 0.0039 < 0.025
-    #   P(X <= 1) = 9/256 = 0.0352 > 0.025
-    # So exact 95% percentile CI is [1/8, 7/8] = [0.125, 0.875].
-    # (An unclustered pair-level bootstrap would falsely narrow it to [0.3125, 0.6875].)
-    pairs: list[BinaryPair] = []
+    # 2. Whole-family bootstrap keeps repeated trials inside their family:
+    #    8 families (4 with 4 (True, False) repeats, 4 with 4 (True, True) repeats); N=32, G=8.
+    #    Whole-family bootstrap distribution is (1/8) * Binomial(8, 0.5):
+    #    exact 95% CI is [1/8, 7/8] = [0.125, 0.875].
+    #    (An unclustered pair-level bootstrap would falsely narrow it to [0.3125, 0.6875].)
+    repeated_pairs: list[BinaryPair] = []
     for i in range(4):
-        pairs.extend(BinaryPair(f"win_{i}", True, False) for _ in range(4))
+        repeated_pairs.extend(BinaryPair(f"win_{i}", True, False) for _ in range(4))
     for i in range(4):
-        pairs.extend(BinaryPair(f"tie_{i}", True, True) for _ in range(4))
+        repeated_pairs.extend(BinaryPair(f"tie_{i}", True, True) for _ in range(4))
 
-    res = paired_success_summary(pairs, seed=2026, n_resamples=20_000, confidence=0.95)
-    assert res.n_pairs == 32
-    assert res.clustering.n_families == 8
-    assert res.clustering.effective_sample_size == pytest.approx(8.0)
-    assert res.difference.estimate == pytest.approx(0.5)
-    assert res.difference.interval is not None
-    assert res.difference.interval.low == pytest.approx(0.125)
-    assert res.difference.interval.high == pytest.approx(0.875)
+    repeated = paired_success_summary(
+        repeated_pairs, seed=2026, n_resamples=20_000, confidence=0.95
+    )
+    assert repeated.n_pairs == 32
+    assert repeated.clustering.n_families == 8
+    assert repeated.clustering.effective_sample_size == pytest.approx(8.0)
+    assert repeated.difference.estimate == pytest.approx(0.5)
+    assert repeated.difference.interval is not None
+    assert repeated.difference.interval.low == pytest.approx(0.125)
+    assert repeated.difference.interval.high == pytest.approx(0.875)
 
-
-def test_paired_success_missing_values_excluded_and_counted() -> None:
-    pairs = [
+    # 3. Missing values are excluded and counted, never coerced to False / 0.0.
+    missing_pairs = [
         BinaryPair("f1", True, False),
         BinaryPair("f2", False, False),
         BinaryPair("f3", True, None),  # missing no_memory -> must not be read as False
         BinaryPair("f4", None, True),  # missing memory -> must not be read as False
         BinaryPair("f5", None, None),
     ]
-    res = paired_success_summary(pairs, seed=7, n_resamples=2_000)
-    assert res.n_total_pairs == 5
-    assert res.n_pairs == 2
-    assert res.n_missing_pairs == 3
-    assert res.n_missing_memory == 2
-    assert res.n_missing_no_memory == 2
-    assert res.memory_successes == 1
-    assert res.no_memory_successes == 0
-    assert res.memory_rate == pytest.approx(0.5)
-    assert res.no_memory_rate == pytest.approx(0.0)
-    assert res.difference.estimate == pytest.approx(0.5)
-    assert res.clustering.n_families == 2
+    missing = paired_success_summary(missing_pairs, seed=7, n_resamples=2_000)
+    assert missing.n_total_pairs == 5
+    assert missing.n_pairs == 2
+    assert missing.n_missing_pairs == 3
+    assert missing.n_missing_memory == 2
+    assert missing.n_missing_no_memory == 2
+    assert missing.memory_successes == 1
+    assert missing.no_memory_successes == 0
+    assert missing.memory_rate == pytest.approx(0.5)
+    assert missing.no_memory_rate == pytest.approx(0.0)
+    assert missing.difference.estimate == pytest.approx(0.5)
+    assert missing.clustering.n_families == 2
 
-    # All missing -> None estimates, never 0.0.
     all_missing = paired_success_summary(
         [BinaryPair("f1", None, True), BinaryPair("f2", True, None)],
         seed=7,
@@ -357,9 +323,8 @@ def test_paired_success_missing_values_excluded_and_counted() -> None:
     assert all_missing.difference.interval is None
     assert all_missing.clustering.effective_sample_size == 0.0
 
-
-def test_paired_success_seed_determinism_and_order_invariance() -> None:
-    pairs = [
+    # 4. Seed determinism and input-order invariance.
+    det_pairs = [
         BinaryPair("f1", True, False),
         BinaryPair("f2", True, True),
         BinaryPair("f3", False, True),
@@ -367,8 +332,8 @@ def test_paired_success_seed_determinism_and_order_invariance() -> None:
         BinaryPair("f5", False, False),
         BinaryPair("f6", True, False),
     ]
-    a = paired_success_summary(pairs, seed=99, n_resamples=4_000)
-    b = paired_success_summary(list(reversed(pairs)), seed=99, n_resamples=4_000)
+    a = paired_success_summary(det_pairs, seed=99, n_resamples=4_000)
+    b = paired_success_summary(list(reversed(det_pairs)), seed=99, n_resamples=4_000)
     assert a == b
 
 
@@ -532,11 +497,27 @@ def test_paired_numeric_cluster_bootstrap_and_zero_denominator() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Secondary rate intervals (Wilson score and family-clustered bootstrap)
+# Univariate summaries: quantiles, Wilson score, and family-clustered rates
 # ---------------------------------------------------------------------------
 
 
-def test_wilson_interval_and_clustered_rate_worked_examples() -> None:
+def test_quantile_wilson_and_clustered_rate_worked_examples() -> None:
+    # Quantiles (Hyndman & Fan type 7 / R default):
+    # Odd n = 5: [10, 20, 30, 40, 50]; pos = (5 - 1) * q = 4 * q.
+    odd = [50.0, 10.0, 40.0, 20.0, 30.0]
+    assert quantile(odd, 0.0) == pytest.approx(10.0)
+    assert quantile(odd, 0.25) == pytest.approx(20.0)
+    assert quantile(odd, 0.5) == pytest.approx(30.0)
+    assert quantile(odd, 0.9) == pytest.approx(46.0)  # 40 + 0.6 * (50 - 40)
+    assert quantile(odd, 0.95) == pytest.approx(48.0)  # 40 + 0.8 * (50 - 40)
+    assert quantile(odd, 1.0) == pytest.approx(50.0)
+
+    # Even n = 4: [1, 2, 4, 10]; pos = 3 * q.
+    even = [10.0, 1.0, 4.0, 2.0]
+    assert quantile(even, 0.5) == pytest.approx(3.0)  # 2 + 0.5 * (4 - 2)
+    assert quantile(even, 0.9) == pytest.approx(8.2)  # 4 + 0.7 * (10 - 4)
+    assert quantile([42.0], 0.95) == pytest.approx(42.0)
+
     # Closed-form Wilson 95% CI for 3 / 10 (matches R prop.test(3, 10, correct=FALSE)).
     iv = wilson_interval(3, 10, confidence=0.95)
     assert iv is not None

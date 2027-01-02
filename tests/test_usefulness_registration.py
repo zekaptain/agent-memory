@@ -364,7 +364,7 @@ def _ok_adapter(
 # ---------------------------------------------------------------------------
 
 
-def test_freeze_writes_complete_registration_and_binds_hashes(tmp_path: Path) -> None:
+def test_freeze_writes_complete_registration_write_once_and_verify_helpers(tmp_path: Path) -> None:
     fx = _setup_run_fixtures(tmp_path)
     res = freeze_registration(fx["exp_home"], fx["run_id"], fx["spec"])
 
@@ -413,10 +413,51 @@ def test_freeze_writes_complete_registration_and_binds_hashes(tmp_path: Path) ->
     assert loaded.registration_sha256 == res.registration_sha256
     assert loaded.registration == reg
 
+    # Write-once: cannot be frozen twice or overwritten through the store
+    original_bytes = res.registration_path.read_bytes()
+    with pytest.raises(UsefulnessError, match="already exists and cannot be overwritten"):
+        freeze_registration(fx["exp_home"], fx["run_id"], fx["spec"])
+    with pytest.raises(UsefulnessError, match="already exists and cannot be overwritten"):
+        store.write_registration({"mutated": True})
+    assert res.registration_path.read_bytes() == original_bytes
+    assert store.registration_sha256() == res.registration_sha256
 
-@pytest.mark.parametrize(
-    "drop_path",
-    [
+    # Artifact check, wording hash stability, and direct verify_registration_for_trial
+    checked = verify_registration_artifacts(fx["exp_home"], fx["run_id"])
+    assert checked.registration_sha256 == res.registration_sha256
+
+    w1 = build_memory_tool_wording(CUSTOM_INSTRUCTIONS, CUSTOM_DESCRIPTIONS)
+    w2 = build_memory_tool_wording(
+        CUSTOM_INSTRUCTIONS,
+        dict(reversed(list(CUSTOM_DESCRIPTIONS.items()))),
+    )
+    assert w1["sha256"] == w2["sha256"]
+
+    verified = verify_registration_for_trial(
+        fx["exp_home"],
+        fx["run_id"],
+        harness="scripted",
+        harness_version=fx["harness_version"],
+        repo_commit=fx["repo_commit"],
+        hardware_class=fx["hardware_class"],
+        allowed_base_tools=DEFAULT_BASE_TOOLS,
+        memory_server_name="agent-memory",
+        config_overrides=default_trial_config_overrides("high"),
+        model="local-test-model",
+        reasoning_effort="high",
+        wall_time_limit_s=60.0,
+        arm="memory",
+    )
+    assert verified.registration_sha256 == res.registration_sha256
+    assert verified.memory_tools_instructions == CUSTOM_INSTRUCTIONS
+    assert verified.memory_tools_descriptions == CUSTOM_DESCRIPTIONS
+
+
+def test_freeze_refuses_missing_required_fields_and_invalid_specs(tmp_path: Path) -> None:
+    fx = _setup_run_fixtures(tmp_path)
+    store = UsefulnessRunStore(fx["exp_home"], fx["run_id"])
+
+    required_drop_paths: tuple[tuple[str, ...], ...] = (
         ("primary_endpoint",),
         ("primary_endpoint", "endpoint"),
         ("primary_endpoint", "practical_benefit_threshold"),
@@ -458,27 +499,17 @@ def test_freeze_writes_complete_registration_and_binds_hashes(tmp_path: Path) ->
         ("stopping_rule", "stop_at"),
         ("stopping_rule", "safety_stop_harmful_uses"),
         ("stopping_rule", "sequential_error_control"),
-    ],
-)
-def test_freeze_refuses_when_required_field_is_missing(
-    tmp_path: Path, drop_path: tuple[str, ...]
-) -> None:
-    fx = _setup_run_fixtures(tmp_path)
-    broken = copy.deepcopy(fx["spec"])
-    cursor: Any = broken
-    for key in drop_path[:-1]:
-        cursor = cursor[key]
-    del cursor[drop_path[-1]]
+    )
+    for drop_path in required_drop_paths:
+        broken = copy.deepcopy(fx["spec"])
+        cursor: Any = broken
+        for key in drop_path[:-1]:
+            cursor = cursor[key]
+        del cursor[drop_path[-1]]
 
-    with pytest.raises(UsefulnessError):
-        freeze_registration(fx["exp_home"], fx["run_id"], broken)
-
-    store = UsefulnessRunStore(fx["exp_home"], fx["run_id"])
-    assert not store.registration_path.exists()
-
-
-def test_freeze_refuses_invalid_limits_trials_per_task_or_artifact_mismatch(tmp_path: Path) -> None:
-    fx = _setup_run_fixtures(tmp_path)
+        with pytest.raises(UsefulnessError):
+            freeze_registration(fx["exp_home"], fx["run_id"], broken)
+        assert not store.registration_path.exists()
 
     # Unknown enforced limit name
     bad_limits = copy.deepcopy(fx["spec"])
@@ -507,35 +538,15 @@ def test_freeze_refuses_invalid_limits_trials_per_task_or_artifact_mismatch(tmp_
     # Missing task manifest for another run id
     with pytest.raises(UsefulnessError):
         freeze_registration(fx["exp_home"], "run-without-manifest", fx["spec"])
+    assert not store.registration_path.exists()
 
 
 # ---------------------------------------------------------------------------
-# 2. Registration is write-once and cannot be overwritten through the store
+# 2. Held-out trials refused without registration; record carries sha256
 # ---------------------------------------------------------------------------
 
 
-def test_registration_cannot_be_written_twice_or_changed_through_store(tmp_path: Path) -> None:
-    fx = _setup_run_fixtures(tmp_path)
-    first = freeze_registration(fx["exp_home"], fx["run_id"], fx["spec"])
-    original_bytes = first.registration_path.read_bytes()
-
-    with pytest.raises(UsefulnessError, match="already exists and cannot be overwritten"):
-        freeze_registration(fx["exp_home"], fx["run_id"], fx["spec"])
-
-    store = UsefulnessRunStore(fx["exp_home"], fx["run_id"])
-    with pytest.raises(UsefulnessError, match="already exists and cannot be overwritten"):
-        store.write_registration({"mutated": True})
-
-    assert first.registration_path.read_bytes() == original_bytes
-    assert store.registration_sha256() == first.registration_sha256
-
-
-# ---------------------------------------------------------------------------
-# 3. Held-out trials refused without registration; record carries sha256
-# ---------------------------------------------------------------------------
-
-
-def test_held_out_trial_refused_without_registration_while_calibration_runs(tmp_path: Path) -> None:
+def test_held_out_registration_gate_before_and_after_freeze(tmp_path: Path) -> None:
     fx = _setup_run_fixtures(tmp_path)
     store = UsefulnessRunStore(fx["exp_home"], fx["run_id"])
 
@@ -573,12 +584,9 @@ def test_held_out_trial_refused_without_registration_while_calibration_runs(tmp_
     # Only the calibration trial directory exists.
     assert len(list(store.trials_dir.iterdir())) == 1
 
-
-def test_held_out_trial_runs_after_freeze_and_records_registration_sha256(tmp_path: Path) -> None:
-    fx = _setup_run_fixtures(tmp_path)
+    # Freeze registration, then held-out runs cleanly in both arms and binds sha256 + wording.
     frozen = freeze_registration(fx["exp_home"], fx["run_id"], fx["spec"])
 
-    # No-memory arm
     rec_no_mem = run_trial(
         fx["exp_home"],
         fx["run_id"],
@@ -628,36 +636,18 @@ def test_held_out_trial_runs_after_freeze_and_records_registration_sha256(tmp_pa
 
 
 # ---------------------------------------------------------------------------
-# 4. Trial refused when memory set, task manifest, environment, or wording drift
+# 3. Trial refused when memory set, task manifest, environment, or wording drift
 # ---------------------------------------------------------------------------
 
 
-def test_trial_refused_when_memory_set_drifts_from_registration(tmp_path: Path) -> None:
+def test_trial_refused_when_memory_set_or_task_manifest_drifts(tmp_path: Path) -> None:
     fx = _setup_run_fixtures(tmp_path)
     freeze_registration(fx["exp_home"], fx["run_id"], fx["spec"])
     store = UsefulnessRunStore(fx["exp_home"], fx["run_id"])
 
-    # Tamper with a blob inside the frozen memory set.
-    (store.memory_set_dir / "blobs" / "note.txt").write_text("tampered\n", encoding="utf-8")
-
-    with pytest.raises(UsefulnessError):
-        run_trial(
-            fx["exp_home"],
-            fx["run_id"],
-            fx["held_dir"],
-            _trial_config(fx, arm="memory"),
-            adapter=_ok_adapter(fx),
-        )
-    assert not store.trials_dir.exists() or not list(store.trials_dir.iterdir())
-
-
-def test_trial_refused_when_different_source_home_passed_in_memory_arm(tmp_path: Path) -> None:
-    fx = _setup_run_fixtures(tmp_path)
-    freeze_registration(fx["exp_home"], fx["run_id"], fx["spec"])
-
+    # Case A: different source_home passed in memory arm.
     other_home = tmp_path / "other-ledger"
     initialize_home(Config(home=other_home))
-
     with pytest.raises(UsefulnessError, match="does not match the registered memory set"):
         run_trial(
             fx["exp_home"],
@@ -667,33 +657,43 @@ def test_trial_refused_when_different_source_home_passed_in_memory_arm(tmp_path:
             adapter=_ok_adapter(fx),
         )
 
-
-def test_trial_refused_when_task_manifest_or_task_file_drifts(tmp_path: Path) -> None:
-    fx = _setup_run_fixtures(tmp_path)
-    freeze_registration(fx["exp_home"], fx["run_id"], fx["spec"])
-    store = UsefulnessRunStore(fx["exp_home"], fx["run_id"])
-
-    # Case A: task file altered on disk (caught even if verify_manifest=False is passed).
+    # Case B: task file altered on disk (caught even if verify_manifest=False is passed).
     (fx["held_dir"] / "request.md").write_text("Altered task request.\n", encoding="utf-8")
+    try:
+        with pytest.raises(UsefulnessError):
+            run_trial(
+                fx["exp_home"],
+                fx["run_id"],
+                fx["held_dir"],
+                _trial_config(fx, arm="no_memory", verify_manifest=False),
+                adapter=_ok_adapter(fx),
+            )
+    finally:
+        (fx["held_dir"] / "request.md").write_text("Solve task held-01.\n", encoding="utf-8")
+
+    # Case C: task-manifest.json itself altered on disk.
+    tm_text = store.task_manifest_path.read_text(encoding="utf-8")
+    store.task_manifest_path.write_text(tm_text + "\n", encoding="utf-8")
+    try:
+        with pytest.raises(UsefulnessError, match="task manifest no longer matches registration"):
+            run_trial(
+                fx["exp_home"],
+                fx["run_id"],
+                fx["held_dir"],
+                _trial_config(fx, arm="no_memory"),
+                adapter=_ok_adapter(fx),
+            )
+    finally:
+        store.task_manifest_path.write_text(tm_text, encoding="utf-8")
+
+    # Case D: blob tampered inside the frozen memory set.
+    (store.memory_set_dir / "blobs" / "note.txt").write_text("tampered\n", encoding="utf-8")
     with pytest.raises(UsefulnessError):
         run_trial(
             fx["exp_home"],
             fx["run_id"],
             fx["held_dir"],
-            _trial_config(fx, arm="no_memory", verify_manifest=False),
-            adapter=_ok_adapter(fx),
-        )
-    # Restore task file, then tamper with task-manifest.json itself.
-    (fx["held_dir"] / "request.md").write_text("Solve task held-01.\n", encoding="utf-8")
-    tm_text = store.task_manifest_path.read_text(encoding="utf-8")
-    store.task_manifest_path.write_text(tm_text + "\n", encoding="utf-8")
-
-    with pytest.raises(UsefulnessError, match="task manifest no longer matches registration"):
-        run_trial(
-            fx["exp_home"],
-            fx["run_id"],
-            fx["held_dir"],
-            _trial_config(fx, arm="no_memory"),
+            _trial_config(fx, arm="memory"),
             adapter=_ok_adapter(fx),
         )
     assert not store.trials_dir.exists() or not list(store.trials_dir.iterdir())
@@ -895,7 +895,9 @@ print(json.dumps({{
     return script
 
 
-def test_trial_memory_tools_serve_registered_custom_wording_over_stdio(tmp_path: Path) -> None:
+def test_trial_memory_tools_serve_registered_wording_and_reject_invalid_file(
+    tmp_path: Path,
+) -> None:
     from mcp.client.session import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
@@ -979,22 +981,18 @@ def test_trial_memory_tools_serve_registered_custom_wording_over_stdio(tmp_path:
     finally:
         live_server.stop()
 
-
-def test_mem_mcp_refuses_invalid_wording_file(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    initialize_home(Config(home=home))
+    # mem-mcp refuses an invalid wording file missing required descriptions.
     bad_wording = tmp_path / "bad-wording.json"
     bad_wording.write_text(json.dumps({"instructions": "only instructions"}), encoding="utf-8")
-
-    env = {
+    bad_env = {
         **os.environ,
-        "AGENT_MEMORY_HOME": str(home),
+        "AGENT_MEMORY_HOME": str(trial_home),
         "AGENT_MEMORY_AGENT": "factory-droid",
         MCP_WORDING_ENV: str(bad_wording),
     }
     proc = subprocess.run(
         [sys.executable, "-m", "agent_memory.mcp_server"],
-        env=env,
+        env=bad_env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -1190,43 +1188,6 @@ def test_cli_freeze_verify_and_deviations(
         "First logged deviation",
         "Second logged deviation",
     ]
-
-
-def test_verify_registration_artifacts_and_helper_unit_checks(tmp_path: Path) -> None:
-    fx = _setup_run_fixtures(tmp_path)
-    frozen = freeze_registration(fx["exp_home"], fx["run_id"], fx["spec"])
-
-    # Artifact check passes
-    checked = verify_registration_artifacts(fx["exp_home"], fx["run_id"])
-    assert checked.registration_sha256 == frozen.registration_sha256
-
-    # build_memory_tool_wording hash stability
-    w1 = build_memory_tool_wording(CUSTOM_INSTRUCTIONS, CUSTOM_DESCRIPTIONS)
-    w2 = build_memory_tool_wording(
-        CUSTOM_INSTRUCTIONS,
-        dict(reversed(list(CUSTOM_DESCRIPTIONS.items()))),
-    )
-    assert w1["sha256"] == w2["sha256"]
-
-    # Direct verify_registration_for_trial passes for matching trial inputs
-    verified = verify_registration_for_trial(
-        fx["exp_home"],
-        fx["run_id"],
-        harness="scripted",
-        harness_version=fx["harness_version"],
-        repo_commit=fx["repo_commit"],
-        hardware_class=fx["hardware_class"],
-        allowed_base_tools=DEFAULT_BASE_TOOLS,
-        memory_server_name="agent-memory",
-        config_overrides=default_trial_config_overrides("high"),
-        model="local-test-model",
-        reasoning_effort="high",
-        wall_time_limit_s=60.0,
-        arm="memory",
-    )
-    assert verified.registration_sha256 == frozen.registration_sha256
-    assert verified.memory_tools_instructions == CUSTOM_INSTRUCTIONS
-    assert verified.memory_tools_descriptions == CUSTOM_DESCRIPTIONS
 
 
 def test_multi_arm_registration_freeze_verification_and_wording_enforcement(
@@ -1540,3 +1501,44 @@ print(json.dumps({{"type": "agent_end", "messages": []}}))
     )
     assert rec.status == "completed"
     assert rec.registration_sha256 == frozen["registration_sha256"]
+
+
+def test_arms_validation_normalization_and_curated_memory_wording() -> None:
+    """Arm validation rejects '__'/bad slugs, normalize_arms validates, and curated_memory works."""
+    from agent_memory.mcp_server import CURATED_MEMORY_INSTRUCTIONS, CURATED_MEMORY_TOOL_NAMES
+    from agent_memory.usefulness import (
+        DEFAULT_ARMS,
+        default_wording_for_arm,
+        normalize_arms,
+        validate_arm_name,
+    )
+
+    assert validate_arm_name("curated_memory") == "curated_memory"
+    assert validate_arm_name("arm_1") == "arm_1"
+    for bad in ("bad__arm", "UpperCase", "1leading", "", "a-b", 42):
+        with pytest.raises(UsefulnessError, match="invalid arm name"):
+            validate_arm_name(bad)
+
+    assert normalize_arms(None) == DEFAULT_ARMS
+    assert normalize_arms(["no_memory", "curated_memory"]) == ("no_memory", "curated_memory")
+    with pytest.raises(UsefulnessError, match="must be a sequence"):
+        normalize_arms("no_memory")  # type: ignore[arg-type]
+    with pytest.raises(UsefulnessError, match="duplicate arm name"):
+        normalize_arms(["no_memory", "no_memory"])
+    with pytest.raises(UsefulnessError, match="at least 2 distinct arms"):
+        normalize_arms(["no_memory"])
+
+    assert default_wording_for_arm("no_memory") is None
+    assert default_wording_for_arm("custom_arm") is None
+    curated = default_wording_for_arm("curated_memory")
+    assert curated is not None
+    assert curated["instructions"] == CURATED_MEMORY_INSTRUCTIONS
+    assert curated["enabled_tools"] == list(CURATED_MEMORY_TOOL_NAMES)
+
+    section = build_arms_section(("no_memory", "curated_memory"))
+    assert section["order"] == ["no_memory", "curated_memory"]
+    assert section["specs"]["no_memory"]["uses_memory_server"] is False
+    assert section["specs"]["curated_memory"]["uses_memory_server"] is True
+    assert section["specs"]["curated_memory"]["memory_tools"]["enabled_tools"] == list(
+        CURATED_MEMORY_TOOL_NAMES
+    )

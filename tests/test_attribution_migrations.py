@@ -7,17 +7,15 @@ from datetime import UTC, datetime
 from agent_memory import db
 from agent_memory.config import Config
 from agent_memory.smoke import free_port, synthetic_chain
-from tests.support import insert_rows, new_id
+from tests.support import insert_rows, new_id, seed_migrations_through
 
 
-def test_old_capture_and_miss_rows_survive_new_views(tmp_path, monkeypatch):
+def test_old_capture_and_miss_rows_survive_new_views(tmp_path):
     cfg = Config(home=tmp_path / "legacy", port=free_port())
-    migrations = db.available_migrations()
-    with monkeypatch.context() as patch:
-        patch.setattr(db, "available_migrations", lambda: migrations[:1])
-        db.initialize_home(cfg)
+    cfg.home.mkdir()
     con = db.open_direct(cfg.db_path)
     try:
+        seed_migrations_through(con, 1)
         sid, user, request, answer, end, memory, retrieval = [new_id() for _ in range(7)]
         rows = synthetic_chain(
             [sid, user, request, answer, end, memory, retrieval], datetime.now(UTC)

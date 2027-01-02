@@ -142,21 +142,6 @@ def test_a_usable_reply_is_read_as_before():
 # The verdict
 
 
-def test_a_complete_reply_still_writes(monkeypatch):
-    for thresholds in (DEFAULT_THRESHOLDS, NO_BAR):
-        verdict = judged(monkeypatch, {}, thresholds)
-        assert verdict["action"] == "write_lesson"
-        assert not any(unanswered(a["method"]) for a in verdict["answers"].values())
-
-
-def test_a_reply_that_omits_generalizable_no_longer_writes(monkeypatch):
-    """The reported defect: the omitted answer was read as a uniform distribution, whose mass
-    on levels 1 and 2 (0.67) cleared the default threshold and wrote the lesson."""
-    verdict = judged(monkeypatch, {"generalizable": OMITTED})
-    assert verdict["action"] == "review"
-    assert verdict["reasons"] == ["generalizable: unanswered"]
-
-
 @pytest.mark.parametrize(
     ("qid", "gate", "entry"),
     [
@@ -187,30 +172,50 @@ def test_a_write_gate_the_judge_left_unanswered_goes_to_review(monkeypatch, qid,
     assert Verdict(verdict).p(gate) is None
 
 
-@pytest.mark.parametrize("gate", ["grounded", "faithful"])
-def test_a_whole_draft_gate_left_unanswered_goes_to_review(monkeypatch, gate):
-    draft = {"item_id": "i", "lesson": "Stop the server first.", "drafter": "ollama:m"}
-    verdict = judged(monkeypatch, {gate: OMITTED}, NO_BAR, draft)
-    assert verdict["claims"] == 0
-    assert (verdict["action"], verdict["reasons"]) == ("review", [f"{gate}: unanswered"])
+def test_unanswered_verdict_boundaries_and_action_precedence(monkeypatch):
+    for thresholds in (DEFAULT_THRESHOLDS, NO_BAR):
+        with monkeypatch.context() as mp:
+            verdict = judged(mp, {}, thresholds)
+            assert verdict["action"] == "write_lesson"
+            assert not any(unanswered(a["method"]) for a in verdict["answers"].values())
 
+    plain_draft = {"item_id": "i", "lesson": "Stop the server first.", "drafter": "ollama:m"}
+    for gate in ("grounded", "faithful"):
+        with monkeypatch.context() as mp:
+            verdict = judged(mp, {gate: OMITTED}, NO_BAR, plain_draft)
+            assert verdict["claims"] == 0
+            assert (verdict["action"], verdict["reasons"]) == ("review", [f"{gate}: unanswered"])
 
-@pytest.mark.parametrize("qid", ["actionable", "failed", "category", "recurrence"])
-def test_an_unanswered_question_that_gates_nothing_does_not_hold_a_write(monkeypatch, qid):
-    verdict = judged(monkeypatch, {qid: OMITTED})
-    assert unanswered(verdict["answers"][qid]["method"])
-    assert verdict["action"] == "write_lesson"
+    for qid in ("actionable", "failed", "category", "recurrence"):
+        with monkeypatch.context() as mp:
+            verdict = judged(mp, {qid: OMITTED})
+            assert unanswered(verdict["answers"][qid]["method"])
+            assert verdict["action"] == "write_lesson"
 
-
-def test_an_unanswered_gate_does_not_rescue_a_declined_or_undrafted_turn(monkeypatch):
     declined = {"item_id": "i", "lesson": None, "declined": True, "drafter": "ollama:m"}
-    verdict = judged(monkeypatch, {"failed": OMITTED}, NO_BAR, declined)
-    assert verdict["action"] == "discard"
-    reply_with(monkeypatch, {})
-    backend = ollama_judge("synthetic", think=False)
-    undrafted = judge(backend, ITEM, STATE, None, dict(NO_BAR), run_id="synthetic").row
-    assert undrafted["action"] == "discard"
-    assert undrafted["reasons"] == [f"{gate}: no answer" for gate in WRITE_GATES]
+    with monkeypatch.context() as mp:
+        verdict = judged(mp, {"failed": OMITTED}, NO_BAR, declined)
+        assert verdict["action"] == "discard"
+    with monkeypatch.context() as mp:
+        reply_with(mp, {})
+        backend = ollama_judge("synthetic", think=False)
+        undrafted = judge(backend, ITEM, STATE, None, dict(NO_BAR), run_id="synthetic").row
+        assert undrafted["action"] == "discard"
+        assert undrafted["reasons"] == [f"{gate}: no answer" for gate in WRITE_GATES]
+
+    cleared = dict.fromkeys(WRITE_GATES, 0.99)
+    assert derive_action({**cleared, "enforced": None}, NO_BAR) == Derived(
+        "review", ["enforced: unanswered"]
+    )
+    # Review outranks a gate that plainly fails, as it does for a gate inside the band.
+    failing = derive_action({**cleared, "enforced": None, "grounded": 0.1})
+    assert (failing.action, failing.reasons) == (
+        "review",
+        ["grounded=0.10 below 0.50", "enforced: unanswered"],
+    )
+    never_asked = {k: v for k, v in cleared.items() if k != "enforced"}
+    assert derive_action(never_asked, NO_BAR) == Derived("discard", ["enforced: no answer"])
+    assert derive_action({**cleared, "enforced": None}, declined=True).action == "discard"
 
 
 def test_decide_records_the_unanswered_verdict_once_and_does_not_ask_again(tmp_path, monkeypatch):
@@ -237,26 +242,10 @@ def test_decide_records_the_unanswered_verdict_once_and_does_not_ask_again(tmp_p
     assert len(prompts) == 4
 
 
-def test_unanswered_is_review_and_never_asked_is_discard():
-    cleared = dict.fromkeys(WRITE_GATES, 0.99)
-    assert derive_action({**cleared, "enforced": None}, NO_BAR) == Derived(
-        "review", ["enforced: unanswered"]
-    )
-    # Review outranks a gate that plainly fails, as it does for a gate inside the band.
-    failing = derive_action({**cleared, "enforced": None, "grounded": 0.1})
-    assert (failing.action, failing.reasons) == (
-        "review",
-        ["grounded=0.10 below 0.50", "enforced: unanswered"],
-    )
-    never_asked = {k: v for k, v in cleared.items() if k != "enforced"}
-    assert derive_action(never_asked, NO_BAR) == Derived("discard", ["enforced: no answer"])
-    assert derive_action({**cleared, "enforced": None}, declined=True).action == "discard"
-
-
 # Every backend
 
 
-def test_a_distribution_with_no_mass_on_any_option_is_marked_unanswered():
+def test_non_llm_backends_mark_missing_distributions_unanswered():
     question = BY_ID["enforced"]
     for probabilities in ({}, {"elsewhere": 1.0}, dict.fromkeys(question.options(), 0.0)):
         answer = answer_from_probabilities(question, probabilities, method="jev")
@@ -267,20 +256,6 @@ def test_a_distribution_with_no_mass_on_any_option_is_marked_unanswered():
     real = answer_from_probabilities(question, {"none": 0.2}, method="jev")
     assert (real.method, real.probabilities["none"]) == ("jev", 1.0)
 
-
-def test_readout_samples_that_name_no_option_are_no_answer(monkeypatch):
-    def post(url, body, **kwargs):
-        return {"model": "m", "message": {"content": "I cannot say."}}, 5.0
-
-    monkeypatch.setattr(endpoints, "post_json", post)
-    inp = JudgeInput(item_id="i", state="S", facts={}, flags=())
-    answer = ReadoutBackend("m", samples=4).decide(inp, [BY_ID["generalizable"]])["generalizable"]
-    assert answer.method == "sampling:4_missing"
-    assert unanswered(answer.method)
-    assert answer.latency_ms == pytest.approx(20.0)
-
-
-def test_jev_entry_without_a_distribution_is_no_answer():
     response = {
         "model": "typesafe/jev",
         "answers": {
@@ -294,11 +269,105 @@ def test_jev_entry_without_a_distribution_is_no_answer():
     answers = parse_answers(response, questions, latency_ms=1.0)
     assert [answers[q.id].method for q in questions] == ["jev_missing"] * 4
 
-
-def test_rules_have_no_answer_for_a_question_they_do_not_know():
     novel = Question("novel", "noul", "A question the rules were never written for.")
     inp = JudgeInput(item_id="i", state="", facts={}, flags=())
     assert RulesBackend().decide(inp, [novel])["novel"].method == "rules_missing"
+
+
+def test_readout_logprobs_malformed_non_finite_and_sampling_unanswered(monkeypatch):
+    inp = JudgeInput(item_id="i", state="S", facts={}, flags=())
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            endpoints,
+            "post_json",
+            lambda url, body, **kwargs: (
+                {"model": "m", "message": {"content": "I cannot say."}},
+                5.0,
+            ),
+        )
+        answer = ReadoutBackend("m", samples=4).decide(inp, [BY_ID["generalizable"]])[
+            "generalizable"
+        ]
+        assert answer.method == "sampling:4_missing"
+        assert unanswered(answer.method)
+        assert answer.latency_ms == pytest.approx(20.0)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            endpoints,
+            "post_json",
+            lambda url, body, **kwargs: (
+                {
+                    "model": "m",
+                    "logprobs": [
+                        "not-a-dict",
+                        None,
+                        {
+                            "token": " ",
+                            "logprob": -0.1,
+                            "top_logprobs": [
+                                "not-a-dict",
+                                123,
+                                {"token": "A"},
+                                {"token": "A", "logprob": "bad"},
+                                {"token": "A", "logprob": None},
+                                {"token": " A)", "logprob": -0.1},
+                                {"token": "B", "logprob": -2.1},
+                            ],
+                        },
+                    ],
+                },
+                7.5,
+            ),
+        )
+        answer = ReadoutBackend("m", samples=4).decide(inp, [BY_ID["failed"]])["failed"]
+        assert answer.method == "logprobs"
+        assert not unanswered(answer.method)
+        assert answer.value == "yes"
+        assert answer.probabilities["yes"] > 0.85
+        assert answer.latency_ms == pytest.approx(7.5)
+
+    for bad_lp in (float("nan"), float("inf"), float("-inf")):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                endpoints,
+                "post_json",
+                lambda url, body, lp=bad_lp, **kwargs: (
+                    {
+                        "model": "m",
+                        "logprobs": [{"token": "A", "logprob": lp, "top_logprobs": []}],
+                    },
+                    4.0,
+                ),
+            )
+            answer = ReadoutBackend("m", samples=4).decide(inp, [BY_ID["failed"]])["failed"]
+            assert answer.method == "logprobs_missing"
+            assert unanswered(answer.method)
+            assert answer.probabilities == {"yes": 0.5, "no": 0.5}
+
+    with monkeypatch.context() as mp:
+        replies = iter(
+            [
+                {
+                    "model": "m",
+                    "logprobs": ["bad", {"top_logprobs": [{"token": "A", "logprob": "x"}]}],
+                    "message": {"content": "(A)"},
+                },
+                {"model": "m", "message": {"content": "Z option"}},
+                {"model": "m", "message": {"content": "..."}},
+                {"model": "m", "message": {"content": "  a."}},
+            ]
+        )
+        mp.setattr(endpoints, "post_json", lambda url, body, **kwargs: (next(replies), 5.0))
+        answer = ReadoutBackend("m", samples=4).decide(inp, [BY_ID["failed"]])["failed"]
+        assert answer.method == "sampling:4"
+        assert not unanswered(answer.method)
+        assert answer.value == "yes"
+        # 2 valid 'A' samples and 0 'B' samples, smoothed with +0.5 -> 2.5 / 3.0 = 5/6.
+        assert answer.probabilities["yes"] == pytest.approx(5 / 6)
+        assert answer.probabilities["no"] == pytest.approx(1 / 6)
+        assert answer.latency_ms == pytest.approx(20.0)
 
 
 # The report
@@ -348,8 +417,8 @@ def test_unanswered_answers_are_not_used_to_fit_thresholds(tmp_path, gate):
     assert store.read_run()["frozen"]["backends"]["rules"]["thresholds"][gate] == 0.65
 
 
-def test_an_unanswered_verdict_is_counted_as_a_review_and_scores_nothing(tmp_path):
-    store = synthetic_run(tmp_path)
+def test_report_counts_unanswered_as_review_unscored_and_excludes_declined(tmp_path):
+    store = synthetic_run(tmp_path / "active")
     assert "unanswered" not in report.build_report(store)
     path = store.verdicts_path("rules")
     verdicts = store.read_jsonl(path)
@@ -380,15 +449,16 @@ def test_an_unanswered_verdict_is_counted_as_a_review_and_scores_nothing(tmp_pat
     assert "`rules` 1 of 12" in notes[0]
     assert "llm:ref" not in notes[0]
 
-
-def test_a_declined_draft_is_not_counted_as_held_by_an_unanswered_gate(tmp_path):
-    store = synthetic_run(tmp_path)
-    path = store.verdicts_path("rules")
-    verdicts = store.read_jsonl(path)
-    verdicts[1]["declined"] = True
-    verdicts[1]["answers"]["enforced"] = placeholder("enforced")
-    store.write_jsonl(path, verdicts)
-    _, scored = report.load_scored(store)
-    rows = [r for r in scored["rules"].values() if r.item["split"] == "calibration"]
-    assert draft_eval(rows).unanswered == 0
-    assert "unanswered" not in report.build_report(store)
+    # A declined draft is not counted as held by an unanswered gate.
+    declined_store = synthetic_run(tmp_path / "declined")
+    declined_path = declined_store.verdicts_path("rules")
+    declined_verdicts = declined_store.read_jsonl(declined_path)
+    declined_verdicts[1]["declined"] = True
+    declined_verdicts[1]["answers"]["enforced"] = placeholder("enforced")
+    declined_store.write_jsonl(declined_path, declined_verdicts)
+    _, declined_scored = report.load_scored(declined_store)
+    declined_rows = [
+        r for r in declined_scored["rules"].values() if r.item["split"] == "calibration"
+    ]
+    assert draft_eval(declined_rows).unanswered == 0
+    assert "unanswered" not in report.build_report(declined_store)

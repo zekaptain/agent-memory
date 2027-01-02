@@ -121,14 +121,20 @@ class _Attempt:
     unreported: list[Record] = field(default_factory=list)
 
 
-def _with_ledger(cfg: Config, work: Callable[[MemoryClient], None], deadline: float) -> str | None:
+def _with_ledger(
+    cfg: Config,
+    work: Callable[[MemoryClient], None],
+    deadline: float,
+    *,
+    client_factory: Callable[[Config], MemoryClient] = MemoryClient.from_config,
+) -> str | None:
     """Do `work` on a connection to the ledger. Returns why it failed, or that it had not
     finished by the deadline, in which case it may still be going on."""
     failures: list[str] = []
 
     def run() -> None:
         try:
-            with MemoryClient.from_config(cfg) as client:
+            with client_factory(cfg) as client:
                 work(client)
         except Exception as exc:
             failures.append(f"{type(exc).__name__}: {exc}")
@@ -147,6 +153,7 @@ def deliver(
     *,
     spool_only: bool = False,
     deadline: float | None = None,
+    client_factory: Callable[[Config], MemoryClient] = MemoryClient.from_config,
 ) -> Delivery:
     """Write records now if the server answers within the deadline, else append to the spool.
 
@@ -175,7 +182,10 @@ def deliver(
                 attempt.unreported = []
 
         failure = _with_ledger(
-            cfg, write, deadline if deadline is not None else deadline_from_env()
+            cfg,
+            write,
+            deadline if deadline is not None else deadline_from_env(),
+            client_factory=client_factory,
         )
         error = redactor.text(failure)[0] if failure else None
         if attempt.written is not None:
@@ -460,7 +470,12 @@ class ReplayResult:
     errors: list[str] = field(default_factory=list)
 
 
-def replay_spool(cfg: Config, *, purge_done_days: float = DONE_KEEP_DAYS) -> ReplayResult:
+def replay_spool(
+    cfg: Config,
+    *,
+    purge_done_days: float = DONE_KEEP_DAYS,
+    client_factory: Callable[[Config], MemoryClient] = MemoryClient.from_config,
+) -> ReplayResult:
     """Replay every pending spool file in order. A line that cannot be read, or a record the
     ledger rejects, becomes a capture_error event and is kept under spool/failed/; the rest
     still lands. When the ledger is unavailable this raises and the files stay pending.
@@ -475,7 +490,7 @@ def replay_spool(cfg: Config, *, purge_done_days: float = DONE_KEEP_DAYS) -> Rep
         pending = spool.pending()
         if pending:
             redactor = make_redactor(cfg)
-            with MemoryClient.from_config(cfg) as client:
+            with client_factory(cfg) as client:
                 writer = Writer(client, cfg.blob_dir, redactor)
                 _replay_files(spool, writer, [spool.claim(file) for file in pending], result)
         result.purged = len(spool.purge_done(purge_done_days))

@@ -17,6 +17,7 @@ import typer
 
 from . import __version__, audit
 from .adapters import HARNESS_NAMES, UnsupportedTranscript, get_adapter
+from .adapters.base import Adapter
 from .admission.cli import admit_app
 from .capture.pipeline import (
     IMPORT_DEADLINE,
@@ -136,6 +137,40 @@ def migrate_command(
     print("applied: " + (", ".join(m.label for m in done) or "nothing to do"))
 
 
+def run_server(
+    server: MemoryServer,
+    *,
+    stop: threading.Event | None = None,
+    install_signals: bool = True,
+    poll_seconds: float = 1.0,
+) -> None:
+    """Start `server`, drain spooled records, and serve until `stop` is set."""
+    stop = stop or threading.Event()
+    if install_signals:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: stop.set())
+    server.start()
+    print(f"serving {server.cfg.db_path} on {server.cfg.uri}", flush=True)
+    if server.removed_temporary_bytes:
+        print(
+            f"temporary files removed: {server.removed_temporary_bytes / 1e6:.1f} MB "
+            "left by an earlier server",
+            flush=True,
+        )
+    try:
+        _drain_spool(server.cfg)
+        server.serve_forever(
+            stop,
+            on_export=lambda path: print(f"exported {path}", flush=True),
+            on_catch_up=_report_catch_up,
+            on_error=lambda step, exc: print(f"{step} failed: {exc}", file=sys.stderr, flush=True),
+            poll_seconds=poll_seconds,
+        )
+    finally:
+        server.stop()
+        print("stopped", flush=True)
+
+
 @app.command()
 def serve(
     ctx: typer.Context,
@@ -213,30 +248,7 @@ def serve(
                 transcript_poll_seconds=transcript_poll_seconds,
                 message_fts_poll_seconds=message_fts_poll_seconds,
             )
-            stop = threading.Event()
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                signal.signal(sig, lambda *_: stop.set())
-            server.start()
-            print(f"serving {cfg.db_path} on {cfg.uri}", flush=True)
-            if server.removed_temporary_bytes:
-                print(
-                    f"temporary files removed: {server.removed_temporary_bytes / 1e6:.1f} MB "
-                    "left by an earlier server",
-                    flush=True,
-                )
-            try:
-                _drain_spool(cfg)
-                server.serve_forever(
-                    stop,
-                    on_export=lambda path: print(f"exported {path}", flush=True),
-                    on_catch_up=_report_catch_up,
-                    on_error=lambda step, exc: print(
-                        f"{step} failed: {exc}", file=sys.stderr, flush=True
-                    ),
-                )
-            finally:
-                server.stop()
-                print("stopped", flush=True)
+            run_server(server)
         except (AgentMemoryError, ConfigError, duckdb.Error) as exc:
             if log_file is None:
                 raise
@@ -429,6 +441,42 @@ def _hook_failure(message: str) -> typer.Exit:
     return typer.Exit(1)
 
 
+def deliver_hook_event(
+    cfg: Config,
+    payload: dict[str, Any],
+    adapter: Adapter,
+    *,
+    spool_only: bool = False,
+    keep_raw: bool = False,
+) -> None:
+    """Translate one hook payload through `adapter` and deliver it (plus any due transcript)."""
+    try:
+        records = adapter.from_hook(payload)
+    except ValueError as exc:
+        raise _hook_failure(str(exc)) from None
+    if keep_raw:
+        records = [replace(r, raw=payload) for r in records]
+    reached = not spool_only
+    if records:
+        try:
+            delivery = deliver(cfg, records, spool_only=spool_only)
+        except Exception as exc:
+            raise _hook_failure(f"nothing could be kept: {type(exc).__name__}: {exc}") from None
+        _report_delivery(delivery, str(payload.get("hook_event_name")), summary=False)
+        reached = delivery.written is not None
+    transcript = adapter.transcript_due(payload)
+    if transcript is None:
+        return
+    try:
+        # A ledger that did not take the hook's own record is not asked a second time.
+        delivery = catch_up(
+            cfg, adapter, str(payload["session_id"]), transcript, spool_only=not reached
+        )
+    except Exception as exc:
+        raise _hook_failure(f"transcript not imported: {type(exc).__name__}: {exc}") from None
+    _report_delivery(delivery, transcript.name, summary=False)
+
+
 @app.command()
 def event(
     ctx: typer.Context,
@@ -463,30 +511,9 @@ def event(
         raise _hook_failure("stdin must hold one JSON object")
     try:
         adapter = get_adapter(harness, record_pre_tool=record_pre_tool)
-        records = adapter.from_hook(payload)
     except ValueError as exc:
         raise _hook_failure(str(exc)) from None
-    if keep_raw:
-        records = [replace(r, raw=payload) for r in records]
-    reached = not spool_only
-    if records:
-        try:
-            delivery = deliver(cfg, records, spool_only=spool_only)
-        except Exception as exc:
-            raise _hook_failure(f"nothing could be kept: {type(exc).__name__}: {exc}") from None
-        _report_delivery(delivery, str(payload.get("hook_event_name")), summary=False)
-        reached = delivery.written is not None
-    transcript = adapter.transcript_due(payload)
-    if transcript is None:
-        return
-    try:
-        # A ledger that did not take the hook's own record is not asked a second time.
-        delivery = catch_up(
-            cfg, adapter, str(payload["session_id"]), transcript, spool_only=not reached
-        )
-    except Exception as exc:
-        raise _hook_failure(f"transcript not imported: {type(exc).__name__}: {exc}") from None
-    _report_delivery(delivery, transcript.name, summary=False)
+    deliver_hook_event(cfg, payload, adapter, spool_only=spool_only, keep_raw=keep_raw)
 
 
 @app.command()

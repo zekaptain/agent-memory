@@ -5,7 +5,6 @@ from __future__ import annotations
 import errno
 import fcntl
 import io
-import json
 import os
 import pty
 import re
@@ -38,10 +37,7 @@ from agent_memory.mcp_server.tools import MemoryTools
 from agent_memory.review import (
     _STALE_PREDECESSOR_WARNING,
     MemoryReviewController,
-    _bound_safe,
-    _format_metadata,
-    _preview_reason,
-    _provenance_text,
+    ReviewError,
     _review_safe,
     waiting,
 )
@@ -104,15 +100,22 @@ def blocks(out: str) -> dict[str, str]:
     return {block.splitlines()[0]: block for block in out.strip().split("\n\n")[:-1]}
 
 
-def test_review_is_a_mem_command(mem):
+def test_review_cli_help_flag_placement_list_and_waiting_limit(mem, agent, scope, live_client):
     code, out, _ = mem("review", "--help")
     assert code == 0
     for command in ("list", "approve", "retire"):
         assert command in out
     assert "review" in mem("--help")[1]
 
+    for args in (
+        ("review", "--scope", scope, "list"),
+        ("review", "--limit", "1", "list"),
+        ("review", "--plain", "approve", str(uuid4()), "--reason", "ok"),
+    ):
+        flag_code, _, flag_err = mem(*args)
+        assert flag_code == 2
+        assert "place options after" in flag_err
 
-def test_list_shows_each_waiting_memory_and_why(mem, agent, scope):
     unapproved = from_tool(agent)
     doubted = agent.remember("Deploys happen on Fridays", "fact")["memory_id"]
     agent.review("quarantine", doubted, "contradicts the runbook")
@@ -122,9 +125,9 @@ def test_list_shows_each_waiting_memory_and_why(mem, agent, scope):
         "The API listens on port 9000", "fact", supersedes=old, trust_level="tool"
     )["memory_id"]
 
-    code, out, _ = mem("review", "list", "--scope", scope)
-    assert code == 0
-    listed = blocks(out)
+    list_code, list_out, _ = mem("review", "list", "--scope", scope)
+    assert list_code == 0
+    listed = blocks(list_out)
     assert list(listed) == [unapproved, doubted, correction]
     assert "pytest testpaths is tests/" in listed[unapproved]
     assert "written by factory-droid" in listed[unapproved]
@@ -132,35 +135,47 @@ def test_list_shows_each_waiting_memory_and_why(mem, agent, scope):
     assert "factory-droid quarantined it: contradicts the runbook" in listed[doubted]
     assert f"approving it replaces {old}" in listed[correction]
     assert "The API listens on port 8000" in listed[correction]
-    assert "uv is the package manager" not in out
-    assert out.strip().endswith("3 memories await approval")
+    assert "uv is the package manager" not in list_out
+    assert list_out.strip().endswith("3 memories await approval")
+
+    limit_scope = f"{scope}-limit"
+    old1 = agent.remember("Older active fact one", "fact", scope=limit_scope)["memory_id"]
+    old2 = agent.remember("Older active fact two", "fact", scope=limit_scope)["memory_id"]
+    first = agent.remember(
+        "First waiting memory", "fact", scope=limit_scope, trust_level="tool", supersedes=old1
+    )["memory_id"]
+    # Also attach a second pending replacement to the same oldest memory, plus a newer memory.
+    agent.remember(
+        "First waiting memory", "fact", scope=limit_scope, trust_level="tool", supersedes=old2
+    )
+    agent.remember("Second waiting memory", "fact", scope=limit_scope, trust_level="tool")
+
+    limited = waiting(live_client, scopes=[limit_scope], limit=1)
+    assert [item.memory_id for item in limited] == [first]
+    assert {pred_id for pred_id, _ in limited[0].replaces} == {old1, old2}
+    assert waiting(live_client, scopes=[limit_scope], limit=0) == []
+    assert waiting(live_client, scopes=[limit_scope], limit=-1) == []
 
 
-def test_list_says_when_nothing_waits(mem, agent, scope):
-    agent.remember("uv is the package manager", "fact")
-    assert mem("review", "list", "--scope", scope) == (0, "nothing awaits approval\n", "")
-
-
-def test_a_human_at_a_terminal_approves(mem, agent, scope, live_client, monkeypatch):
-    waiting = from_tool(agent)
-    typed(monkeypatch, "y\n")
-    code, out, _ = mem("review", "approve", waiting, "--reason", "checked pyproject.toml")
+def test_review_subcommands_approve_replace_and_retire(mem, agent, scope, live_client, monkeypatch):
+    waiting_approve = from_tool(agent)
+    with monkeypatch.context() as mp:
+        typed(mp, "y\n")
+        code, out, _ = mem(
+            "review", "approve", waiting_approve, "--reason", "checked pyproject.toml"
+        )
     assert code == 0
     # The human is shown what they are asked about before they answer.
     assert out.index("pytest testpaths is tests/") < out.index("Approve this memory?")
-    assert f"approved {waiting}: now active" in out
-    assert reviews(live_client, waiting, "approve") == [
+    assert f"approved {waiting_approve}: now active" in out
+    assert reviews(live_client, waiting_approve, "approve") == [
         ("human", "human", "mem review", "checked pyproject.toml")
     ]
     recalled = agent.recall("pytest testpaths", scopes=[scope])["items"]
-    assert [item["memory_id"] for item in recalled] == [waiting]
+    assert [item["memory_id"] for item in recalled] == [waiting_approve]
     assert mem("review", "list", "--scope", scope)[1] == "nothing awaits approval\n"
     assert mem("audit", "check")[0] == 0
 
-
-def test_approving_an_active_memory_accepts_the_correction_a_tool_asked_for(
-    mem, agent, scope, live_client, monkeypatch
-):
     old = agent.remember("original", "fact")["memory_id"]
     canonical = agent.remember("canonical", "fact")["memory_id"]
     asked = agent.remember("canonical", "fact", supersedes=old, trust_level="tool")
@@ -169,87 +184,95 @@ def test_approving_an_active_memory_accepts_the_correction_a_tool_asked_for(
     assert list(listed) == [canonical]
     assert f"approving it replaces {old}" in listed[canonical]
 
-    typed(monkeypatch, "yes\n")
-    assert mem("review", "approve", canonical, "--reason", "the correction is right")[0] == 0
+    with monkeypatch.context() as mp:
+        typed(mp, "yes\n")
+        assert mem("review", "approve", canonical, "--reason", "the correction is right")[0] == 0
     assert [status(live_client, m) for m in (old, canonical)] == ["superseded", "active"]
     assert mem("review", "list", "--scope", scope)[1] == "nothing awaits approval\n"
 
+    waiting_retire = from_tool(agent, "pytest testpaths moved to spec/")
+    with monkeypatch.context() as mp:
+        piped(mp, "")
+        retire_code, retire_out, _ = mem(
+            "review", "retire", waiting_retire, "--reason", "the test paths moved"
+        )
+    assert retire_code == 0
+    assert f"retired {waiting_retire}: now retired" in retire_out
+    assert reviews(live_client, waiting_retire, "retire") == [
+        ("human", "human", "mem review", "the test paths moved")
+    ]
+    assert mem("review", "list", "--scope", scope)[1] == "nothing awaits approval\n"
 
-def test_approve_refuses_an_answer_that_was_not_typed_at_a_terminal(
+
+def test_review_subcommand_validation_terminal_prompt_and_reason_guards(
     mem, agent, live_client, monkeypatch
 ):
-    waiting = from_tool(agent)
-    piped(monkeypatch, "y\n")
-    code, out, err = mem("review", "approve", waiting, "--reason", "checked")
+    waiting_piped = from_tool(agent, "piped stdin guard")
+    with monkeypatch.context() as mp:
+        piped(mp, "y\n")
+        code, out, err = mem("review", "approve", waiting_piped, "--reason", "checked")
     assert (code, out) == (1, "")
     assert "terminal" in err
-    assert status(live_client, waiting) == "quarantined"
-    assert reviews(live_client, waiting, "approve") == []
+    assert status(live_client, waiting_piped) == "quarantined"
+    assert reviews(live_client, waiting_piped, "approve") == []
 
+    for index, answer in enumerate(("n\n", "\n", "", "yep\n")):
+        waiting_decline = from_tool(agent, f"decline guard {index}")
+        with monkeypatch.context() as mp:
+            typed(mp, answer)
+            d_code, _, d_err = mem("review", "approve", waiting_decline, "--reason", "checked")
+        assert d_code == 1
+        assert "not approved" in d_err
+        assert status(live_client, waiting_decline) == "quarantined"
+        assert reviews(live_client, waiting_decline, "approve") == []
 
-@pytest.mark.parametrize("answer", ["n\n", "\n", "", "yep\n"])
-def test_anything_but_yes_leaves_the_memory_waiting(mem, agent, live_client, monkeypatch, answer):
-    waiting = from_tool(agent)
-    typed(monkeypatch, answer)
-    code, _, err = mem("review", "approve", waiting, "--reason", "checked")
-    assert code == 1
-    assert "not approved" in err
-    assert status(live_client, waiting) == "quarantined"
-    assert reviews(live_client, waiting, "approve") == []
-
-
-def test_approve_takes_only_a_memory_that_waits(mem, agent, live_client, monkeypatch):
     active = agent.remember("uv is the package manager", "fact")["memory_id"]
-    retired = from_tool(agent)
+    retired = from_tool(agent, "retired guard")
     agent.review("retire", retired, "wrong")
     for memory_id, message in [
         (active, f"memory {active} is active"),
         (retired, f"memory {retired} is retired"),
         (str(uuid4()), "no memory"),
     ]:
-        typed(monkeypatch, "y\n")
-        code, _, err = mem("review", "approve", memory_id, "--reason", "checked")
-        assert code == 1
-        assert message in err
+        with monkeypatch.context() as mp:
+            typed(mp, "y\n")
+            s_code, _, s_err = mem("review", "approve", memory_id, "--reason", "checked")
+        assert s_code == 1
+        assert message in s_err
     assert reviews(live_client, active, "approve") == []
     assert reviews(live_client, retired, "approve") == []
-    typed(monkeypatch, "y\n")
-    assert mem("review", "approve", "the-first-one", "--reason", "checked")[0] == 2
+    with monkeypatch.context() as mp:
+        typed(mp, "y\n")
+        assert mem("review", "approve", "the-first-one", "--reason", "checked")[0] == 2
 
-
-def test_retire_withdraws_a_memory_without_a_terminal(mem, agent, scope, live_client, monkeypatch):
-    waiting = from_tool(agent)
-    piped(monkeypatch, "")
-    code, out, _ = mem("review", "retire", waiting, "--reason", "the test paths moved")
-    assert code == 0
-    assert f"retired {waiting}: now retired" in out
-    assert reviews(live_client, waiting, "retire") == [
-        ("human", "human", "mem review", "the test paths moved")
-    ]
-    assert mem("review", "list", "--scope", scope)[1] == "nothing awaits approval\n"
-
-
-def test_a_reason_is_required(mem, agent, live_client, monkeypatch):
-    waiting = from_tool(agent)
+    waiting_reason = from_tool(agent, "reason guard")
     for command in ("approve", "retire"):
         for reason in ([], ["--reason", " "]):
-            typed(monkeypatch, "y\n")
-            code, _, err = mem("review", command, waiting, *reason)
-            assert code == 2
-            assert "--reason" in err
-    assert status(live_client, waiting) == "quarantined"
+            with monkeypatch.context() as mp:
+                typed(mp, "y\n")
+                r_code, _, r_err = mem("review", command, waiting_reason, *reason)
+            assert r_code == 2
+            assert "--reason" in r_err
+    assert status(live_client, waiting_reason) == "quarantined"
 
 
-def test_review_needs_the_server_to_show_what_waits(down_cfg, capsys, monkeypatch):
-    mem = Mem(home=down_cfg.home, port=down_cfg.port, capsys=capsys)
-    code, _, err = mem("review", "list")
+def test_review_commands_refuse_when_server_is_down_without_spooling(down_cfg, capsys, monkeypatch):
+    mem_down = Mem(home=down_cfg.home, port=down_cfg.port, capsys=capsys)
+    code, _, err = mem_down("review", "list")
     assert code == 1
     assert "Is `mem serve` running?" in err
     # An approval is of a memory the human was shown, so none is queued unseen.
-    typed(monkeypatch, "y\n")
-    code, _, err = mem("review", "approve", str(uuid4()), "--reason", "checked")
+    with monkeypatch.context() as mp:
+        typed(mp, "y\n")
+        code, _, err = mem_down("review", "approve", str(uuid4()), "--reason", "checked")
     assert code == 1
     assert "Is `mem serve` running?" in err
+    for extra_args in ((), ("--plain",)):
+        with monkeypatch.context() as mp:
+            typed(mp, "")
+            code, _, err = mem_down("review", *extra_args)
+        assert code == 1
+        assert "Is `mem serve` running?" in err
     assert Spool(down_cfg.spool_dir).status() == []
 
 
@@ -317,52 +340,28 @@ def _record_source_event(
     return ids.event_id("factory-droid", harness_session_id, "user_msg", source_key)
 
 
-@pytest.mark.parametrize("extra_args", [(), ("--plain",)])
-def test_interactive_review_refuses_piped_stdin(
-    mem, agent, scope, live_cfg, live_client, monkeypatch, extra_args
+def test_interactive_review_entry_guards_piped_stdin_and_empty_queue(
+    mem, agent, scope, live_cfg, live_client, monkeypatch
 ):
-    waiting_id = from_tool(agent)
-    piped(monkeypatch, "1\n1\n1\n")
-    code, out, err = mem("review", *extra_args, "--scope", scope)
-    assert (code, out) == (1, "")
-    assert "terminal" in err
-    assert status(live_client, waiting_id) == "quarantined"
-    assert reviews(live_client, waiting_id, "approve") == []
-    assert reviews(live_client, waiting_id, "retire") == []
-    assert Spool(live_cfg.spool_dir).status() == []
-
-
-def test_interactive_review_empty_queue_never_launches_go(mem, agent, scope, monkeypatch):
     agent.remember("uv is the package manager", "fact")
-    typed(monkeypatch, "")
+    with monkeypatch.context() as mp:
+        typed(mp, "")
+        # If mem review attempted to build or launch the Go frontend, label_build.frontend_binary()
+        # would call shutil.which("go") and fail with a non-zero exit code.
+        mp.setenv("PATH", "")
+        assert mem("review", "--scope", scope) == (0, "nothing awaits approval\n", "")
 
-    def fail_if_called(*args, **kwargs):
-        pytest.fail("Go binary must not be built or launched when nothing awaits approval")
-
-    monkeypatch.setattr("agent_memory.judge.label_frontend.frontend_binary", fail_if_called)
-    assert mem("review", "--scope", scope) == (0, "nothing awaits approval\n", "")
-
-
-@pytest.mark.parametrize("extra_args", [(), ("--plain",)])
-def test_interactive_review_refuses_when_server_is_down(down_cfg, capsys, monkeypatch, extra_args):
-    mem_down = Mem(home=down_cfg.home, port=down_cfg.port, capsys=capsys)
-    typed(monkeypatch, "")
-    code, _, err = mem_down("review", *extra_args)
-    assert code == 1
-    assert "Is `mem serve` running?" in err
-    assert Spool(down_cfg.spool_dir).status() == []
-
-
-def test_misplaced_parent_flags_before_subcommand_fail(mem, scope):
-    cases = [
-        ("review", "--scope", scope, "list"),
-        ("review", "--limit", "1", "list"),
-        ("review", "--plain", "approve", str(uuid4()), "--reason", "ok"),
-    ]
-    for args in cases:
-        code, _, err = mem(*args)
-        assert code == 2
-        assert "place options after" in err
+    waiting_id = from_tool(agent)
+    for extra_args in ((), ("--plain",)):
+        with monkeypatch.context() as mp:
+            piped(mp, "1\n1\n1\n")
+            code, out, err = mem("review", *extra_args, "--scope", scope)
+        assert (code, out) == (1, "")
+        assert "terminal" in err
+        assert status(live_client, waiting_id) == "quarantined"
+        assert reviews(live_client, waiting_id, "approve") == []
+        assert reviews(live_client, waiting_id, "retire") == []
+        assert Spool(live_cfg.spool_dir).status() == []
 
 
 def test_plain_oldest_first_triage_approve_replace_retire_and_shared_session(
@@ -527,20 +526,36 @@ def test_provenance_pager_shows_full_context_without_recording_retrieval(
     finally:
         session_tools.close()
 
-    # Also verify lesson + custom metadata formatting directly.
-    lesson_fmt = _format_metadata(
-        '{"lesson": {"kind": "rule", "rule": "always run pytest", '
-        '"claims": [{"text": "pytest catches regressions", "cited": ["e1"]}]}, '
-        '"custom_flag": true}'
+    lesson_id = str(uuid4())
+    live_client.insert(
+        {
+            "memories": [
+                {
+                    "memory_id": lesson_id,
+                    "scope": scope,
+                    "type": "fact",
+                    "content": "Always run pytest before merging",
+                    "content_hash": lesson_id,
+                    "trust_level": "tool",
+                    "metadata": {
+                        "lesson": {
+                            "kind": "rule",
+                            "rule": "always run pytest",
+                            "claims": [{"text": "pytest catches regressions", "cited": ["e1"]}],
+                        },
+                        "custom_flag": True,
+                    },
+                }
+            ]
+        }
     )
-    assert "Lesson kind: rule" in lesson_fmt
-    assert "Lesson rule: always run pytest" in lesson_fmt
-    assert "pytest catches regressions [e1]" in lesson_fmt
-    assert '"custom_flag": true' in lesson_fmt
+
+    by_id = {w.memory_id: w for w in waiting(live_client, scopes=[scope])}
+    assert {rel_id, screened_id, doubted_id, rep_id, stale_id, lesson_id} <= set(by_id)
 
     retrievals_before = _retrieval_counts(live_client)
 
-    typed(monkeypatch, "provenance\nskip\np\nskip\np\nskip\np\nskip\np\nquit\n")
+    typed(monkeypatch, "provenance\nskip\np\nskip\np\nskip\np\nskip\np\nskip\np\nquit\n")
     code, out, err = mem("review", "--plain", "--scope", scope)
     assert code == 0, err
     for expected in (
@@ -563,14 +578,12 @@ def test_provenance_pager_shows_full_context_without_recording_retrieval(
         "legacy queue name",
         "Pending reason: stale_predecessor",
         _STALE_PREDECESSOR_WARNING,
+        "Lesson kind: rule",
+        "Lesson rule: always run pytest",
+        "pytest catches regressions [e1]",
+        '"custom_flag": true',
     ):
         assert expected in out
-
-    # Verify _provenance_text directly for graph + stale items as well.
-    by_id = {w.memory_id: w for w in waiting(live_client, scopes=[scope])}
-    assert {rel_id, screened_id, doubted_id, rep_id, stale_id} <= set(by_id)
-    assert "Graph triple:" in _provenance_text(live_client, by_id[rel_id])
-    assert _STALE_PREDECESSOR_WARNING in _provenance_text(live_client, by_id[stale_id])
 
     assert _retrieval_counts(live_client) == retrievals_before
 
@@ -839,82 +852,159 @@ raise SystemExit(main(sys.argv[1:]))
     assert mem("audit", "check")[0] == 0
 
 
-def test_escape_safe_truncation_and_metadata_preservation():
-    # _bound_safe and _preview_reason must never split a \uXXXX or \UXXXXXXXX sequence.
-    hidden_bmp = "\u202e" * 30
-    bounded = _bound_safe(hidden_bmp, 20)
-    head = bounded.splitlines()[0]
-    assert len(head) <= 20
-    assert head == "\\u202e" * 3
-    assert "... [truncated; 30 chars total]" in bounded
+def test_escape_safe_truncation_and_metadata_preservation(
+    mem, live_cfg, live_client, scope, monkeypatch
+):
+    # Seed a source event with >1,200 escaped chars of hidden BMP codepoints so provenance
+    # truncation must stop on a complete \u202e escape boundary.
+    hidden_event_id = _record_source_event(
+        live_cfg,
+        scope,
+        f"escape-{uuid4()}",
+        "\u202e" * 300,
+    )
+    meta_mem_id = str(uuid4())
+    huge_mem_id = str(uuid4())
+    live_client.insert(
+        [
+            (
+                "memories",
+                [
+                    {
+                        "memory_id": meta_mem_id,
+                        "scope": scope,
+                        "type": "fact",
+                        "content": "Structured lesson and graph metadata memory",
+                        "content_hash": meta_mem_id,
+                        "trust_level": "tool",
+                        "created_at": "2026-01-01T00:00:01Z",
+                        "metadata": {
+                            "lesson": {
+                                "kind": "tool_quirk",
+                                "claims": [{"text": "Use explicit home", "cited": ["e1\u202e", 2]}],
+                                "exact_values": {
+                                    "status": "matched",
+                                    "tokens": ["AGENT_MEMORY_HOME"],
+                                },
+                            },
+                            "graph": {
+                                "subject": "a",
+                                "predicate": "uses",
+                                "object": "b",
+                                "custom_edge_note": "kept",
+                            },
+                        },
+                    },
+                    {
+                        "memory_id": huge_mem_id,
+                        "scope": scope,
+                        "type": "fact",
+                        "content": "Oversized hidden-char metadata memory",
+                        "content_hash": huge_mem_id,
+                        "trust_level": "tool",
+                        "created_at": "2026-01-01T00:00:02Z",
+                        "metadata": {"blob": "\u202e" * 1000},
+                    },
+                ],
+            ),
+            (
+                "memory_sources",
+                [
+                    {
+                        "memory_id": meta_mem_id,
+                        "event_id": hidden_event_id,
+                        "relation": "derived_from",
+                    }
+                ],
+            ),
+        ]
+    )
 
-    preview = _preview_reason("a" * 68 + "\u200d" + "tail")
-    assert len(preview) <= 72
-    assert preview.endswith("…")
-    assert not re.search(r"\\(?:u[0-9a-f]{0,3}|U[0-9a-f]{0,7})?…$", preview)
+    items = waiting(live_client, scopes=[scope])
+    assert [item.memory_id for item in items] == [meta_mem_id, huge_mem_id]
 
-    # _format_metadata must preserve lesson.exact_values and escape claim citations.
-    meta = {
-        "lesson": {
-            "kind": "tool_quirk",
-            "claims": [{"text": "Use explicit home", "cited": ["e1\u202e", 2]}],
-            "exact_values": {"status": "matched", "tokens": ["AGENT_MEMORY_HOME"]},
-        },
-        "graph": {
-            "subject": "a",
-            "predicate": "uses",
-            "object": "b",
-            "custom_edge_note": "kept",
-        },
-    }
-    formatted = _format_metadata(json.dumps(meta))
-    assert "Lesson kind: tool_quirk" in formatted
-    assert "Use explicit home [e1\\u202e, 2]" in formatted
-    assert "exact_values" in formatted
-    assert "AGENT_MEMORY_HOME" in formatted
-    assert "custom_edge_note" in formatted
+    controller = MemoryReviewController(live_cfg, items)
+    try:
+        # 1. Verify source-event escape-safe truncation and preserved metadata on item 1.
+        proj1 = controller.screen().projection
+        assert "Lesson kind: tool_quirk" in proj1
+        assert "Use explicit home [e1\\u202e, 2]" in proj1
+        assert "exact_values" in proj1
+        assert "AGENT_MEMORY_HOME" in proj1
+        assert "custom_edge_note" in proj1
+        assert "... [truncated; 300 chars total]" in proj1
+        event_line = proj1.split("... [truncated; 300 chars total]")[0].splitlines()[-2].strip()
+        assert event_line == "\\u202e" * 200
+        assert "\u202e" not in proj1
 
-    # Large metadata stays strictly within 4,000 chars and includes a truncation notice.
-    huge = _format_metadata(json.dumps({"blob": "\u202e" * 1000}))
-    assert len(huge) <= 4_000
-    assert "metadata truncated at 4000 chars" in huge
-    before_notice = huge.split("\n  ... [metadata truncated")[0]
-    assert not re.search(r"\\(?:u[0-9a-f]{0,3}|U[0-9a-f]{0,7})?$", before_notice)
+        # 2. Enter a long custom reason with a hidden codepoint crossing the 72-char preview limit;
+        # the preview option label must never split \u200d.
+        controller.apply(Action("answer", "approve"))
+        controller.apply(Action("note", "a" * 68 + "\u200d" + "tail"))
+        note_screen = controller.screen()
+        continue_label = note_screen.options[0].label
+        prefix = "Continue (reason: "
+        assert continue_label.startswith(prefix)
+        assert continue_label.endswith(")")
+        preview = continue_label[len(prefix) : -1]
+        assert len(preview) <= 72
+        assert preview.endswith("…")
+        assert "\u200d" not in preview
+        assert not re.search(r"\\(?:u[0-9a-f]{0,3}|U[0-9a-f]{0,7})?…$", preview)
+
+        # 3. Advance to item 2 and verify oversized metadata truncates cleanly within 4,000 chars.
+        controller.apply(Action("skip"))
+        proj2 = controller.screen().projection
+        assert "metadata truncated at 4000 chars" in proj2
+        assert "\u202e" not in proj2
+        before_notice = proj2.split("\n  ... [metadata truncated")[0]
+        assert not re.search(r"\\(?:u[0-9a-f]{0,3}|U[0-9a-f]{0,7})?$", before_notice)
+    finally:
+        controller.close()
+
+    # Also confirm plain CLI provenance view renders the escaped, bounded output end-to-end.
+    typed(monkeypatch, "provenance\nskip\nprovenance\nquit\n")
+    code, out, err = mem("review", "--plain", "--scope", scope)
+    assert code == 0, err
+    assert "Use explicit home [e1\\u202e, 2]" in out
+    assert "AGENT_MEMORY_HOME" in out
+    assert "metadata truncated at 4000 chars" in out
+    assert "\u202e" not in out
 
 
-def test_memory_tools_close_clears_client_even_when_close_raises(live_cfg, monkeypatch):
-    class _FailingClient:
+def test_controller_close_cleanup_queued_fallback_and_plain_subject(live_cfg, agent, scope):
+    class _FailingClient(MemoryClient):
         def close(self) -> None:
+            super().close()
             raise duckdb.IOException("dead socket")
 
-    tools = MemoryTools(live_cfg, "human")
-    monkeypatch.setattr(tools, "_client", _FailingClient())
-    monkeypatch.setattr(tools, "_session_ready", True)
+    tools = MemoryTools(live_cfg, "human", client_factory=_FailingClient.from_config)
+    tools._client_or_raise()
     with pytest.raises(duckdb.IOException):
         tools.close()
     assert tools._client is None
     assert not tools._session_ready
 
-
-def test_controller_handles_queued_write_fallback_and_plain_reason_subject(
-    live_cfg, agent, scope, monkeypatch
-):
     # Verify queued TOCTOU fallback on _save().
     mem_id = agent.remember("Queued fallback test memory", "fact", trust_level="tool")["memory_id"]
     with MemoryClient.from_config(live_cfg) as client:
         items = waiting(client, scopes=[scope])
     assert len(items) == 1
 
-    class _QueuedTools:
-        def review(self, action: str, memory_id: str, reason: str) -> dict[str, object]:
+    class _QueuedTools(MemoryTools):
+        def review(
+            self,
+            action: str,
+            memory_id: str,
+            reason: str,
+            related_memory_id: str | None = None,
+        ) -> dict[str, object]:
             return {"queued": True, "action": action, "memory_id": memory_id, "reason": reason}
 
-        def close(self) -> None:
-            pass
-
-    controller = MemoryReviewController(live_cfg, items)
+    controller = MemoryReviewController(
+        live_cfg, items, tools_factory=lambda cfg: _QueuedTools(cfg, "human")
+    )
     try:
-        monkeypatch.setattr(controller, "_tools", _QueuedTools())
         controller.apply(Action("answer", "approve"))
         controller.apply(Action("answer", "continue"))
         controller.apply(Action("answer", "save"))
@@ -951,16 +1041,48 @@ def test_controller_handles_queued_write_fallback_and_plain_reason_subject(
     assert mem_id == items[0].memory_id
 
 
-def test_waiting_limit_preserves_all_replaces_for_oldest_items(live_client, agent, scope):
-    old1 = agent.remember("Older active fact one", "fact")["memory_id"]
-    old2 = agent.remember("Older active fact two", "fact")["memory_id"]
-    first = agent.remember("First waiting memory", "fact", trust_level="tool", supersedes=old1)[
-        "memory_id"
-    ]
-    # Also attach a second pending replacement to the same oldest memory, plus a newer memory.
-    agent.remember("First waiting memory", "fact", trust_level="tool", supersedes=old2)
-    agent.remember("Second waiting memory", "fact", trust_level="tool")
+def test_review_controller_rejects_invalid_actions_and_reasons(live_cfg, live_client, agent, scope):
+    from_tool(agent, "Controller validation memory")
+    items = waiting(live_client, scopes=[scope])
+    assert len(items) == 1
 
-    limited = waiting(live_client, scopes=[scope], limit=1)
-    assert [item.memory_id for item in limited] == [first]
-    assert {pred_id for pred_id, _ in limited[0].replaces} == {old1, old2}
+    controller = MemoryReviewController(live_cfg, items)
+    try:
+        # Navigation actions with unexpected values are rejected.
+        with pytest.raises(ReviewError, match="navigation action must not contain a value"):
+            controller.apply(Action("skip", "unexpected"))
+        with pytest.raises(ReviewError, match="navigation action must not contain a value"):
+            controller.apply(Action("quit", "now"))
+
+        # Actions unavailable on the decision screen are rejected without changing state.
+        for bad in (
+            Action("back"),
+            Action("redo"),
+            Action("note", "too early"),
+            Action("answer", "bogus"),
+        ):
+            with pytest.raises(ReviewError, match="action is not available on this screen"):
+                controller.apply(bad)
+        assert controller.step == "decision"
+
+        # Advance to the note screen and test reason & edit validation.
+        controller.apply(Action("answer", "approve"))
+        assert controller.step == "note"
+        with pytest.raises(ReviewError, match="one line of plain text"):
+            controller.apply(Action("note", "line1\nline2"))
+        with pytest.raises(ReviewError, match="one line of plain text"):
+            controller.apply(Action("note", "x" * 4097))
+        with pytest.raises(ReviewError, match="edit reason through the reason input"):
+            controller.apply(Action("answer", "edit"))
+        with pytest.raises(ReviewError, match="action is not available on this screen"):
+            controller.apply(Action("answer", "save"))
+
+        # End the sitting and confirm post-end actions and screen calls raise ReviewError.
+        controller.apply(Action("quit"))
+        assert controller.done
+        with pytest.raises(ReviewError, match="action after review ended"):
+            controller.apply(Action("skip"))
+        with pytest.raises(ReviewError, match="this sitting has ended"):
+            controller.screen()
+    finally:
+        controller.close()

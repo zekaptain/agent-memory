@@ -204,7 +204,7 @@ def _write_fake_droid(path: Path, script_body: str) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_token_usage_records_missing_fields_as_none_not_zero() -> None:
+def test_droid_stream_and_token_usage_parsing() -> None:
     partial = TokenUsage.from_harness_usage({"input_tokens": 120})
     assert partial.input_tokens == 120
     assert partial.output_tokens is None
@@ -240,6 +240,18 @@ def test_token_usage_records_missing_fields_as_none_not_zero() -> None:
     assert complete.thinking_tokens is None
     assert complete.total_tokens == 175
     assert complete.ttft_ms == 312.5
+
+    # Stream parser ignores malformed lines and falls back to assistant message text.
+    parsed = parse_droid_stream_events(
+        [
+            "not json at all",
+            json.dumps({"type": "system", "subtype": "init", "session_id": "s1", "model": "m1"}),
+            json.dumps({"type": "message", "role": "assistant", "text": "Fallback reply"}),
+        ]
+    )
+    assert parsed.session_id == "s1"
+    assert parsed.model == "m1"
+    assert parsed.last_reply == "Fallback reply"
 
 
 # ---------------------------------------------------------------------------
@@ -754,9 +766,11 @@ for ev in events:
     assert Path(record.paths["transcript_path"]).is_file()
 
 
-def test_droid_adapter_enforces_wall_time_limit_kills_process_group_and_keeps_record(
+def test_droid_adapter_wall_time_process_group_kill_and_sigkill_escalation(
     tmp_path: Path,
 ) -> None:
+    import signal
+
     repo, base_sha, _ = _make_git_repo(tmp_path)
     exp_home = tmp_path / "exp"
     task_dir = _write_task(exp_home / "tasks", "t-timeout", repo=repo, commit=base_sha)
@@ -770,6 +784,9 @@ import json, pathlib, subprocess, sys, time
 if sys.argv[1:] == ["--version"]:
     print("1.21.0-fake")
     sys.exit(0)
+
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
 
 print(
     json.dumps({{"type": "system", "subtype": "init", "session_id": "sess-timeout"}}),
@@ -786,9 +803,6 @@ print(
     ),
     flush=True,
 )
-
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
 time.sleep(30)
 """,
     )
@@ -803,7 +817,7 @@ time.sleep(30)
             arm="no_memory",
             model="local-model",
             model_base_url="http://127.0.0.1:11434/v1",
-            wall_time_limit_s=0.4,
+            wall_time_limit_s=1.0,
             kill_grace_s=0.2,
             trial_id="t-timeout-1",
         ),
@@ -824,39 +838,72 @@ time.sleep(30)
     assert record.record_path.is_file()
 
     # Confirm the grandchild process in the process group was also terminated.
-    if child_pid_file.exists():
-        child_pid = int(child_pid_file.read_text("utf-8").strip())
-        # Give the OS a moment to reap the killed child.
-        for _ in range(20):
-            try:
-                os.kill(child_pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.05)
-        with pytest.raises(ProcessLookupError):
+    assert child_pid_file.exists(), "grandchild PID file was not written before timeout"
+    child_pid = int(child_pid_file.read_text("utf-8").strip())
+    for _ in range(20):
+        try:
             os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+    # A SIGTERM-ignoring agent process is forcibly killed via SIGKILL after kill_grace_s.
+    pid_file = tmp_path / "ignorer.pid"
+    fake_ignorer = _write_fake_droid(
+        tmp_path / "fake-sigterm-ignorer",
+        f"""
+import json, os, pathlib, signal, sys, time
+
+if sys.argv[1:] == ["--version"]:
+    print("1.21.0-fake")
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": "sess-ign"}}), flush=True)
+time.sleep(30)
+""",
+    )
+    sigkill_rec = run_trial(
+        exp_home,
+        "run-sigkill",
+        task_dir,
+        TrialConfig(
+            arm="no_memory",
+            model="local-model",
+            model_base_url="http://127.0.0.1:11434/v1",
+            wall_time_limit_s=0.6,
+            kill_grace_s=0.15,
+            trial_id="t-sigkill-1",
+        ),
+        adapter=DroidHarnessAdapter(droid_bin=str(fake_ignorer)),
+    )
+    assert sigkill_rec.status == "failed"
+    assert sigkill_rec.failure_category == "timeout"
+    assert sigkill_rec.exit_code == -signal.SIGKILL
+    assert pid_file.exists()
+    pid = int(pid_file.read_text("utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
 
 
-@pytest.mark.parametrize(
-    ("error_msg", "expected_category"),
-    [
+def test_droid_adapter_failure_classification_and_missing_binary(tmp_path: Path) -> None:
+    repo, base_sha, _ = _make_git_repo(tmp_path)
+    exp_home = tmp_path / "exp"
+    task_dir = _write_task(exp_home / "tasks", "t-fail", repo=repo, commit=base_sha)
+
+    for error_msg, expected_category in (
         ("Authentication failed: invalid API key", "auth_error"),
         ("insufficient permission to proceed. Re-run with --auto high", "permission_denied"),
         ("failed to connect to MCP server agent-memory", "tool_outage"),
         ("Model refused to fulfill request due to content policy", "model_refusal"),
         ("unexpected internal crash", "harness_error"),
-    ],
-)
-def test_droid_adapter_classifies_failures_and_keeps_record(
-    tmp_path: Path, error_msg: str, expected_category: str
-) -> None:
-    repo, base_sha, _ = _make_git_repo(tmp_path)
-    exp_home = tmp_path / "exp"
-    task_dir = _write_task(exp_home / "tasks", "t-fail", repo=repo, commit=base_sha)
-
-    fake_fail_droid = _write_fake_droid(
-        tmp_path / "fake-fail-droid",
-        f"""
+    ):
+        fake_fail_droid = _write_fake_droid(
+            tmp_path / f"fake-fail-droid-{expected_category}",
+            f"""
 import json, sys
 
 if sys.argv[1:] == ["--version"]:
@@ -873,35 +920,30 @@ print(json.dumps({{
 }}), flush=True)
 sys.exit(1)
 """,
-    )
+        )
 
-    record = run_trial(
-        exp_home,
-        "run-fail",
-        task_dir,
-        TrialConfig(
-            arm="no_memory",
-            model="local-model",
-            model_base_url="http://127.0.0.1:11434/v1",
-            trial_id=f"t-fail-{expected_category}",
-        ),
-        adapter=DroidHarnessAdapter(droid_bin=str(fake_fail_droid)),
-    )
-    assert record.status == "failed"
-    assert record.failure_category == expected_category
-    assert record.last_reply is None
-    # Pre-call failure with no ttft_ms must record missing tokens (None), not 0.
-    assert record.tokens.input_tokens is None
-    assert record.tokens.output_tokens is None
-    assert record.record_path.is_file()
+        record = run_trial(
+            exp_home,
+            "run-fail",
+            task_dir,
+            TrialConfig(
+                arm="no_memory",
+                model="local-model",
+                model_base_url="http://127.0.0.1:11434/v1",
+                trial_id=f"t-fail-{expected_category}",
+            ),
+            adapter=DroidHarnessAdapter(droid_bin=str(fake_fail_droid)),
+        )
+        assert record.status == "failed"
+        assert record.failure_category == expected_category
+        assert record.last_reply is None
+        # Pre-call failure with no ttft_ms must record missing tokens (None), not 0.
+        assert record.tokens.input_tokens is None
+        assert record.tokens.output_tokens is None
+        assert record.record_path.is_file()
 
-
-def test_droid_adapter_missing_binary_records_environment_error(tmp_path: Path) -> None:
-    repo, base_sha, _ = _make_git_repo(tmp_path)
-    exp_home = tmp_path / "exp"
-    task_dir = _write_task(exp_home / "tasks", "t-nobin", repo=repo, commit=base_sha)
-
-    record = run_trial(
+    # Missing binary records environment_error and keeps the trial record.
+    nobin_record = run_trial(
         exp_home,
         "run-nobin",
         task_dir,
@@ -913,22 +955,9 @@ def test_droid_adapter_missing_binary_records_environment_error(tmp_path: Path) 
         ),
         adapter=DroidHarnessAdapter(droid_bin=str(tmp_path / "does-not-exist-droid")),
     )
-    assert record.status == "failed"
-    assert record.failure_category == "environment_error"
-    assert record.record_path.is_file()
-
-
-def test_parse_droid_stream_events_handles_malformed_lines_and_message_fallback() -> None:
-    parsed = parse_droid_stream_events(
-        [
-            "not json at all",
-            json.dumps({"type": "system", "subtype": "init", "session_id": "s1", "model": "m1"}),
-            json.dumps({"type": "message", "role": "assistant", "text": "Fallback reply"}),
-        ]
-    )
-    assert parsed.session_id == "s1"
-    assert parsed.model == "m1"
-    assert parsed.last_reply == "Fallback reply"
+    assert nobin_record.status == "failed"
+    assert nobin_record.failure_category == "environment_error"
+    assert nobin_record.record_path.is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -1813,3 +1842,154 @@ def test_cli_run_trial_harness_omp(tmp_path, capsys):
     assert out["last_reply"] == "OMP fake ok"
     assert out["environment"]["allowed_tools"] == ["read", "edit", "write", "bash", "grep", "glob"]
     assert out["tokens"]["thinking_tokens"] is None
+
+
+def test_omp_adapter_launch_oserror_and_keyboard_interrupt_keep_records(tmp_path: Path) -> None:
+    """OmpHarnessAdapter handles missing binaries and real SIGINT interrupts cleanly."""
+    import signal
+    import threading
+
+    from agent_memory.usefulness import OmpHarnessAdapter
+
+    repo, base_sha, _ = _make_git_repo(tmp_path, with_repo_mcp=False)
+    exp_home = tmp_path / "exp"
+    task_dir = _write_task(exp_home / "tasks", "t-omp-faults", repo=repo, commit=base_sha)
+
+    # 1. Missing binary -> environment_error with record persisted.
+    missing_bin = tmp_path / "no-such-omp-binary"
+    rec_missing = run_trial(
+        exp_home,
+        "run-omp-faults",
+        task_dir,
+        TrialConfig(
+            arm="no_memory",
+            model="llama.cpp/ggml-org/gpt-oss-20b-GGUF:MXFP4",
+            base_tools=("read", "bash"),
+            model_base_url="http://127.0.0.1:9931",
+            trial_id="t-omp-missing-bin",
+        ),
+        adapter=OmpHarnessAdapter(omp_bin=str(missing_bin)),
+    )
+    assert rec_missing.status == "failed"
+    assert rec_missing.failure_category == "environment_error"
+    assert "failed to launch" in (rec_missing.failure_detail or "")
+    assert rec_missing.record_path.is_file()
+
+    # 2. Real KeyboardInterrupt (SIGINT) during omp execution kills child and records interrupted.
+    ready_file = tmp_path / "omp-ready.pid"
+    slow_omp = tmp_path / "fake-omp-interrupt"
+    slow_omp.write_text(
+        f"""#!{sys.executable}
+import json, os, pathlib, sys, time
+
+if sys.argv[1:] == ["--version"]:
+    print("19.9.1")
+    sys.exit(0)
+
+print(json.dumps({{"type": "session", "version": 3, "id": "intr-sid"}}), flush=True)
+pathlib.Path({str(ready_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+    slow_omp.chmod(0o755)
+
+    stop_watcher = threading.Event()
+
+    def _send_sigint_when_ready() -> None:
+        deadline = time.monotonic() + 10.0
+        while not stop_watcher.is_set() and time.monotonic() < deadline:
+            if ready_file.exists():
+                time.sleep(0.05)
+                if not stop_watcher.is_set():
+                    signal.raise_signal(signal.SIGINT)
+                return
+            time.sleep(0.02)
+
+    prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
+    watcher = threading.Thread(target=_send_sigint_when_ready, daemon=True)
+    watcher.start()
+    try:
+        rec_intr = run_trial(
+            exp_home,
+            "run-omp-faults",
+            task_dir,
+            TrialConfig(
+                arm="no_memory",
+                model="llama.cpp/ggml-org/gpt-oss-20b-GGUF:MXFP4",
+                base_tools=("read", "bash"),
+                model_base_url="http://127.0.0.1:9931",
+                wall_time_limit_s=10.0,
+                kill_grace_s=0.2,
+                trial_id="t-omp-sigint",
+            ),
+            adapter=OmpHarnessAdapter(omp_bin=str(slow_omp)),
+        )
+    finally:
+        stop_watcher.set()
+        watcher.join(timeout=2.0)
+        signal.signal(signal.SIGINT, prev_sigint)
+
+    assert rec_intr.status == "failed"
+    assert rec_intr.failure_category == "interrupted"
+    assert rec_intr.harness_session_id == "intr-sid"
+    assert rec_intr.record_path.is_file()
+    assert ready_file.exists()
+    child_pid = int(ready_file.read_text("utf-8").strip())
+    for _ in range(20):
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+def test_run_trial_setup_failure_stops_memory_server_and_records_failed_trial(
+    tmp_path: Path,
+) -> None:
+    """A failure during memory-server setup stops the started server and persists a failed trial."""
+    import duckdb
+
+    repo, base_sha, _ = _make_git_repo(tmp_path, with_repo_mcp=False)
+    exp_home = tmp_path / "exp"
+    task_dir = _write_task(exp_home / "tasks", "t-setup-fail", repo=repo, commit=base_sha)
+
+    # Create a source home with an uninitialized DuckDB file so MemoryServer.start() starts,
+    # then capture_trial_baseline() fails on missing ledger tables and exercises server.stop().
+    broken_source = tmp_path / "broken-source-home"
+    broken_source.mkdir(parents=True)
+    con = duckdb.connect(str(broken_source / "memory.duckdb"))
+    con.close()
+
+    adapter_calls: list[str] = []
+
+    def _never_called(inv: HarnessInvocation) -> HarnessResult:
+        adapter_calls.append(inv.trial_id)
+        return HarnessResult(status="completed", last_reply="should not run")
+
+    rec = run_trial(
+        exp_home,
+        "run-setup-fail",
+        task_dir,
+        TrialConfig(
+            arm="memory",
+            model="local-model",
+            model_base_url="http://127.0.0.1:11434/v1",
+            source_home=broken_source,
+            trial_id="t-setup-fail-1",
+        ),
+        adapter=ScriptedHarnessAdapter(_never_called),
+    )
+
+    assert adapter_calls == []
+    assert rec.status == "failed"
+    assert rec.failure_category == "environment_error"
+    assert "trial setup failed" in (rec.failure_detail or "")
+    assert rec.record_path.is_file()
+    # Confirm the trial's MemoryServer stopped cleanly (trial DB can be opened directly).
+    trial_db = Path(rec.paths["trial_home"] or "") / "memory.duckdb"
+    assert trial_db.is_file()
+    direct = duckdb.connect(str(trial_db))
+    direct.close()

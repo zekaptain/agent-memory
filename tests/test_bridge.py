@@ -22,15 +22,17 @@ from agent_memory.bridge import (
     BRIDGE_ONLY_OPS,
     SUPPORTED_OPS,
     BridgeServer,
+    resolve_bridge_agent,
     run_bridge,
     run_context_hook,
 )
-from agent_memory.capture import attribution, blobs, ids
+from agent_memory.capture import blobs, ids
 from agent_memory.capture.attribution import evidence_from_records, reconcile_answers
 from agent_memory.capture.observations import covering
 from agent_memory.capture.pipeline import deliver, replay_spool
 from agent_memory.capture.record import Record, SessionInfo
 from agent_memory.cli import main
+from agent_memory.config import ConfigError
 from agent_memory.db import MemoryClient, MemoryServer, sql_literal
 from agent_memory.graph.sql import GRAPH_STRATEGY
 from agent_memory.mcp_server import TOOL_NAMES, MemoryTools, ranking
@@ -271,7 +273,7 @@ def test_session_start_filters_active_only_and_orders_deterministically(live_cfg
         tools.close()
 
 
-def test_session_start_enforces_max_chars_max_items_and_records_unshown(live_cfg, live_client):
+def test_session_start_budgets_unshown_and_empty_scope(live_cfg, live_client):
     tools = MemoryTools(live_cfg, "oh-my-pi", harness_session_id="ss-budget", project="budget-proj")
     try:
         m1 = tools.remember("First " + ("a" * 70), "fact", scope="budget-proj", importance=0.9)
@@ -335,11 +337,11 @@ def test_session_start_enforces_max_chars_max_items_and_records_unshown(live_cfg
     finally:
         tools.close()
 
-
-def test_session_start_empty_ledger_is_recorded(live_cfg, live_client):
-    tools = MemoryTools(live_cfg, "oh-my-pi", harness_session_id="ss-empty", project="empty-scope")
+    empty_tools = MemoryTools(
+        live_cfg, "oh-my-pi", harness_session_id="ss-empty", project="empty-scope"
+    )
     try:
-        res = tools.session_context(scopes=["empty-scope"])
+        res = empty_tools.session_context(scopes=["empty-scope"])
         assert not res["degraded"]
         assert res["text"] == ""
         assert res["items"] == []
@@ -353,7 +355,7 @@ def test_session_start_empty_ledger_is_recorded(live_cfg, live_client):
             f"WHERE retrieval_id = {sql_literal(res['retrieval_id'])}",
         ) == [("session_start_v1", 0, 0)]
     finally:
-        tools.close()
+        empty_tools.close()
 
 
 # mem context CLI
@@ -721,16 +723,15 @@ def test_cli_lazy_imports_bridge():
     assert proc.returncode == 0, proc.stderr
 
 
-def test_mem_bridge_lru_eviction_closes_clients(live_cfg, monkeypatch):
+def test_mem_bridge_lru_eviction_closes_clients(live_cfg):
     closed: list[str] = []
-    orig_close = MemoryTools.close
 
-    def tracking_close(self: MemoryTools) -> None:
-        closed.append(self.harness_session_id)
-        orig_close(self)
+    class TrackingTools(MemoryTools):
+        def close(self) -> None:
+            closed.append(self.harness_session_id)
+            super().close()
 
-    monkeypatch.setattr(MemoryTools, "close", tracking_close)
-    server = BridgeServer(live_cfg, "oh-my-pi", cache_size=2)
+    server = BridgeServer(live_cfg, "oh-my-pi", cache_size=2, tools_factory=TrackingTools)
     try:
         for hsid in ("s1", "s2", "s1", "s3"):
             resp = server.handle_line(
@@ -908,29 +909,7 @@ def test_mem_bridge_degrades_and_spools_when_server_down(down_cfg):
 # Corvus native tool attribution
 
 
-def test_corvus_native_tool_attribution_unit_and_reconcile(live_cfg, live_client):
-    # Generic bare tool names without extension == "corvus" must still be rejected.
-    assert attribution._memory_tool({"tool_name": "recall"}, "recall") is False
-    assert attribution._memory_tool({"tool_name": "cite"}, "cite") is False
-    assert (
-        attribution._memory_tool(
-            {"extension": "other", "memory_op": "recall", "tool_name": "recall"}, "recall"
-        )
-        is False
-    )
-    assert (
-        attribution._memory_tool(
-            {"extension": "corvus", "memory_op": "recall", "tool_name": "recall"}, "recall"
-        )
-        is True
-    )
-    assert (
-        attribution._memory_tool(
-            {"extension": "corvus", "memory_op": "cite", "tool_name": "cite"}, "cite"
-        )
-        is True
-    )
-
+def test_corvus_native_tool_attribution_all_ops_and_reconcile(live_cfg, live_client):
     tools = MemoryTools(live_cfg, "oh-my-pi", harness_session_id="corvus-attr-1", project="corvus")
     try:
         recall = tools.recall("uv")
@@ -947,13 +926,22 @@ def test_corvus_native_tool_attribution_unit_and_reconcile(live_cfg, live_client
     )
     assert evidence_from_records(bare) == []
 
-    # Corvus-tagged records produce attribution evidence and reconcile answer_bindings.
+    # Records tagged with a different extension ("other") also produce no attribution evidence.
     corvus_recs = _corvus_records(
         harness_session_id="corvus-attr-1",
         retrieval_id=recall["retrieval_id"],
         placeholder_id=cited["answer_event_id"],
         with_corvus_identity=True,
     )
+    other_ext = [
+        replace(r, payload={**r.payload, "extension": "other"})
+        if r.payload and r.payload.get("extension") == "corvus"
+        else r
+        for r in corvus_recs
+    ]
+    assert evidence_from_records(other_ext) == []
+
+    # Corvus-tagged records produce attribution evidence and reconcile answer_bindings.
     evidence = evidence_from_records(corvus_recs)
     assert len(evidence) == 1
     assert evidence[0]["placeholder_event_id"] == cited["answer_event_id"]
@@ -981,41 +969,29 @@ def test_corvus_native_tool_attribution_unit_and_reconcile(live_cfg, live_client
     )
     assert bindings == [(reply_id, "unique_captured_turn", [recall["retrieval_id"]])]
 
-
-@pytest.mark.parametrize("recall_op", ["graph", "sources", "recall_events", "event_context"])
-def test_corvus_attribution_covers_all_recall_ops(recall_op: str):
-    assert attribution._memory_tool({"tool_name": recall_op}, recall_op) is False
-    assert (
-        attribution._memory_tool(
-            {"extension": "corvus", "memory_op": recall_op, "tool_name": recall_op},
-            recall_op,
-        )
-        is True
-    )
-
     ret_id = "11111111-1111-1111-1111-111111111111"
     placeholder_id = "22222222-2222-2222-2222-222222222222"
+    for recall_op in ("graph", "sources", "recall_events", "event_context"):
+        bare_op = _corvus_records(
+            harness_session_id=f"corvus-attr-bare-{recall_op}",
+            retrieval_id=ret_id,
+            placeholder_id=placeholder_id,
+            with_corvus_identity=False,
+            recall_op=recall_op,
+        )
+        assert evidence_from_records(bare_op) == []
 
-    bare = _corvus_records(
-        harness_session_id=f"corvus-attr-bare-{recall_op}",
-        retrieval_id=ret_id,
-        placeholder_id=placeholder_id,
-        with_corvus_identity=False,
-        recall_op=recall_op,
-    )
-    assert evidence_from_records(bare) == []
-
-    tagged = _corvus_records(
-        harness_session_id=f"corvus-attr-{recall_op}",
-        retrieval_id=ret_id,
-        placeholder_id=placeholder_id,
-        with_corvus_identity=True,
-        recall_op=recall_op,
-    )
-    evidence = evidence_from_records(tagged)
-    assert len(evidence) == 1
-    assert evidence[0]["placeholder_event_id"] == placeholder_id
-    assert [r["retrieval_id"] for r in evidence[0]["captured_retrievals"]] == [ret_id]
+        tagged_op = _corvus_records(
+            harness_session_id=f"corvus-attr-{recall_op}",
+            retrieval_id=ret_id,
+            placeholder_id=placeholder_id,
+            with_corvus_identity=True,
+            recall_op=recall_op,
+        )
+        op_evidence = evidence_from_records(tagged_op)
+        assert len(op_evidence) == 1
+        assert op_evidence[0]["placeholder_event_id"] == placeholder_id
+        assert [r["retrieval_id"] for r in op_evidence[0]["captured_retrievals"]] == [ret_id]
 
 
 def test_mem_bridge_recall_claims_and_sources_op(live_cfg, live_client):
@@ -1351,7 +1327,7 @@ def test_bridge_event_context_op(live_cfg):
         server.close()
 
 
-def test_bridge_supported_ops_matches_mcp_tools():
+def test_bridge_ops_registry_agent_guards_and_sources_dispatch(live_cfg):
     assert set(TOOL_NAMES) | BRIDGE_ONLY_OPS == SUPPORTED_OPS
     expected_bridge_only = {
         "session_context",
@@ -1364,6 +1340,63 @@ def test_bridge_supported_ops_matches_mcp_tools():
         "checkpoint_compact",
     }
     assert expected_bridge_only == BRIDGE_ONLY_OPS
+
+    with pytest.raises(ConfigError, match="non-empty"):
+        resolve_bridge_agent("")
+    with pytest.raises(ConfigError, match="non-empty"):
+        resolve_bridge_agent("   ")
+    with pytest.raises(ConfigError, match="human"):
+        resolve_bridge_agent("human")
+
+    server = BridgeServer(live_cfg, "oh-my-pi")
+    try:
+        written = server.handle_line(
+            json.dumps(
+                {
+                    "id": "src-seed",
+                    "op": "memory_write",
+                    "harness_session_id": "bridge-src-direct",
+                    "project": "src-direct-proj",
+                    "args": {"content": "Direct sources op memory", "scope": "src-direct-proj"},
+                }
+            )
+        )
+        assert written is not None
+        assert written["ok"] is True
+        mid = written["result"]["memory_id"]
+
+        got = server.handle_line(
+            json.dumps(
+                {
+                    "id": "src-read",
+                    "op": "sources",
+                    "harness_session_id": "bridge-src-direct",
+                    "project": "src-direct-proj",
+                    "args": {"memory_id": mid, "scopes": ["src-direct-proj"]},
+                }
+            )
+        )
+        assert got is not None
+        assert got["ok"] is True
+        assert got["result"]["found"] is True
+        assert got["result"]["memory_id"] == mid
+        assert got["result"]["strategy"] == ranking.MEMORY_SOURCES_STRATEGY
+
+        bad = server.handle_line(
+            json.dumps(
+                {
+                    "id": "src-bad",
+                    "op": "sources",
+                    "harness_session_id": "bridge-src-direct",
+                    "args": {"memory_id": mid, "unknown_opt": True},
+                }
+            )
+        )
+        assert bad is not None
+        assert bad["ok"] is False
+        assert bad["error"]["code"] == "invalid_args"
+    finally:
+        server.close()
 
 
 def test_bridge_relate_and_graph_ops(live_cfg, live_client):
@@ -2208,3 +2241,193 @@ def test_bridge_memory_atlas_degraded_when_unreachable(down_cfg):
         assert res["relations"] == []
     finally:
         server.close()
+
+
+def test_bridge_memory_write_batch_items_validation_and_persistence(live_cfg, live_client):
+    hsid = "bridge-batch-items-s1"
+    t0 = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    assert not deliver(
+        live_cfg,
+        [
+            Record(
+                agent_id="oh-my-pi",
+                harness_session_id=hsid,
+                kind="user_msg",
+                ts=t0,
+                source_key="u-batch-1",
+                role="user",
+                content="Service gateway listens on 7070 and routes to auth-svc.",
+                session=SessionInfo(project="batch-proj"),
+            )
+        ],
+        deadline=10,
+    ).failed_paths
+    src_eid = ids.event_id("oh-my-pi", hsid, "user_msg", "u-batch-1")
+
+    server = BridgeServer(live_cfg, "oh-my-pi")
+    try:
+
+        def send(req_id: str, args: dict[str, Any]) -> dict[str, Any]:
+            resp = server.handle_line(
+                json.dumps(
+                    {
+                        "id": req_id,
+                        "op": "memory_write",
+                        "harness_session_id": hsid,
+                        "project": "batch-proj",
+                        "args": args,
+                    }
+                )
+            )
+            assert resp is not None
+            return resp
+
+        seed = send("seed-old", {"content": "Old gateway port 6060", "scope": "batch-proj"})
+        assert seed["ok"] is True
+        old_mid = seed["result"]["memory_id"]
+
+        # Valid multi-item batch exercising all _validate_memory_write_item fields.
+        valid = send(
+            "batch-ok",
+            {
+                "items": [
+                    {
+                        "content": "Gateway listens on port 7070",
+                        "type": "decision",
+                        "key": "gateway|port",
+                        "supersedes": old_mid,
+                        "scope": "batch-proj",
+                        "valid_from": "2026-12-01T00:00:00Z",
+                        "valid_to": "2027-12-01T00:00:00Z",
+                        "expires_at": "2027-12-01T00:00:00Z",
+                        "trust_level": "agent",
+                        "confidence": 0.85,
+                        "importance": 0.9,
+                        "source_event_ids": [src_eid],
+                    },
+                    {
+                        "relation": {
+                            "subject": "gateway",
+                            "predicate": "routes to",
+                            "object": "auth-svc",
+                            "subject_type": "SERVICE",
+                            "object_type": "SERVICE",
+                        },
+                        "scope": "batch-proj",
+                        "confidence": 0.8,
+                        "importance": 0.75,
+                    },
+                ]
+            },
+        )
+        assert valid["ok"] is True, valid
+        assert valid["result"]["batch"] is True
+        assert valid["result"]["written"] == 2
+        m_id = valid["result"]["results"][0]["memory_id"]
+        r_id = valid["result"]["results"][1]["memory_id"]
+
+        assert q(
+            live_client,
+            "SELECT type, key, supersedes::VARCHAR, confidence, importance "
+            f"FROM memories WHERE memory_id = {sql_literal(m_id)}",
+        ) == [("decision", "gateway|port", old_mid, 0.85, 0.9)]
+        assert src_eid in {
+            row[0]
+            for row in q(
+                live_client,
+                "SELECT event_id::VARCHAR FROM memory_sources "
+                f"WHERE memory_id = {sql_literal(m_id)}",
+            )
+        }
+        assert q(
+            live_client,
+            "SELECT metadata.graph.subject::VARCHAR, metadata.graph.predicate::VARCHAR, "
+            "metadata.graph.object::VARCHAR FROM memories "
+            f"WHERE memory_id = {sql_literal(r_id)}",
+        ) == [("gateway", "routes to", "auth-svc")]
+
+        # Malformed items payloads return invalid_args without writing.
+        bad_cases: list[tuple[str, dict[str, Any], str]] = [
+            ("non-list", {"items": "not-a-list"}, "items must be an array of objects"),
+            ("non-obj-entry", {"items": ["not-an-object"]}, "items[0] must be an object"),
+            ("unknown-key", {"items": [{"content": "x", "bogus": 1}]}, "unexpected arguments"),
+            ("bad-confidence", {"items": [{"content": "x", "confidence": "high"}]}, "confidence"),
+            (
+                "bad-sources",
+                {"items": [{"content": "x", "source_event_ids": "not-a-list"}]},
+                "source_event_ids",
+            ),
+            ("bad-relation-type", {"items": [{"relation": "not-an-obj"}]}, "items[0].relation"),
+            (
+                "bad-relation-missing-obj",
+                {"items": [{"relation": {"subject": "a", "predicate": "b"}}]},
+                "object must be a string",
+            ),
+            (
+                "bad-relation-extra-key",
+                {
+                    "items": [
+                        {"relation": {"subject": "a", "predicate": "b", "object": "c", "extra": 1}}
+                    ]
+                },
+                "unexpected arguments",
+            ),
+        ]
+        for req_id, args, snippet in bad_cases:
+            resp = send(req_id, args)
+            assert resp["ok"] is False, (req_id, resp)
+            assert resp["error"]["code"] == "invalid_args", (req_id, resp)
+            assert snippet in resp["error"]["message"], (req_id, resp)
+    finally:
+        server.close()
+
+
+def test_run_bridge_returns_structured_errors_for_malformed_envelopes_and_keeps_running(live_cfg):
+    lines = [
+        "",
+        "   ",
+        "{not valid json",
+        json.dumps([1, 2, 3]),
+        json.dumps({"op": "status", "harness_session_id": "s1"}),
+        json.dumps({"id": True, "op": "status", "harness_session_id": "s1"}),
+        json.dumps({"id": "e-op", "op": "   ", "harness_session_id": "s1"}),
+        json.dumps({"id": "e-hsid", "op": "status", "harness_session_id": ""}),
+        json.dumps({"id": "e-cwd", "op": "status", "harness_session_id": "s1", "cwd": 123}),
+        json.dumps({"id": "e-proj", "op": "status", "harness_session_id": "s1", "project": ["p"]}),
+        json.dumps({"id": "e-args", "op": "status", "harness_session_id": "s1", "args": [1]}),
+        json.dumps({"id": "e-unk", "op": "no_such_op", "harness_session_id": "s1", "args": {}}),
+        json.dumps({"id": "ok-last", "op": "status", "harness_session_id": "s1", "args": {}}),
+    ]
+    out, err = io.StringIO(), io.StringIO()
+    code = run_bridge(
+        live_cfg,
+        agent_id="oh-my-pi",
+        stdin=io.StringIO("\n".join(lines) + "\n"),
+        stdout=out,
+        stderr=err,
+    )
+    assert code == 0
+    responses = [json.loads(line) for line in out.getvalue().splitlines()]
+    # Blank and whitespace-only lines produce no response; the remaining 11 lines each emit one.
+    assert len(responses) == 11
+    expected_errors = [
+        (None, "invalid_json"),
+        (None, "invalid_args"),
+        (None, "invalid_args"),
+        (None, "invalid_args"),
+        ("e-op", "invalid_args"),
+        ("e-hsid", "invalid_args"),
+        ("e-cwd", "invalid_args"),
+        ("e-proj", "invalid_args"),
+        ("e-args", "invalid_args"),
+        ("e-unk", "unknown_op"),
+    ]
+    for resp, (exp_id, exp_code) in zip(responses[:-1], expected_errors, strict=True):
+        assert resp["id"] == exp_id
+        assert resp["ok"] is False
+        assert resp["error"]["code"] == exp_code
+        assert resp["error"]["message"]
+    last = responses[-1]
+    assert last["id"] == "ok-last"
+    assert last["ok"] is True
+    assert last["result"]["reachable"] is True

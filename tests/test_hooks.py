@@ -78,7 +78,7 @@ def read(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
-def test_install_writes_one_command_at_each_hook_event_capture_needs(mem, hooks_file):
+def test_install_fresh_hooks_and_warnings(mem, hooks_file, down_cfg, monkeypatch):
     code, out, err = mem("hooks", "install", "--file", str(hooks_file))
     assert code == 0, err
     assert read(hooks_file) == {event: [hook(capture(mem))] for event in EVENTS}
@@ -89,25 +89,20 @@ def test_install_writes_one_command_at_each_hook_event_capture_needs(mem, hooks_
     # A hook runs with Droid's environment, so the command names everything itself.
     assert THIS_MEM.is_absolute()
     assert mem.home.is_absolute()
-
-
-def test_install_says_so_when_the_home_holds_no_ledger(mem, hooks_file, down_cfg):
-    code, _, err = mem("hooks", "install", "--file", str(hooks_file))
-    assert code == 0
     assert "mem init" in err
+
     initialized = Mem(home=down_cfg.home, port=down_cfg.port, capsys=mem.capsys)
     assert initialized("hooks", "install", "--file", str(hooks_file))[2] == ""
 
-
-def test_install_says_which_setting_a_hook_will_not_see(mem, hooks_file, monkeypatch):
     # The command carries the home and the port. The host has no option to carry it.
-    monkeypatch.setenv("AGENT_MEMORY_HOST", "127.0.0.1")
-    code, _, err = mem("hooks", "install", "--file", str(hooks_file))
-    assert code == 0
-    assert "AGENT_MEMORY_HOST" in err
+    with monkeypatch.context() as mp:
+        mp.setenv("AGENT_MEMORY_HOST", "127.0.0.1")
+        code, _, err = mem("hooks", "install", "--file", str(hooks_file))
+        assert code == 0
+        assert "AGENT_MEMORY_HOST" in err
 
 
-def test_install_keeps_every_hook_that_is_not_mems(mem, hooks_file):
+def test_install_preserves_other_hooks_idempotence_and_symlinks(mem, hooks_file, tmp_path):
     hooks_file.write_text(json.dumps(theirs()))
     hooks_file.chmod(0o640)
     code, out, _ = mem("hooks", "install", "--file", str(hooks_file))
@@ -120,10 +115,6 @@ def test_install_keeps_every_hook_that_is_not_mems(mem, hooks_file):
     assert "2 other hooks" in out
     assert hooks_file.stat().st_mode & 0o777 == 0o640
 
-
-def test_install_again_changes_nothing_and_replaces_what_differs(mem, hooks_file):
-    hooks_file.write_text(json.dumps(theirs()))
-    assert mem("hooks", "install", "--file", str(hooks_file))[0] == 0
     first, written = hooks_file.read_bytes(), hooks_file.stat().st_ino
     assert mem("hooks", "install", "--file", str(hooks_file))[0] == 0
     # Not written again either: Droid tells its user when the file changes under it.
@@ -139,8 +130,20 @@ def test_install_again_changes_nothing_and_replaces_what_differs(mem, hooks_file
         hook(capture(moved, "--keep-raw")),
     ]
 
+    # A hooks file kept elsewhere and linked into place stays a link.
+    kept = tmp_path / "dotfiles" / "hooks.json"
+    kept.parent.mkdir()
+    kept.write_text(json.dumps(theirs()))
+    linked_dir = tmp_path / "linked-factory"
+    linked_dir.mkdir()
+    linked_hooks = linked_dir / "hooks.json"
+    linked_hooks.symlink_to(kept)
+    assert mem("hooks", "install", "--file", str(linked_hooks))[0] == 0
+    assert linked_hooks.is_symlink()
+    assert read(kept)["Stop"] == [hook(capture(mem))]
 
-def test_install_takes_mem_event_out_of_hook_events_that_do_not_need_it(mem, hooks_file):
+
+def test_install_prunes_unneeded_events_and_toggles_pre_tool(mem, hooks_file, tmp_path):
     # Written by hand at hook events where it records nothing, or twice where it does.
     by_hand = "mem event --harness droid"
     audit = {"type": "command", "command": "/usr/local/bin/audit.sh"}
@@ -166,21 +169,24 @@ def test_install_takes_mem_event_out_of_hook_events_that_do_not_need_it(mem, hoo
     assert found["PreToolUse"] == [{"matcher": "Execute", "hooks": [audit]}]
     assert found["Notification"] == [hook(capture(mem))]
 
-
-def test_install_can_ask_for_a_note_before_each_tool_call(mem, hooks_file):
-    assert mem("hooks", "install", "--record-pre-tool", "--file", str(hooks_file))[0] == 0
-    found = read(hooks_file)
+    pre_tool_dir = tmp_path / "pre-tool-factory"
+    pre_tool_dir.mkdir()
+    pre_tool_hooks = pre_tool_dir / "hooks.json"
+    assert mem("hooks", "install", "--record-pre-tool", "--file", str(pre_tool_hooks))[0] == 0
+    found = read(pre_tool_hooks)
     assert list(found) == [*EVENTS, "PreToolUse"]
     assert found["PreToolUse"] == [hook(capture(mem, "--record-pre-tool"))]
-    code, out, _ = mem("hooks", "status", "--file", str(hooks_file))
+    code, out, _ = mem("hooks", "status", "--file", str(pre_tool_hooks))
     assert code == 0
     assert "not needed" not in out
     # Installed again without the flag, nothing runs before a tool call.
-    assert mem("hooks", "install", "--file", str(hooks_file))[0] == 0
-    assert list(read(hooks_file)) == EVENTS
+    assert mem("hooks", "install", "--file", str(pre_tool_hooks))[0] == 0
+    assert list(read(pre_tool_hooks)) == EVENTS
 
 
-def test_a_longer_command_that_runs_mem_event_is_left_alone(mem, hooks_file):
+def test_install_and_uninstall_preserve_compound_and_unrecognised_entries(
+    mem, hooks_file, tmp_path
+):
     # Taking one of these out would take the rest of its command with it.
     longer = [
         "mem event --harness droid || true",
@@ -204,8 +210,9 @@ def test_a_longer_command_that_runs_mem_event_is_left_alone(mem, hooks_file):
     assert mem("hooks", "uninstall", "--file", str(hooks_file))[0] == 0
     assert read(hooks_file) == written
 
-
-def test_install_keeps_what_it_does_not_recognise(mem, hooks_file):
+    odd_dir = tmp_path / "odd-factory"
+    odd_dir.mkdir()
+    odd_hooks = odd_dir / "hooks.json"
     odd = [
         "a string",
         {"hooks": "not a list"},
@@ -217,15 +224,15 @@ def test_install_keeps_what_it_does_not_recognise(mem, hooks_file):
         hook("mem --home event spool status"),
         hook("mem event --harness droid 'unfinished"),
     ]
-    hooks_file.write_text(json.dumps({"Stop": odd, "Later": []}))
-    assert mem("hooks", "install", "--file", str(hooks_file))[0] == 0
-    assert read(hooks_file)["Stop"] == [*odd, hook(capture(mem))]
-    assert read(hooks_file)["Later"] == []
-    assert mem("hooks", "uninstall", "--file", str(hooks_file))[0] == 0
-    assert read(hooks_file) == {"Stop": odd, "Later": []}
+    odd_hooks.write_text(json.dumps({"Stop": odd, "Later": []}))
+    assert mem("hooks", "install", "--file", str(odd_hooks))[0] == 0
+    assert read(odd_hooks)["Stop"] == [*odd, hook(capture(mem))]
+    assert read(odd_hooks)["Later"] == []
+    assert mem("hooks", "uninstall", "--file", str(odd_hooks))[0] == 0
+    assert read(odd_hooks) == {"Stop": odd, "Later": []}
 
 
-def test_uninstall_leaves_the_file_as_it_was_without_mem(mem, hooks_file):
+def test_uninstall_removes_mem_hooks_and_leaves_file_clean(mem, hooks_file, tmp_path):
     hooks_file.write_text(json.dumps(theirs()))
     assert mem("hooks", "install", "--file", str(hooks_file))[0] == 0
     code, out, _ = mem("hooks", "uninstall", "--file", str(hooks_file))
@@ -244,6 +251,22 @@ def test_uninstall_leaves_the_file_as_it_was_without_mem(mem, hooks_file):
     hooks_file.unlink()
     assert mem("hooks", "uninstall", "--file", str(hooks_file))[0] == 0
     assert not hooks_file.exists()
+
+    ctx_dir = tmp_path / "ctx-uninstall-factory"
+    ctx_dir.mkdir()
+    ctx_hooks = ctx_dir / "hooks.json"
+    longer_ctx = "mem context --from-hook || true"
+    ctx_hooks.write_text(
+        json.dumps({"SessionStart": [*theirs()["SessionStart"], hook(longer_ctx)]})
+    )
+    assert mem("hooks", "install", "--session-start-context", "--file", str(ctx_hooks))[0] == 0
+    assert len(read(ctx_hooks)["SessionStart"]) == 4
+
+    code, out, err = mem("hooks", "uninstall", "--file", str(ctx_hooks))
+    assert code == 0
+    assert f"{len(EVENTS) + 1} hooks" in out
+    assert longer_ctx in err
+    assert read(ctx_hooks) == {"SessionStart": [*theirs()["SessionStart"], hook(longer_ctx)]}
 
 
 def test_status_says_at_which_hook_events_capture_runs(mem, hooks_file):
@@ -288,7 +311,7 @@ def test_install_leaves_a_file_it_cannot_understand_alone(mem, hooks_file, conte
     assert hooks_file.read_text() == content
 
 
-def test_install_refuses_where_it_would_hide_hooks_or_has_nowhere_to_write(mem, hooks_file):
+def test_install_refuses_hidden_unreadable_legacy_or_missing_dir(mem, hooks_file, tmp_path):
     # Droid runs a hook event from settings.json only when hooks.json does not define it.
     settings = hooks_file.with_name("settings.json")
     settings.write_text(json.dumps({"hooks": theirs()}))
@@ -310,8 +333,28 @@ def test_install_refuses_where_it_would_hide_hooks_or_has_nowhere_to_write(mem, 
     assert code == 1
     assert "does not exist" in err
 
+    # Settings with a comment are not JSON: a mention of hooks is taken for some.
+    unreadable_dir = tmp_path / "unreadable-factory"
+    unreadable_dir.mkdir()
+    unreadable_hooks = unreadable_dir / "hooks.json"
+    unreadable_settings = unreadable_hooks.with_name("settings.json")
+    unreadable_settings.write_text('{\n  // my hooks\n  "hooks": {"Stop": []}\n}\n')
+    code, _, err = mem("hooks", "install", "--file", str(unreadable_hooks))
+    assert (code, unreadable_hooks.exists()) == (1, False)
+    assert "settings.json" in err
+    unreadable_settings.unlink()
+    # The file Droid kept its hooks in before still loads while there is no hooks.json.
+    before = unreadable_hooks.parent / "hooks" / "hooks.json"
+    before.parent.mkdir()
+    before.write_text(json.dumps(theirs()))
+    code, _, err = mem("hooks", "install", "--file", str(unreadable_hooks))
+    assert (code, unreadable_hooks.exists()) == (1, False)
+    assert str(before) in err
 
-def test_install_allows_settings_hooks_at_events_capture_does_not_use(mem, hooks_file):
+
+def test_install_settings_overlap_allows_disjoint_and_refuses_newly_hidden(
+    mem, hooks_file, tmp_path
+):
     settings = hooks_file.with_name("settings.json")
     secret_cmd = "/usr/local/bin/other-tool --secret-flag"
     settings.write_text(
@@ -352,14 +395,15 @@ def test_install_allows_settings_hooks_at_events_capture_does_not_use(mem, hooks
     assert hooks_file.read_bytes() == hooks_before
     assert settings.read_bytes() == settings_before
 
-
-def test_install_refuses_when_existing_hooks_json_would_newly_hide_settings_hooks(mem, hooks_file):
     # hooks.json already exists with PostToolUse only, so Stop and SessionStart in settings.json
     # still run now. Installing capture would define them and switch them off.
-    hooks_file.write_text(json.dumps({"PostToolUse": [hook("/usr/local/bin/in-hooks.sh")]}))
-    hooks_before = hooks_file.read_bytes()
-    settings = hooks_file.with_name("settings.json")
-    settings.write_text(
+    overlap_dir = tmp_path / "overlap-factory"
+    overlap_dir.mkdir()
+    overlap_hooks = overlap_dir / "hooks.json"
+    overlap_hooks.write_text(json.dumps({"PostToolUse": [hook("/usr/local/bin/in-hooks.sh")]}))
+    overlap_hooks_before = overlap_hooks.read_bytes()
+    overlap_settings = overlap_hooks.with_name("settings.json")
+    overlap_settings.write_text(
         json.dumps(
             {
                 "hooks": {
@@ -371,9 +415,9 @@ def test_install_refuses_when_existing_hooks_json_would_newly_hide_settings_hook
             }
         )
     )
-    settings_before = settings.read_bytes()
+    overlap_settings_before = overlap_settings.read_bytes()
 
-    code, _, err = mem("hooks", "install", "--file", str(hooks_file))
+    code, _, err = mem("hooks", "install", "--file", str(overlap_hooks))
     assert code == 1
     assert "settings.json" in err
     assert "SessionStart" in err
@@ -382,11 +426,13 @@ def test_install_refuses_when_existing_hooks_json_would_newly_hide_settings_hook
     assert "SubagentStop" not in err
     for cmd in ("already-hidden.sh", "other-start.sh", "other-stop.sh", "other-subagent.sh"):
         assert cmd not in err
-    assert hooks_file.read_bytes() == hooks_before
-    assert settings.read_bytes() == settings_before
+    assert overlap_hooks.read_bytes() == overlap_hooks_before
+    assert overlap_settings.read_bytes() == overlap_settings_before
 
 
-def test_install_warns_without_refusing_when_settings_hooks_were_already_hidden(mem, hooks_file):
+def test_already_hidden_settings_hooks_warn_on_install_and_show_in_status(
+    mem, hooks_file, tmp_path
+):
     # hooks.json already defines capture's events; another tool later wrote settings.json.
     assert mem("hooks", "install", "--file", str(hooks_file))[0] == 0
     settings = hooks_file.with_name("settings.json")
@@ -412,9 +458,10 @@ def test_install_warns_without_refusing_when_settings_hooks_were_already_hidden(
         assert cmd not in err
     assert settings.read_bytes() == settings_before
 
-
-def test_status_names_settings_hooks_hidden_by_hooks_json(mem, hooks_file):
-    settings = hooks_file.with_name("settings.json")
+    status_dir = tmp_path / "status-hidden-factory"
+    status_dir.mkdir()
+    status_hooks = status_dir / "hooks.json"
+    status_settings = status_hooks.with_name("settings.json")
     settings_payload = {
         "hooks": {
             "SessionStart": [hook("/usr/local/bin/tool-cmd --a")],
@@ -427,11 +474,11 @@ def test_status_names_settings_hooks_hidden_by_hooks_json(mem, hooks_file):
             "PreCompact": [],
         }
     }
-    settings.write_text(json.dumps(settings_payload))
-    settings_before = settings.read_bytes()
+    status_settings.write_text(json.dumps(settings_payload))
+    status_settings_before = status_settings.read_bytes()
 
     # Without hooks.json, nothing is hidden.
-    code, out, _ = mem("hooks", "status", "--file", str(hooks_file))
+    code, out, _ = mem("hooks", "status", "--file", str(status_hooks))
     assert code == 1
     assert "hides" not in out
     assert "/usr/local/bin/tool-cmd" not in out
@@ -439,9 +486,9 @@ def test_status_names_settings_hooks_hidden_by_hooks_json(mem, hooks_file):
     # Write hooks.json holding mem's capture events plus another tool's PreToolUse.
     hooks_data = {event: [hook(capture(mem))] for event in EVENTS}
     hooks_data["PreToolUse"] = [hook("/usr/local/bin/in-hooks-pre.sh")]
-    hooks_file.write_text(json.dumps(hooks_data))
+    status_hooks.write_text(json.dumps(hooks_data))
 
-    code, out, _ = mem("hooks", "status", "--file", str(hooks_file))
+    code, out, _ = mem("hooks", "status", "--file", str(status_hooks))
     assert code == 0
     hidden_lines = [line for line in out.splitlines() if "hides hooks" in line]
     assert len(hidden_lines) == 1
@@ -452,31 +499,14 @@ def test_status_names_settings_hooks_hidden_by_hooks_json(mem, hooks_file):
     assert "PostToolUse" not in hidden_line
     assert "PreCompact" not in hidden_line
     assert "/usr/local/bin/tool-cmd" not in out
-    assert settings.read_bytes() == settings_before
+    assert status_settings.read_bytes() == status_settings_before
 
     # Non-JSON settings.json that mentions hooks is reported without failing status.
-    settings.write_text('{\n  // comment\n  "hooks": {"Stop": []}\n}\n')
-    code, out, _ = mem("hooks", "status", "--file", str(hooks_file))
+    status_settings.write_text('{\n  // comment\n  "hooks": {"Stop": []}\n}\n')
+    code, out, _ = mem("hooks", "status", "--file", str(status_hooks))
     assert code == 0
     assert "settings.json" in out
     assert "not JSON" in out
-
-
-def test_install_does_not_hide_hooks_it_cannot_read(mem, hooks_file):
-    # Settings with a comment are not JSON: a mention of hooks is taken for some.
-    settings = hooks_file.with_name("settings.json")
-    settings.write_text('{\n  // my hooks\n  "hooks": {"Stop": []}\n}\n')
-    code, _, err = mem("hooks", "install", "--file", str(hooks_file))
-    assert (code, hooks_file.exists()) == (1, False)
-    assert "settings.json" in err
-    settings.unlink()
-    # The file Droid kept its hooks in before still loads while there is no hooks.json.
-    before = hooks_file.parent / "hooks" / "hooks.json"
-    before.parent.mkdir()
-    before.write_text(json.dumps(theirs()))
-    code, _, err = mem("hooks", "install", "--file", str(hooks_file))
-    assert (code, hooks_file.exists()) == (1, False)
-    assert str(before) in err
 
 
 def test_install_names_the_mem_it_is_told_to(mem, hooks_file, tmp_path):
@@ -500,17 +530,6 @@ def test_install_names_the_mem_it_is_told_to(mem, hooks_file, tmp_path):
     assert code == 1
     assert "not named mem" in err
     assert hooks_file.read_bytes() == before
-
-
-def test_install_writes_through_a_link_to_the_file(mem, hooks_file, tmp_path):
-    # A hooks file kept elsewhere and linked into place stays a link.
-    kept = tmp_path / "dotfiles" / "hooks.json"
-    kept.parent.mkdir()
-    kept.write_text(json.dumps(theirs()))
-    hooks_file.symlink_to(kept)
-    assert mem("hooks", "install", "--file", str(hooks_file))[0] == 0
-    assert hooks_file.is_symlink()
-    assert read(kept)["Stop"] == [hook(capture(mem))]
 
 
 def test_the_installed_command_runs_as_a_hook(down_cfg, hooks_file, capsys, monkeypatch):
@@ -603,22 +622,9 @@ def test_session_start_context_is_opt_in_and_converges_cleanly(mem, hooks_file):
     assert mem("hooks", "status", "--file", str(hooks_file))[0] == 0
 
 
-def test_uninstall_removes_both_capture_and_context_and_keeps_longer_commands(mem, hooks_file):
-    longer_ctx = "mem context --from-hook || true"
-    hooks_file.write_text(
-        json.dumps({"SessionStart": [*theirs()["SessionStart"], hook(longer_ctx)]})
-    )
-    assert mem("hooks", "install", "--session-start-context", "--file", str(hooks_file))[0] == 0
-    assert len(read(hooks_file)["SessionStart"]) == 4
+def test_status_validates_context_hook_bounds_and_misconfiguration(mem, hooks_file):
+    from agent_memory.mcp_server import ranking
 
-    code, out, err = mem("hooks", "uninstall", "--file", str(hooks_file))
-    assert code == 0
-    assert f"{len(EVENTS) + 1} hooks" in out
-    assert longer_ctx in err
-    assert read(hooks_file) == {"SessionStart": [*theirs()["SessionStart"], hook(longer_ctx)]}
-
-
-def test_status_detects_broken_or_misplaced_context_hooks(mem, hooks_file):
     assert mem("hooks", "install", "--session-start-context", "--file", str(hooks_file))[0] == 0
 
     # Wrong port/home -> differs, exits 1.
@@ -661,6 +667,26 @@ def test_status_detects_broken_or_misplaced_context_hooks(mem, hooks_file):
     assert mem("hooks", "install", "--session-start-context", "--file", str(hooks_file))[0] == 0
     assert mem("hooks", "status", "--file", str(hooks_file))[0] == 0
 
+    # Valid trailing bounds at the documented min/max limits pass status.
+    configured = {event: [hook(capture(mem))] for event in EVENTS}
+    configured["SessionStart"].append(
+        hook(
+            context_cmd(
+                mem,
+                "--max-chars",
+                str(ranking.SESSION_START_MIN_CHARS),
+                "--max-items",
+                str(ranking.SESSION_START_MAX_ITEMS),
+            )
+        )
+    )
+    hooks_file.write_text(json.dumps(configured))
+
+    code, out, _ = mem("hooks", "status", "--file", str(hooks_file))
+    assert code == 0
+    lines = {line.split()[0]: line for line in out.splitlines() if line.startswith("  ")}
+    assert "installed" in lines["SessionStart(context)"]
+
 
 def test_runs_event_context_and_hook_helpers():
     assert runs_event(["--home", "/h", "--port", "9494", "event", "--harness", "droid"])
@@ -672,3 +698,28 @@ def test_runs_event_context_and_hook_helpers():
     assert runs_hook(["event", "--bogus"])
     assert not runs_hook(["context", "--bogus"])
     assert not runs_hook(["--home", "context", "status"])
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("--max-chars", "notanint"),
+        ("--max-items", "abc"),
+        ("--max-chars", "1"),
+        ("--max-chars", "999999"),
+        ("--max-items", "0"),
+        ("--max-items", "999"),
+        ("--max-items", "4", "--max-items", "4"),
+        ("--max-chars",),
+        ("--unknown-flag", "1"),
+    ],
+)
+def test_status_rejects_invalid_context_trailing_bounds_and_flags(mem, hooks_file, flags):
+    configured = {event: [hook(capture(mem))] for event in EVENTS}
+    configured["SessionStart"].append(hook(context_cmd(mem, *flags)))
+    hooks_file.write_text(json.dumps(configured))
+
+    code, out, _ = mem("hooks", "status", "--file", str(hooks_file))
+    assert code == 1
+    lines = {line.split()[0]: line for line in out.splitlines() if line.startswith("  ")}
+    assert "differs" in lines["SessionStart(context)"]

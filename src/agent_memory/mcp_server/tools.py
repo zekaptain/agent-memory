@@ -7,7 +7,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -23,7 +23,14 @@ from ..capture.redact import Redactor
 from ..capture.session import LedgerSession, Observed, UnknownAgent, event_row
 from ..capture.spool import Spool
 from ..config import Config, ConfigError
-from ..db import AgentMemoryError, MemoryClient, retrying, sql_in_list, sql_literal
+from ..db import (
+    CONFLICT_RETRIES,
+    AgentMemoryError,
+    MemoryClient,
+    retrying,
+    sql_in_list,
+    sql_literal,
+)
 from ..graph import (
     MAX_HOPS,
     EntityMerge,
@@ -84,6 +91,8 @@ class MemoryTools:
         project: str | None = None,
         cwd: str | None = None,
         observed: Observed = MCP,
+        client_factory: Callable[[Config], MemoryClient] = MemoryClient.from_config,
+        conflict_retries: int = CONFLICT_RETRIES,
     ) -> None:
         self.cfg = cfg
         self.agent_id = agent_id
@@ -114,6 +123,8 @@ class MemoryTools:
             observed,
         )
         self.session_id = self.session.session_id
+        self._client_factory = client_factory
+        self._conflict_retries = conflict_retries
         self._client: MemoryClient | None = None
         self._session_ready = False
         self._redactor: Redactor | None = None
@@ -132,7 +143,7 @@ class MemoryTools:
 
     def _client_or_raise(self) -> MemoryClient:
         if self._client is None:
-            self._client = MemoryClient.from_config(self.cfg)
+            self._client = self._client_factory(self.cfg)
             self._vocab = {}
         if not self._session_ready:
             try:
@@ -1497,7 +1508,9 @@ class MemoryTools:
                 client.insert([("events", [event]), *plan.rows])
                 return plan, mid, duplicate, known
 
-            plan, mid, duplicate, known_sources = retrying(attempt)
+            plan, mid, duplicate, known_sources = retrying(
+                attempt, conflict_retries=self._conflict_retries
+            )
             correction = {}
             if spec.get("supersedes"):
                 _, proposals = client.query(
@@ -1636,7 +1649,8 @@ class MemoryTools:
                 retrying(
                     lambda: reconcile_answers(
                         client, [self.session_id], placeholder_event_ids=[str(answer_event_id)]
-                    )
+                    ),
+                    conflict_retries=self._conflict_retries,
                 )
         except (AgentMemoryError, ConfigError, duckdb.Error) as exc:
             self._reset()
@@ -1695,7 +1709,7 @@ class MemoryTools:
                 client.insert([("events", [event]), *plan.rows])
                 return resolved
 
-            resolved = retrying(attempt)
+            resolved = retrying(attempt, conflict_retries=self._conflict_retries)
             return {
                 "memory_id": memory_id,
                 "action": action,

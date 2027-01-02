@@ -30,7 +30,9 @@ from agent_memory.mcp_server import (
     ToolError,
     build_server,
     default_tool_wording,
+    load_tool_wording_file,
     load_tool_wording_profile,
+    validate_tool_wording,
     validate_tool_wording_profile,
 )
 from agent_memory.mcp_server.ranking import (
@@ -81,7 +83,7 @@ def structured(result: object) -> dict[str, Any]:
 # sessions
 
 
-def test_own_session_is_partial_and_created_once(tools, live_client):
+def test_mcp_session_creation_own_and_shared_with_hooks(tools, droid_tools, live_client):
     tools.status()
     tools.status()
     got = q(
@@ -93,16 +95,14 @@ def test_own_session_is_partial_and_created_once(tools, live_client):
     assert got[0][:3] == ("jetbrains-junie", "partial", "demo")
     assert got[0][3].startswith("mcp-")
 
-
-def test_harness_session_is_shared_with_hooks(droid_tools, live_client):
     droid_tools.status()
     assert droid_tools.session_id == ids.session_id("factory-droid", "hooked-1")
-    got = q(
+    shared = q(
         live_client,
         "SELECT capture_completeness FROM sessions "
         f"WHERE session_id = {sql_literal(droid_tools.session_id)}",
     )
-    assert got == [("partial",)]
+    assert shared == [("partial",)]
 
 
 # remember / recall / cite / review
@@ -195,7 +195,7 @@ def test_remember_recall_cite_review_chain(tools, human, live_client):
     ]
 
 
-def test_an_agent_cannot_approve_a_memory(tools, live_client):
+def test_an_agent_cannot_approve_or_queue_an_approval(tools, live_client, down_cfg):
     held = tools.remember(
         "ruff is configured with a 100 column limit", "fact", scope="approval", trust_level="tool"
     )["memory_id"]
@@ -219,6 +219,15 @@ def test_an_agent_cannot_approve_a_memory(tools, live_client):
     # Every other review is still the agent's to ask for.
     assert tools.review("confirm", held, "seen again")["status"] == "quarantined"
     assert tools.review("retire", held, "the limit changed")["status"] == "retired"
+
+    down_tools = MemoryTools(down_cfg, "amp", project="demo")
+    try:
+        queued = down_tools.remember("Read from a tool while the server was down", "fact", "tool")
+        with pytest.raises(ToolError, match="`mem review`"):
+            down_tools.review("approve", queued["memory_id"], "it is right")
+        assert down_tools.status()["spool_pending_lines"] == 1
+    finally:
+        down_tools.close()
 
 
 def test_an_agent_cannot_write_with_user_trust(tools, human, live_client):
@@ -267,18 +276,7 @@ def test_an_agent_cannot_write_with_user_trust(tools, human, live_client):
     assert rows == [("user", "user_stated")]
 
 
-def test_an_agent_cannot_queue_an_approval(down_cfg):
-    tools = MemoryTools(down_cfg, "amp", project="demo")
-    try:
-        queued = tools.remember("Read from a tool while the server was down", "fact", "tool")
-        with pytest.raises(ToolError, match="`mem review`"):
-            tools.review("approve", queued["memory_id"], "it is right")
-        assert tools.status()["spool_pending_lines"] == 1
-    finally:
-        tools.close()
-
-
-def test_remember_dedupes_identical_content_in_scope(tools, live_client):
+def test_remember_dedupe_redaction_sources_and_supersedes(tools, live_client):
     first = tools.remember("Deploys go through ops/deploy.sh", "procedure", scope="dedupe")
     second = tools.remember("Deploys go through ops/deploy.sh", "procedure", scope="dedupe")
     assert second["memory_id"] == first["memory_id"]
@@ -292,8 +290,6 @@ def test_remember_dedupes_identical_content_in_scope(tools, live_client):
     )
     assert actions == [("confirm", "remember() with identical content")]
 
-
-def test_remember_redacts_and_links_sources(tools, live_client):
     recall = tools.recall("anything at all")
     source = recall["request_event_id"]
     stored = tools.remember(
@@ -315,8 +311,6 @@ def test_remember_redacts_and_links_sources(tools, live_client):
     assert (source, "derived_from") in relations
     assert len(relations) == 2
 
-
-def test_supersedes_marks_the_old_memory(tools, live_client):
     old = tools.remember("The API lives on port 8000", "fact", scope="ports")
     new = tools.remember(
         "The API lives on port 8080", "fact", scope="ports", supersedes=old["memory_id"]
@@ -328,7 +322,7 @@ def test_supersedes_marks_the_old_memory(tools, live_client):
     ) == [("superseded",)]
 
 
-def test_empty_query_returns_recent_by_importance(tools):
+def test_recall_ranking_ties_filters_and_numbers(tools):
     tools.remember("low importance note", "observation", scope="recent", importance=0.1)
     tools.remember("high importance rule", "decision", scope="recent", importance=0.9)
     result = tools.recall("", scopes=["recent"], limit=5)
@@ -338,8 +332,6 @@ def test_empty_query_returns_recent_by_importance(tools):
         "low importance note",
     ]
 
-
-def test_recall_breaks_score_ties_newest_first(tools):
     for name in ("alpha", "bravo", "charlie"):
         tools.remember(f"tie {name} mentions ducks", "observation", scope="ties")
     newest_first = [f"tie {name} mentions ducks" for name in ("charlie", "bravo", "alpha")]
@@ -349,16 +341,12 @@ def test_recall_breaks_score_ties_newest_first(tools):
     assert len({i["score"] for i in ranked["items"]}) == 1
     assert [i["content"] for i in ranked["items"]] == newest_first
 
-
-def test_types_filter_and_limit(tools):
     tools.remember("filter me: a procedure about ducks", "procedure", scope="filters")
     tools.remember("filter me: a fact about ducks", "fact", scope="filters")
     only_facts = tools.recall("ducks", scopes=["filters"], types=["fact"])
     assert [i["type"] for i in only_facts["items"]] == ["fact"]
     assert len(tools.recall("ducks", scopes=["filters"], limit=1)["items"]) == 1
 
-
-def test_recall_finds_a_memory_by_a_number(tools):
     start = "Migration 0008 gives a session its start"
     title = "Migration 0009 gives a session its title and caller"
     port = "The server listens on port 9494"
@@ -385,16 +373,13 @@ def test_recall_finds_a_memory_by_a_number(tools):
     ]
 
 
-def test_a_server_without_the_rebuilt_index_is_named_by_its_old_strategy(tmp_path, monkeypatch):
+def test_a_server_without_the_rebuilt_index_is_named_by_its_old_strategy(tmp_path):
     """A server started before the migration existed goes on serving the index that drops
     digits. What it returns is recorded under the name that index had."""
-    shipped = db.available_migrations()
-    monkeypatch.setattr(
-        db, "available_migrations", lambda: [m for m in shipped if m.version < DIGITS_MIGRATION]
-    )
+    earlier = [m for m in db.available_migrations() if m.version < DIGITS_MIGRATION]
     cfg = Config(home=tmp_path / "home", port=free_port())
-    initialize_home(cfg)
-    server = MemoryServer(cfg, export_interval_hours=0)
+    initialize_home(cfg, migrations=earlier)
+    server = MemoryServer(cfg, export_interval_hours=0, migrations=earlier)
     server.start()
     tools = MemoryTools(cfg, "jetbrains-junie", project="demo")
     try:
@@ -406,34 +391,30 @@ def test_a_server_without_the_rebuilt_index_is_named_by_its_old_strategy(tmp_pat
         server.stop()
 
 
-@pytest.mark.parametrize(
-    "query",
-    [
+def test_query_normalization_and_hostile_queries_are_inert(tools, live_client):
+    assert normalize_query("It’s ‘Ducks’, isn't it?") == "it s ducks isn t it"  # noqa: RUF001
+    assert normalize_query("   ") == ""
+
+    tools.remember("ducks like ponds", "fact", scope="hostile")
+    before = q(live_client, "SELECT count(*) FROM memories")[0][0]
+    hostile_queries = (
         "ducks'; UPDATE memories SET content = 'x'; --",
         "ducks /* comment */",
         'ducks"; DELETE FROM memories; --',
         "it’s ‘ducks’",  # noqa: RUF001
         "ducks $$ CALL quack_stop('x') $$",
-    ],
-)
-def test_hostile_queries_are_inert_and_stored_verbatim(tools, live_client, query):
-    tools.remember("ducks like ponds", "fact", scope="hostile")
-    before = q(live_client, "SELECT count(*) FROM memories")[0][0]
-    result = tools.recall(query, scopes=["hostile"])
-    assert not result["degraded"]
-    assert [i["content"] for i in result["items"]] == ["ducks like ponds"]
-    assert q(live_client, "SELECT count(*) FROM memories")[0][0] == before
-    stored = q(
-        live_client,
-        "SELECT query_text FROM retrievals "
-        f"WHERE retrieval_id = {sql_literal(result['retrieval_id'])}",
     )
-    assert stored == [(query,)]
-
-
-def test_normalize_query():
-    assert normalize_query("It’s ‘Ducks’, isn't it?") == "it s ducks isn t it"  # noqa: RUF001
-    assert normalize_query("   ") == ""
+    for query in hostile_queries:
+        result = tools.recall(query, scopes=["hostile"])
+        assert not result["degraded"]
+        assert [i["content"] for i in result["items"]] == ["ducks like ponds"]
+        assert q(live_client, "SELECT count(*) FROM memories")[0][0] == before
+        stored = q(
+            live_client,
+            "SELECT query_text FROM retrievals "
+            f"WHERE retrieval_id = {sql_literal(result['retrieval_id'])}",
+        )
+        assert stored == [(query,)]
 
 
 # argument errors
@@ -618,27 +599,7 @@ def kind(spec: dict[str, Any]) -> str:
     return spec["type"]
 
 
-def test_every_tool_keeps_the_inputs_harnesses_were_told_of():
-    server = build_server(create_autospec(MemoryTools, instance=True))
-
-    async def go():
-        told = {}
-        for tool in await server.list_tools():
-            required = tool.input_schema.get("required", [])
-            told[tool.name] = {
-                name: (
-                    f"{kind(spec)}, required"
-                    if name in required
-                    else f"{kind(spec)} = {spec['default']!r}"
-                )
-                for name, spec in tool.input_schema["properties"].items()
-            }
-        assert told == TOOL_INPUTS
-
-    asyncio.run(go())
-
-
-def test_every_tool_hands_each_input_to_the_parameter_of_its_name():
+def test_every_tool_schema_and_parameter_forwarding():
     memory = create_autospec(MemoryTools, instance=True)
     server = build_server(memory)
     renamed = {("remember", "type"): "memory_type"}
@@ -656,7 +617,17 @@ def test_every_tool_hands_each_input_to_the_parameter_of_its_name():
         return [f"{name} sent"] if first.startswith("array") else f"{name} sent"
 
     async def go():
+        told = {}
         for tool in await server.list_tools():
+            required = tool.input_schema.get("required", [])
+            told[tool.name] = {
+                name: (
+                    f"{kind(spec)}, required"
+                    if name in required
+                    else f"{kind(spec)} = {spec['default']!r}"
+                )
+                for name, spec in tool.input_schema["properties"].items()
+            }
             method = getattr(memory, tool.name)
             method.return_value = {"tool": tool.name}
             sent = {
@@ -671,6 +642,7 @@ def test_every_tool_hands_each_input_to_the_parameter_of_its_name():
             assert got == {
                 renamed.get((tool.name, name), name): value for name, value in sent.items()
             }
+        assert told == TOOL_INPUTS
 
     asyncio.run(go())
 
@@ -783,33 +755,35 @@ def test_mem_mcp_runs_over_stdio(live_cfg):
     asyncio.run(go())
 
 
-def test_mem_mcp_needs_an_agent(live_cfg):
-    env = {k: v for k, v in os.environ.items() if k != "AGENT_MEMORY_AGENT"}
-    env["AGENT_MEMORY_HOME"] = str(live_cfg.home)
-    proc = subprocess.run(
+def test_mem_mcp_rejects_missing_or_human_agent(live_cfg):
+    missing_env = {k: v for k, v in os.environ.items() if k != "AGENT_MEMORY_AGENT"}
+    missing_env["AGENT_MEMORY_HOME"] = str(live_cfg.home)
+    missing = subprocess.run(
         [sys.executable, "-m", "agent_memory.mcp_server"],
-        env=env,
+        env=missing_env,
         capture_output=True,
         text=True,
         timeout=30,
     )
-    assert proc.returncode == 1
-    assert "AGENT_MEMORY_AGENT" in proc.stderr
+    assert missing.returncode == 1
+    assert "AGENT_MEMORY_AGENT" in missing.stderr
 
-
-def test_mem_mcp_does_not_run_as_the_human_agent(live_cfg):
-    env = {**os.environ, "AGENT_MEMORY_HOME": str(live_cfg.home), "AGENT_MEMORY_AGENT": "human"}
-    proc = subprocess.run(
+    human_env = {
+        **os.environ,
+        "AGENT_MEMORY_HOME": str(live_cfg.home),
+        "AGENT_MEMORY_AGENT": "human",
+    }
+    human = subprocess.run(
         [sys.executable, "-m", "agent_memory.mcp_server"],
-        env=env,
+        env=human_env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=30,
     )
-    assert proc.returncode == 1
-    assert "AGENT_MEMORY_AGENT=human" in proc.stderr
-    assert "name the harness" in proc.stderr
+    assert human.returncode == 1
+    assert "AGENT_MEMORY_AGENT=human" in human.stderr
+    assert "name the harness" in human.stderr
 
 
 # Recall claims & bounded source-event expansion (MEM-45)
@@ -2196,3 +2170,76 @@ def test_enabled_tools_profiles_wording_validation_and_stdio(live_cfg, tmp_path)
             assert not res.is_error
 
     asyncio.run(go())
+
+
+def test_tool_wording_profile_rejects_malformed_inputs_and_files(tmp_path):
+    import json
+
+    with pytest.raises(ConfigError, match="non-empty string"):
+        default_tool_wording(instructions="   ")
+
+    not_a_mapping: Any = "not a dict"
+    with pytest.raises(ConfigError, match="JSON object"):
+        validate_tool_wording_profile(not_a_mapping)
+
+    with pytest.raises(ConfigError, match="non-empty 'instructions'"):
+        validate_tool_wording_profile({"instructions": "   ", "descriptions": {}})
+
+    with pytest.raises(ConfigError, match="'descriptions' mapping"):
+        validate_tool_wording_profile({"instructions": "ok", "descriptions": "not a map"})
+
+    with pytest.raises(ConfigError, match="list of tool names"):
+        validate_tool_wording_profile(
+            {"instructions": "ok", "enabled_tools": "recall", "descriptions": {"recall": "r"}}
+        )
+
+    with pytest.raises(ConfigError, match="duplicate tool"):
+        validate_tool_wording_profile(
+            {
+                "instructions": "ok",
+                "enabled_tools": ["recall", "recall"],
+                "descriptions": {"recall": "r"},
+            }
+        )
+
+    with pytest.raises(ConfigError, match="must not be empty"):
+        validate_tool_wording_profile(
+            {"instructions": "ok", "enabled_tools": [], "descriptions": {}}
+        )
+
+    with pytest.raises(ConfigError, match="must be non-empty"):
+        validate_tool_wording_profile(
+            {
+                "instructions": "ok",
+                "enabled_tools": ["recall"],
+                "descriptions": {"recall": "   "},
+            }
+        )
+
+    with pytest.raises(ConfigError, match="must be non-empty"):
+        validate_tool_wording_profile(
+            {
+                "instructions": "ok",
+                "enabled_tools": ["recall"],
+                "descriptions": {"recall": 123},
+            }
+        )
+
+    legacy = default_tool_wording()
+    instr, descs = validate_tool_wording(legacy)
+    assert instr == legacy["instructions"]
+    assert descs == legacy["descriptions"]
+
+    with pytest.raises(ConfigError, match="cannot read memory tool wording file"):
+        load_tool_wording_profile(tmp_path / "does-not-exist.json")
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ConfigError, match="invalid JSON"):
+        load_tool_wording_profile(bad_json)
+
+    good_file = tmp_path / "good.json"
+    good_file.write_text(json.dumps(legacy), encoding="utf-8")
+    file_instr, file_descs = load_tool_wording_file(good_file)
+    assert file_instr == legacy["instructions"]
+    assert file_descs == legacy["descriptions"]

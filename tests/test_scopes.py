@@ -21,6 +21,7 @@ from agent_memory.scopes import (
     STACK_SCOPE_WILDCARD,
     detect_workspace_stacks,
     is_stack_scope,
+    normalize_scope,
     normalize_stack_scope,
     scope_where_sql,
 )
@@ -36,7 +37,7 @@ def fresh_cfg(cfg):
         server.stop()
 
 
-def test_normalize_and_is_stack_scope():
+def test_stack_scope_normalization_sql_and_score_boosts():
     assert normalize_stack_scope("python") == "stack:python"
     assert normalize_stack_scope("stack:Python") == "stack:python"
     assert normalize_stack_scope("  STACK: data-science_v2.1 ") == "stack:data-science_v2.1"
@@ -52,8 +53,18 @@ def test_normalize_and_is_stack_scope():
         with pytest.raises(ValueError, match="invalid stack scope"):
             normalize_stack_scope(bad)
 
+    # normalize_scope: blank, non-stack, concrete stack, and wildcard opt-in.
+    assert normalize_scope("") == ""
+    assert normalize_scope("   ") == ""
+    assert normalize_scope("  my-project  ") == "my-project"
+    assert normalize_scope("stack:Python") == "stack:python"
+    assert normalize_scope("stack:*", allow_wildcard=True) == STACK_SCOPE_WILDCARD
+    assert normalize_scope("  STACK:*  ", allow_wildcard=True) == STACK_SCOPE_WILDCARD
+    with pytest.raises(ValueError, match="invalid stack scope"):
+        normalize_scope("stack:*")
+    with pytest.raises(ValueError, match="invalid stack scope"):
+        normalize_scope("stack:bad scope", allow_wildcard=True)
 
-def test_scope_where_sql():
     assert scope_where_sql(["*"]) == "TRUE"
     assert scope_where_sql([]) == "FALSE"
     assert scope_where_sql(["global", "corvus"]) == "m.scope IN ('global', 'corvus')"
@@ -69,8 +80,22 @@ def test_scope_where_sql():
     )
     assert scope_where_sql(["stack:python", STACK_SCOPE_WILDCARD]) == "m.scope LIKE 'stack:%'"
 
+    matched = frozenset({"stack:python"})
+    proj = ranking.score(1.0, 0.8, 0.9, "corvus", matched_stacks=matched)
+    hit_stack = ranking.score(1.0, 0.8, 0.9, "stack:python", matched_stacks=matched)
+    glob = ranking.score(1.0, 0.8, 0.9, "global", matched_stacks=matched)
+    miss_stack = ranking.score(1.0, 0.8, 0.9, "stack:react", matched_stacks=matched)
 
-def test_detect_workspace_stacks_truncated_package_json_and_large_dir(tmp_path: Path):
+    assert proj["scope_boost"] == 1.1
+    assert hit_stack["scope_boost"] == 1.05
+    assert glob["scope_boost"] == 1.0
+    assert miss_stack["scope_boost"] == 0.95
+    assert proj["score"] > hit_stack["score"] > glob["score"] > miss_stack["score"]
+    for res in (proj, hit_stack, glob, miss_stack):
+        assert set(res) == {"bm25", "importance", "confidence", "scope_boost", "score"}
+
+
+def test_detect_workspace_stacks_js_ts_ecosystems_and_bounded_scans(tmp_path: Path):
     # >16 KiB package.json still detects JS/TS/React/Bun deps via bounded fallback.
     big_pkg = tmp_path / "big-js"
     big_pkg.mkdir()
@@ -95,6 +120,44 @@ def test_detect_workspace_stacks_truncated_package_json_and_large_dir(tmp_path: 
         (crowded / f"file_{i:03d}.txt").write_text("x", encoding="utf-8")
     (crowded / "Cargo.toml").write_text('[package]\nname = "c"\n', encoding="utf-8")
     assert detect_workspace_stacks(crowded) == ["stack:rust"]
+
+    web = tmp_path / "web-app"
+    web.mkdir()
+    (web / "tsconfig.json").write_text('{"compilerOptions": {}}\n', encoding="utf-8")
+    (web / "bun.lock").write_text("", encoding="utf-8")
+    (web / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "web-app",
+                "dependencies": {"next": "15.0.0", "react": "19.0.0"},
+                "devDependencies": {"@tailwindcss/vite": "4.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert detect_workspace_stacks(web) == [
+        "stack:bun",
+        "stack:frontend",
+        "stack:javascript",
+        "stack:nextjs",
+        "stack:react",
+        "stack:typescript",
+    ]
+
+    poly = tmp_path / "poly"
+    poly.mkdir()
+    (poly / "Cargo.toml").write_text('[package]\nname = "demo"\n', encoding="utf-8")
+    (poly / "go.mod").write_text("module example.com/demo\n", encoding="utf-8")
+    (poly / "compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (poly / "notebook.ipynb").write_text("{}", encoding="utf-8")
+    assert detect_workspace_stacks(poly) == [
+        "stack:data-science",
+        "stack:docker",
+        "stack:go",
+        "stack:jupyter",
+        "stack:python",
+        "stack:rust",
+    ]
 
 
 def test_persistent_tools_picks_up_new_manifest_and_normalizes_read_scopes(
@@ -135,7 +198,7 @@ def test_persistent_tools_picks_up_new_manifest_and_normalizes_read_scopes(
         tools.close()
 
 
-def test_detect_workspace_stacks_python_manifests_and_deps(tmp_path: Path):
+def test_detect_workspace_stacks_python_monorepo_walk_and_git_boundary(tmp_path: Path):
     ws = tmp_path / "ml-app"
     ws.mkdir()
     (ws / "pyproject.toml").write_text(
@@ -175,48 +238,6 @@ dev = ["scikit_learn>=1.5", "pandas"]
         "stack:python",
     ]
 
-
-def test_detect_workspace_stacks_ts_bun_frontend_and_other_ecosystems(tmp_path: Path):
-    web = tmp_path / "web-app"
-    web.mkdir()
-    (web / "tsconfig.json").write_text('{"compilerOptions": {}}\n', encoding="utf-8")
-    (web / "bun.lock").write_text("", encoding="utf-8")
-    (web / "package.json").write_text(
-        json.dumps(
-            {
-                "name": "web-app",
-                "dependencies": {"next": "15.0.0", "react": "19.0.0"},
-                "devDependencies": {"@tailwindcss/vite": "4.0.0"},
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert detect_workspace_stacks(web) == [
-        "stack:bun",
-        "stack:frontend",
-        "stack:javascript",
-        "stack:nextjs",
-        "stack:react",
-        "stack:typescript",
-    ]
-
-    poly = tmp_path / "poly"
-    poly.mkdir()
-    (poly / "Cargo.toml").write_text('[package]\nname = "demo"\n', encoding="utf-8")
-    (poly / "go.mod").write_text("module example.com/demo\n", encoding="utf-8")
-    (poly / "compose.yml").write_text("services: {}\n", encoding="utf-8")
-    (poly / "notebook.ipynb").write_text("{}", encoding="utf-8")
-    assert detect_workspace_stacks(poly) == [
-        "stack:data-science",
-        "stack:docker",
-        "stack:go",
-        "stack:jupyter",
-        "stack:python",
-        "stack:rust",
-    ]
-
-
-def test_detect_workspace_stacks_monorepo_parent_walk_git_boundary_and_fallback(tmp_path: Path):
     # Monorepo: parent has Python+Marimo, child has its own package.json + tsconfig.json.
     mono = tmp_path / "mono"
     (mono / ".git").mkdir(parents=True)
@@ -260,20 +281,147 @@ def test_detect_workspace_stacks_monorepo_parent_walk_git_boundary_and_fallback(
     assert detect_workspace_stacks(f) == []
 
 
-def test_score_boost_tiers_and_component_keys():
-    matched = frozenset({"stack:python"})
-    proj = ranking.score(1.0, 0.8, 0.9, "corvus", matched_stacks=matched)
-    hit_stack = ranking.score(1.0, 0.8, 0.9, "stack:python", matched_stacks=matched)
-    glob = ranking.score(1.0, 0.8, 0.9, "global", matched_stacks=matched)
-    miss_stack = ranking.score(1.0, 0.8, 0.9, "stack:react", matched_stacks=matched)
+def test_detect_workspace_stacks_poetry_uv_pipfile_setup_and_malformed_pyproject(tmp_path: Path):
+    # Poetry dependencies, dev-dependencies, and dependency groups.
+    poetry_ws = tmp_path / "poetry-app"
+    poetry_ws.mkdir()
+    (poetry_ws / "pyproject.toml").write_text(
+        """
+[tool.poetry]
+name = "poetry-app"
 
-    assert proj["scope_boost"] == 1.1
-    assert hit_stack["scope_boost"] == 1.05
-    assert glob["scope_boost"] == 1.0
-    assert miss_stack["scope_boost"] == 0.95
-    assert proj["score"] > hit_stack["score"] > glob["score"] > miss_stack["score"]
-    for res in (proj, hit_stack, glob, miss_stack):
-        assert set(res) == {"bm25", "importance", "confidence", "scope_boost", "score"}
+[tool.poetry.dependencies]
+python = "^3.12"
+duckdb = "^1.2"
+
+[tool.poetry.dev-dependencies]
+marimo = "^0.9"
+
+[tool.poetry.group.ml.dependencies]
+torch = "^2.5"
+""",
+        encoding="utf-8",
+    )
+    assert detect_workspace_stacks(poetry_ws) == [
+        "stack:data-science",
+        "stack:duckdb",
+        "stack:marimo",
+        "stack:ml",
+        "stack:python",
+        "stack:pytorch",
+    ]
+
+    # uv dev-dependencies + PEP 735 dependency-groups.
+    uv_ws = tmp_path / "uv-app"
+    uv_ws.mkdir()
+    (uv_ws / "pyproject.toml").write_text(
+        """
+[dependency-groups]
+analysis = ["polars>=1.0"]
+
+[tool.uv]
+dev-dependencies = ["duckdb>=1.2"]
+""",
+        encoding="utf-8",
+    )
+    assert detect_workspace_stacks(uv_ws) == [
+        "stack:data-science",
+        "stack:duckdb",
+        "stack:python",
+    ]
+
+    # Malformed pyproject.toml falls back to quoted requirement tokens on non-comment lines.
+    malformed_ws = tmp_path / "malformed-toml"
+    malformed_ws.mkdir()
+    (malformed_ws / "pyproject.toml").write_text(
+        """
+[project
+name = "broken"
+# "torch>=2.0" is commented out and ignored
+dependencies = [
+    "duckdb>=1.2",
+    "marimo>=0.9",
+]
+""",
+        encoding="utf-8",
+    )
+    assert detect_workspace_stacks(malformed_ws) == [
+        "stack:data-science",
+        "stack:duckdb",
+        "stack:marimo",
+        "stack:python",
+    ]
+
+    # Pipfile (valid TOML and malformed fallback).
+    pipfile_ws = tmp_path / "pipfile-app"
+    pipfile_ws.mkdir()
+    (pipfile_ws / "Pipfile").write_text(
+        """
+[packages]
+pandas = "*"
+
+[dev-packages]
+duckdb = ">=1.2"
+""",
+        encoding="utf-8",
+    )
+    assert detect_workspace_stacks(pipfile_ws) == [
+        "stack:data-science",
+        "stack:duckdb",
+        "stack:python",
+    ]
+
+    bad_pipfile_ws = tmp_path / "bad-pipfile-app"
+    bad_pipfile_ws.mkdir()
+    (bad_pipfile_ws / "Pipfile").write_text(
+        "[packages\npolars>=1.0\n",
+        encoding="utf-8",
+    )
+    assert detect_workspace_stacks(bad_pipfile_ws) == [
+        "stack:data-science",
+        "stack:python",
+    ]
+
+    # setup.py and setup.cfg.
+    setup_py_ws = tmp_path / "setup-py-app"
+    setup_py_ws.mkdir()
+    (setup_py_ws / "setup.py").write_text(
+        "from setuptools import setup\n"
+        "setup(\n"
+        '    name="app",\n'
+        "    install_requires=[\n"
+        '        "torch>=2.0",\n'
+        '        "pandas",\n'
+        "    ],\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    assert detect_workspace_stacks(setup_py_ws) == [
+        "stack:data-science",
+        "stack:ml",
+        "stack:python",
+        "stack:pytorch",
+    ]
+
+    setup_cfg_ws = tmp_path / "setup-cfg-app"
+    setup_cfg_ws.mkdir()
+    (setup_cfg_ws / "setup.cfg").write_text(
+        """
+[metadata]
+name = cfg-app
+
+[options]
+install_requires =
+    polars>=1.0
+    duckdb
+""",
+        encoding="utf-8",
+    )
+    assert detect_workspace_stacks(setup_cfg_ws) == [
+        "stack:data-science",
+        "stack:duckdb",
+        "stack:python",
+    ]
 
 
 def test_session_context_stack_filtering_ordering_and_diagnostics(fresh_cfg, tmp_path: Path):

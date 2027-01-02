@@ -39,10 +39,15 @@ def private_directory(path: Path) -> None:
     path.chmod(0o700)
 
 
-def source_key(source: Path, toolchain: str) -> str:
+def source_key(
+    source: Path,
+    toolchain: str,
+    *,
+    protocol_version: int = PROTOCOL_VERSION,
+) -> str:
     digest = hashlib.sha256()
     for value in (
-        str(PROTOCOL_VERSION),
+        str(protocol_version),
         sys.platform,
         platform.machine(),
         toolchain,
@@ -61,8 +66,9 @@ def frontend_binary(
     source: Path = SOURCE,
     root: Path | None = None,
     progress: Callable[[str], None] | None = None,
+    go_binary: str | Path | None = None,
 ) -> Path:
-    go = shutil.which("go")
+    go = shutil.which("go") if go_binary is None else str(go_binary)
     if go is None:
         raise JudgeError("Label UI needs Go. Install Go, then retry, or pass --plain.")
     env = {

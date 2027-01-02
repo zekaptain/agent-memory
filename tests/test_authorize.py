@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import re
-
-import pytest
-
 from agent_memory.db import WRITABLE_TABLES
 
 ALLOWED = [
@@ -92,23 +88,31 @@ def authorize(con, sql: str) -> bool:
     return con.execute("SELECT mem_authorize('session', ?)", [sql]).fetchone()[0]
 
 
-@pytest.mark.parametrize("sql", ALLOWED)
-def test_allowed(con, sql):
-    assert authorize(con, sql) is True
+def test_mem_authorize_policy_matrix_and_writable_tables(con):
+    for sql in ALLOWED:
+        assert authorize(con, sql) is True, sql
+    for sql in DENIED:
+        assert authorize(con, sql) is False, sql
 
-
-@pytest.mark.parametrize("sql", DENIED)
-def test_denied(con, sql):
-    assert authorize(con, sql) is False
-
-
-def test_insert_policy_matches_client_writable_tables(con):
-    definition = con.execute(
-        "SELECT macro_definition FROM duckdb_functions() WHERE function_name = 'mem_authorize'"
-    ).fetchone()[0]
-    match = re.search(r"insert into \(main\\\.\)\?\(([^)]+)\)", definition)
-    assert match is not None, "mem_authorize insert allow-list was not found"
-    assert set(match[1].split("|")) == WRITABLE_TABLES
+    tables = {
+        row[0]
+        for row in con.execute(
+            "SELECT table_name FROM duckdb_tables() "
+            "WHERE database_name = current_database() AND schema_name = 'main'"
+        ).fetchall()
+    }
+    assert tables >= WRITABLE_TABLES
+    allowed_unqualified = {
+        t for t in tables if authorize(con, f"INSERT INTO {t} SELECT * FROM stage")
+    }
+    allowed_qualified = {
+        t for t in tables if authorize(con, f"INSERT INTO main.{t} SELECT * FROM stage")
+    }
+    assert allowed_unqualified == WRITABLE_TABLES
+    assert allowed_qualified == WRITABLE_TABLES
+    for table in tables - WRITABLE_TABLES:
+        assert authorize(con, f"INSERT INTO {table} SELECT * FROM stage") is False
+        assert authorize(con, f"INSERT INTO main.{table} SELECT * FROM stage") is False
 
 
 def test_event_text_sql_passes_authorize_with_hostile_input(con):

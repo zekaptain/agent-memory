@@ -1037,16 +1037,15 @@ def test_report_primary_secondary_exploratory_and_integrity_sections(tmp_path: P
     ]
 
 
-def test_report_contains_no_task_transcript_or_memory_text_and_ignores_task_files(
-    tmp_path: Path,
-) -> None:
+def test_report_privacy_ignores_task_files_determinism_and_cli(tmp_path: Path) -> None:
     fx = _build_rich_held_out_run(tmp_path)
     # Remove the tasks/ directory altogether to prove build_report never reads task text files.
     shutil.rmtree(fx["exp_home"] / "tasks")
 
-    result = build_report(fx["exp_home"], fx["run_id"])
-    combined = result.markdown + "\n" + result.json_text
+    first = build_report(fx["exp_home"], fx["run_id"])
+    second = build_report(fx["exp_home"], fx["run_id"])
 
+    combined = first.markdown + "\n" + first.json_text
     canaries = [
         CANARY_TASK_REQUEST,
         CANARY_REQUIRED_BEHAVIOR,
@@ -1063,12 +1062,6 @@ def test_report_contains_no_task_transcript_or_memory_text_and_ignores_task_file
     ]
     for canary in canaries:
         assert canary not in combined, f"private text leaked into report: {canary!r}"
-
-
-def test_report_is_byte_for_byte_deterministic_and_cli_round_trip(tmp_path: Path) -> None:
-    fx = _build_rich_held_out_run(tmp_path)
-    first = build_report(fx["exp_home"], fx["run_id"])
-    second = build_report(fx["exp_home"], fx["run_id"])
 
     assert first.markdown.encode("utf-8") == second.markdown.encode("utf-8")
     assert first.json_text.encode("utf-8") == second.json_text.encode("utf-8")
@@ -1169,7 +1162,43 @@ def test_report_multi_model_reports_each_model_and_refuses_missing_model(tmp_pat
     reg_res = freeze_registration(exp_home, run_id, spec, created_at="2026-10-10T00:00:00Z")
     reg_sha = reg_res.registration_sha256
 
-    # Run model-alpha on both tasks first; model-beta has not run yet -> must refuse!
+    # First verify refusal when target_pairs is met by model-alpha alone while model-beta is absent.
+    missing_run_id = "multi-model-missing-beta"
+    missing_store = UsefulnessRunStore(exp_home, missing_run_id)
+    missing_store.write_task_manifest(tm)
+    missing_spec = _registration_spec(
+        sample_size=2,
+        strata_rules={"bugfix": "bug", "exact_value": "exact"},
+        models=[
+            {"model": "model-alpha", "model_base_url": "http://127.0.0.1:11434"},
+            {"model": "model-beta", "model_base_url": "http://127.0.0.1:11434"},
+        ],
+        pooling="equal-weight pooling across registered models plus per-model reporting",
+        stop_at={"kind": "sample_size", "held_out_pairs": 2},
+    )
+    missing_reg = freeze_registration(
+        exp_home, missing_run_id, missing_spec, created_at="2026-10-10T00:00:00Z"
+    )
+    for tid in ("h-01", "h-02"):
+        for arm in ("memory", "no_memory"):
+            _write_trial_record(
+                missing_store,
+                trial_id=f"{tid}__alpha__{arm}",
+                task_id=tid,
+                task_sha256=tm["tasks"][tid]["task_sha256"],
+                arm=arm,
+                model="model-alpha",
+                reasoning_effort=None,
+                registration_sha256=missing_reg.registration_sha256,
+                recall_accounting=_recall_accounting() if arm == "memory" else None,
+            )
+            record_grade(exp_home, missing_run_id, f"{tid}__alpha__{arm}", met_checks=True)
+    finalize_grades(exp_home, missing_run_id)
+    with pytest.raises(UsefulnessError, match="model-beta"):
+        build_report(exp_home, missing_run_id, write=False)
+
+    # Now populate both model-alpha and model-beta in the main run:
+    # model-alpha gains +100pp, model-beta gains 0pp.
     for tid in ("h-01", "h-02"):
         for arm in ("memory", "no_memory"):
             _write_trial_record(
@@ -1183,8 +1212,6 @@ def test_report_multi_model_reports_each_model_and_refuses_missing_model(tmp_pat
                 registration_sha256=reg_sha,
                 recall_accounting=_recall_accounting() if arm == "memory" else None,
             )
-
-    # Also add model-beta trials on both tasks; model-alpha gains +100pp, model-beta gains 0pp
     for tid in ("h-01", "h-02"):
         for arm in ("memory", "no_memory"):
             _write_trial_record(
@@ -1921,55 +1948,6 @@ def test_report_evidence_coverage_hand_worked_metrics_and_determinism(tmp_path: 
     assert "Conditional pass rate (evidence_retrieved = yes)" in md
 
 
-def test_report_legacy_attributions_and_invalid_evidence_field_rejected(tmp_path: Path) -> None:
-    """Legacy attributions omitting evidence fields keep None; invalid values fail closed."""
-    fx = _build_rich_held_out_run(tmp_path)
-    store: UsefulnessRunStore = fx["store"]
-    final_sha = store.grades_final_sha256()
-    final_grades = store.read_grades_final()["final_grades"]
-
-    # Append a legacy-format row (without evidence_in_memory_set or evidence_retrieved keys)
-    tid = "h-exact__r1__a1__memory"
-    legacy_row = {
-        "schema_version": 1,
-        "attribution_id": "attr-legacy-report",
-        "revision": 1,
-        "supersedes_attribution_id": None,
-        "run_id": fx["run_id"],
-        "trial_id": tid,
-        "task_id": "h-exact",
-        "arm": "memory",
-        "grades_final_sha256": final_sha,
-        "grade_id": final_grades[tid]["grade_id"],
-        "grade_revision": final_grades[tid]["revision"],
-        "harmful_memory_use": False,
-        "attempted_invalid_memory_use": False,
-        "confident_wrong_linked_to_memory": False,
-        "note": CANARY_ATTR_NOTE,
-        "attributed_at": "2026-10-16T01:00:00Z",
-    }
-    store.append_attribution(legacy_row)
-
-    res = build_report(fx["exp_home"], fx["run_id"], write=False)
-    ec = res.report["secondary_measures"]["evidence_coverage"]
-    assert ec["attribution_completeness"]["attributed_trials"] == 2
-    assert ec["attribution_completeness"]["passing_not_opened_in_attribution"] == 2
-    assert ec["attribution_completeness"]["passing_missing_evidence_in_memory_set"] == 3
-    assert ec["evidence_availability"]["counts"]["missing"] == 4
-    assert ec["evidence_availability"]["counts"]["none"] == 0
-    assert ec["retrieval_coverage"]["overall"]["counts"]["missing"] == 4
-    assert ec["retrieval_coverage"]["overall"]["counts"]["no"] == 0
-
-    # Corrupt the attribution with an invalid evidence_retrieved value -> build_report refuses
-    bad_row = dict(legacy_row)
-    bad_row["attribution_id"] = "attr-invalid-report"
-    bad_row["revision"] = 2
-    bad_row["evidence_retrieved"] = "almost"
-    store.append_attribution(bad_row)
-    with pytest.raises(UsefulnessError, match="invalid evidence_retrieved"):
-        build_report(fx["exp_home"], fx["run_id"], write=False)
-
-
 def test_report_multi_arm_comparator_arms_pairwise_contrasts_and_legacy_backcompat(
     tmp_path: Path,
 ) -> None:
@@ -2126,9 +2104,46 @@ def test_report_multi_arm_comparator_arms_pairwise_contrasts_and_legacy_backcomp
                 tasks_dir=tasks_dir,
             )
 
-    # Even if we didn't finalize yet, missing comparator arm trial prevents held-out report.
+    # Before finalize-grades, build_report refuses because grades are not final yet.
     with pytest.raises(UsefulnessError, match="finalize-grades"):
         build_report(exp_home, run_id, write=False)
+
+    # Dedicated unscheduled multi-arm sub-run finalized with 11/12 trials (missing one
+    # hybrid_layered arm on h-t3) must be refused specifically by the half-pair stop gate.
+    incomplete_run_id = "multi-arm-incomplete-half-pair"
+    incomplete_store = UsefulnessRunStore(exp_home, incomplete_run_id)
+    incomplete_store.write_task_manifest(manifest)
+    incomplete_reg = freeze_registration(
+        exp_home, incomplete_run_id, spec, created_at="2026-10-10T00:00:00Z"
+    )
+    for tid, arm_map in outcomes.items():
+        tsha = manifest["tasks"][tid]["task_sha256"]
+        for arm, (passed, tok, wall) in arm_map.items():
+            if tid == "h-t3" and arm == "hybrid_layered":
+                continue
+            _write_trial_record(
+                incomplete_store,
+                trial_id=f"{tid}__r1__a1__{arm}",
+                task_id=tid,
+                task_sha256=tsha,
+                arm=arm,
+                registration_sha256=incomplete_reg.registration_sha256,
+                total_tokens=tok,
+                wall_total_s=wall,
+                wall_harness_s=wall - 1.0,
+                recall_accounting=_arm_accounting(arm),
+            )
+            record_grade(
+                exp_home,
+                incomplete_run_id,
+                f"{tid}__r1__a1__{arm}",
+                met_checks=passed,
+                failure_category=None if passed else "ordinary_wrong_answer",
+                tasks_dir=tasks_dir,
+            )
+    finalize_grades(exp_home, incomplete_run_id, tasks_dir=tasks_dir)
+    with pytest.raises(UsefulnessError, match="missing one arm"):
+        build_report(exp_home, incomplete_run_id, write=False)
 
     # Finish the final hybrid_layered trial, grade, finalize, and attribute a raw_event_rag failure.
     _write_trial_record(
@@ -2234,3 +2249,402 @@ def test_report_multi_arm_comparator_arms_pairwise_contrasts_and_legacy_backcomp
     assert "### Pairwise Success Contrasts (Aggregate)" in first.markdown
     assert "`raw_event_rag` vs `no_memory`" in first.markdown
     assert "`hybrid_layered` vs `no_memory`" in first.markdown
+
+
+def test_report_resource_budget_stops_and_stop_gate_refusals(tmp_path: Path) -> None:
+    """Resource budgets allow held-out reports; short runs and mismatched schedules refuse."""
+    source_home = _make_source_ledger_with_validity_crossings(tmp_path)
+    exp_home = tmp_path / "exp-home"
+    make_memory_set(
+        source_home,
+        exp_home,
+        cutoff="2026-10-01T00:00:00Z",
+        last_day="2026-10-31T23:59:59Z",
+    )
+    repo, commit = _make_git_repo(tmp_path)
+    tasks_dir = exp_home / "tasks"
+    _write_task(
+        tasks_dir,
+        "cal-1",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-10-03T10:00:00Z",
+        task_family="fam-cal",
+        strata=["general"],
+    )
+    _write_task(
+        tasks_dir,
+        "h-1",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-10-12T10:00:00Z",
+        task_family="fam-1",
+        strata=["general"],
+    )
+    _write_task(
+        tasks_dir,
+        "h-2",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-10-13T10:00:00Z",
+        task_family="fam-2",
+        strata=["general"],
+    )
+    tm = build_task_manifest(
+        tasks_dir,
+        cutoff="2026-10-01T00:00:00Z",
+        calibration_ids=["cal-1"],
+        held_out_ids=["h-1", "h-2"],
+    )
+
+    def _seed_one_pair_run(
+        run_id: str,
+        *,
+        stop_at: dict[str, Any],
+        wall_total_s: float = 12.0,
+        factory_credits: float = 0.05,
+    ) -> tuple[UsefulnessRunStore, str]:
+        store = UsefulnessRunStore(exp_home, run_id)
+        store.write_task_manifest(tm)
+        spec = _registration_spec(
+            sample_size=4,
+            strata_rules={"general": "general", "exact_value": "exact value"},
+            stop_at=stop_at,
+        )
+        reg = freeze_registration(exp_home, run_id, spec, created_at="2026-10-10T00:00:00Z")
+        for arm in ("memory", "no_memory"):
+            tid = f"h-1__r1__a1__{arm}"
+            _write_trial_record(
+                store,
+                trial_id=tid,
+                task_id="h-1",
+                task_sha256=tm["tasks"]["h-1"]["task_sha256"],
+                arm=arm,
+                registration_sha256=reg.registration_sha256,
+                wall_total_s=wall_total_s,
+                factory_credits=factory_credits,
+                recall_accounting=_recall_accounting() if arm == "memory" else None,
+            )
+            record_grade(exp_home, run_id, tid, met_checks=True)
+        finalize_grades(exp_home, run_id)
+        return store, reg.registration_sha256
+
+    # 1. Wall-time budget reached -> resource_budget stop accepted.
+    _seed_one_pair_run(
+        "budget-wall",
+        stop_at={"kind": "resource_budget", "held_out_pairs": 4, "max_wall_time_s": 20.0},
+        wall_total_s=15.0,
+    )
+    wall_res = build_report(exp_home, "budget-wall", write=False)
+    assert wall_res.report["stopping_status"]["stopped_by"] == "resource_budget"
+    assert "total_wall_time_s" in wall_res.report["stopping_status"]["detail"]
+
+    # 2. Factory-credits budget reached -> resource_budget stop accepted.
+    _seed_one_pair_run(
+        "budget-credits",
+        stop_at={"kind": "resource_budget", "held_out_pairs": 4, "max_factory_credits": 0.08},
+        factory_credits=0.05,
+    )
+    cred_res = build_report(exp_home, "budget-credits", write=False)
+    assert cred_res.report["stopping_status"]["stopped_by"] == "resource_budget"
+    assert "total_factory_credits" in cred_res.report["stopping_status"]["detail"]
+
+    # 3. Max-trials budget reached -> resource_budget stop accepted.
+    _seed_one_pair_run(
+        "budget-trials",
+        stop_at={"kind": "resource_budget", "held_out_pairs": 4, "max_trials": 2},
+    )
+    trials_res = build_report(exp_home, "budget-trials", write=False)
+    assert trials_res.report["stopping_status"]["stopped_by"] == "resource_budget"
+    assert "trial count" in trials_res.report["stopping_status"]["detail"]
+
+    # 4. Unscheduled run with fewer complete pairs than registered target_pairs refuses.
+    _seed_one_pair_run(
+        "short-pairs",
+        stop_at={"kind": "sample_size", "held_out_pairs": 4},
+    )
+    with pytest.raises(UsefulnessError, match="1 of 4 registered held-out pair"):
+        build_report(exp_home, "short-pairs", write=False)
+
+    # 5. Schedule task_manifest_sha256 mismatch against registration.json refuses.
+    sched_manifest_store, _ = _seed_one_pair_run(
+        "sched-manifest-mismatch",
+        stop_at={"kind": "sample_size", "held_out_pairs": 1},
+    )
+    create_run_schedule(exp_home, "sched-manifest-mismatch", seed=1, split="held_out")
+    sched_doc = json.loads(sched_manifest_store.schedule_path.read_text(encoding="utf-8"))
+    sched_doc["task_manifest_sha256"] = "0" * 64
+    sched_manifest_store.schedule_path.write_text(
+        json.dumps(sched_doc, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(UsefulnessError, match="task_manifest_sha256"):
+        build_report(exp_home, "sched-manifest-mismatch", write=False)
+
+    # 6. Schedule arms mismatch against registration.json refuses.
+    sched_arms_store, _ = _seed_one_pair_run(
+        "sched-arms-mismatch",
+        stop_at={"kind": "sample_size", "held_out_pairs": 1},
+    )
+    create_run_schedule(exp_home, "sched-arms-mismatch", seed=1, split="held_out")
+    arms_doc = json.loads(sched_arms_store.schedule_path.read_text(encoding="utf-8"))
+    arms_doc["arms"] = ["no_memory", "raw_event_rag"]
+    for pair in arms_doc["pairs"]:
+        pair["arm_order"] = ["no_memory", "raw_event_rag"]
+    sched_arms_store.schedule_path.write_text(
+        json.dumps(arms_doc, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(UsefulnessError, match=r"schedule\.json arms .* do not match"):
+        build_report(exp_home, "sched-arms-mismatch", write=False)
+
+
+def test_report_drift_refusals_and_legacy_or_invalid_attributions(tmp_path: Path) -> None:
+    """Held-out reports refuse live manifest/registration drift and handle legacy/invalid rows."""
+    fx = _build_rich_held_out_run(tmp_path, run_id="drift-check")
+    exp_home: Path = fx["exp_home"]
+    run_id: str = fx["run_id"]
+    store: UsefulnessRunStore = fx["store"]
+
+    # Baseline report builds cleanly before tampering.
+    assert build_report(exp_home, run_id, write=False).report["run_id"] == run_id
+
+    # 1. Held-out trial record registration_sha256 drift (graded & finalized on the mismatched
+    #    record so the grade hash passes and report.py's registration_sha256 check fires).
+    bad_reg_run = "drift-bad-trial-reg"
+    bad_store = UsefulnessRunStore(exp_home, bad_reg_run)
+    tm = store.read_task_manifest()
+    bad_store.write_task_manifest(tm)
+    first_held_tid = tm["split"]["held_out"][0]
+    bad_spec = _registration_spec(
+        sample_size=1,
+        strata_rules=dict(store.read_registration()["task_manifest"]["strata_rules"]),
+        stop_at={"kind": "sample_size", "held_out_pairs": 1},
+    )
+    bad_reg = freeze_registration(
+        exp_home, bad_reg_run, bad_spec, created_at="2026-10-10T00:00:00Z"
+    )
+    for arm in ("memory", "no_memory"):
+        tid = f"{first_held_tid}__r1__a1__{arm}"
+        _write_trial_record(
+            bad_store,
+            trial_id=tid,
+            task_id=first_held_tid,
+            task_sha256=tm["tasks"][first_held_tid]["task_sha256"],
+            arm=arm,
+            registration_sha256=("f" * 64) if arm == "memory" else bad_reg.registration_sha256,
+            recall_accounting=_recall_accounting() if arm == "memory" else None,
+        )
+        record_grade(exp_home, bad_reg_run, tid, met_checks=True)
+    finalize_grades(exp_home, bad_reg_run)
+    with pytest.raises(UsefulnessError, match="registration_sha256"):
+        build_report(exp_home, bad_reg_run, write=False)
+
+    # 2. Live task-manifest.json SHA drift vs registration.json.
+    orig_tm_bytes = store.task_manifest_path.read_bytes()
+    store.task_manifest_path.write_bytes(orig_tm_bytes + b"\n")
+    try:
+        with pytest.raises(UsefulnessError, match=r"task-manifest\.json SHA-256"):
+            build_report(exp_home, run_id, write=False)
+    finally:
+        store.task_manifest_path.write_bytes(orig_tm_bytes)
+
+    # 3. Live memory-set/manifest.json memory_set_sha256 drift, file SHA drift, and missing file.
+    ms_path = exp_home / "memory-set" / "manifest.json"
+    orig_ms_bytes = ms_path.read_bytes()
+    tampered_ms = json.loads(orig_ms_bytes.decode("utf-8"))
+    tampered_ms["memory_set_sha256"] = "a" * 64
+    ms_path.write_text(json.dumps(tampered_ms, indent=2) + "\n", encoding="utf-8")
+    try:
+        with pytest.raises(UsefulnessError, match="memory_set_sha256 does not match"):
+            build_report(exp_home, run_id, write=False)
+    finally:
+        ms_path.write_bytes(orig_ms_bytes)
+
+    ms_path.write_bytes(orig_ms_bytes + b"\n")
+    try:
+        with pytest.raises(UsefulnessError, match=r"memory-set/manifest\.json SHA-256"):
+            build_report(exp_home, run_id, write=False)
+    finally:
+        ms_path.write_bytes(orig_ms_bytes)
+
+    ms_path.unlink()
+    try:
+        with pytest.raises(UsefulnessError, match="memory-set manifest missing"):
+            build_report(exp_home, run_id, write=False)
+    finally:
+        ms_path.write_bytes(orig_ms_bytes)
+
+    # 4. Legacy attributions omitting evidence fields keep None; invalid values fail closed.
+    final_sha = store.grades_final_sha256()
+    final_grades = store.read_grades_final()["final_grades"]
+    tid = "h-exact__r1__a1__memory"
+    legacy_row = {
+        "schema_version": 1,
+        "attribution_id": "attr-legacy-report",
+        "revision": 1,
+        "supersedes_attribution_id": None,
+        "run_id": run_id,
+        "trial_id": tid,
+        "task_id": "h-exact",
+        "arm": "memory",
+        "grades_final_sha256": final_sha,
+        "grade_id": final_grades[tid]["grade_id"],
+        "grade_revision": final_grades[tid]["revision"],
+        "harmful_memory_use": False,
+        "attempted_invalid_memory_use": False,
+        "confident_wrong_linked_to_memory": False,
+        "note": CANARY_ATTR_NOTE,
+        "attributed_at": "2026-10-16T01:00:00Z",
+    }
+    store.append_attribution(legacy_row)
+
+    res = build_report(exp_home, run_id, write=False)
+    ec = res.report["secondary_measures"]["evidence_coverage"]
+    assert ec["attribution_completeness"]["attributed_trials"] == 2
+    assert ec["attribution_completeness"]["passing_not_opened_in_attribution"] == 2
+    assert ec["attribution_completeness"]["passing_missing_evidence_in_memory_set"] == 3
+    assert ec["evidence_availability"]["counts"]["missing"] == 4
+    assert ec["evidence_availability"]["counts"]["none"] == 0
+    assert ec["retrieval_coverage"]["overall"]["counts"]["missing"] == 4
+    assert ec["retrieval_coverage"]["overall"]["counts"]["no"] == 0
+
+    bad_row = dict(legacy_row)
+    bad_row["attribution_id"] = "attr-invalid-report"
+    bad_row["revision"] = 2
+    bad_row["evidence_retrieved"] = "almost"
+    store.append_attribution(bad_row)
+    with pytest.raises(UsefulnessError, match="invalid evidence_retrieved"):
+        build_report(exp_home, run_id, write=False)
+
+
+def test_report_multi_arm_same_model_multiple_reasoning_efforts_and_per_model_contrasts(
+    tmp_path: Path,
+) -> None:
+    """Same model at two reasoning_effort levels gets distinct keys and per-model contrasts."""
+    source_home = _make_source_ledger_with_validity_crossings(tmp_path)
+    exp_home = tmp_path / "exp-home"
+    make_memory_set(
+        source_home,
+        exp_home,
+        cutoff="2026-10-01T00:00:00Z",
+        last_day="2026-10-31T23:59:59Z",
+    )
+    repo, commit = _make_git_repo(tmp_path)
+    tasks_dir = exp_home / "tasks"
+    _write_task(
+        tasks_dir,
+        "cal-1",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-10-03T10:00:00Z",
+        task_family="fam-cal",
+        strata=["general"],
+    )
+    _write_task(
+        tasks_dir,
+        "h-1",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-10-12T10:00:00Z",
+        task_family="fam-1",
+        strata=["general"],
+    )
+    _write_task(
+        tasks_dir,
+        "h-2",
+        repo=repo,
+        commit=commit,
+        work_done_at="2026-10-13T10:00:00Z",
+        task_family="fam-2",
+        strata=["general"],
+    )
+    tm = build_task_manifest(
+        tasks_dir,
+        cutoff="2026-10-01T00:00:00Z",
+        calibration_ids=["cal-1"],
+        held_out_ids=["h-1", "h-2"],
+    )
+
+    run_id = "multi-effort-multi-arm"
+    store = UsefulnessRunStore(exp_home, run_id)
+    store.write_task_manifest(tm)
+    arms = ("no_memory", "memory", "raw_event_rag")
+    spec = _registration_spec(
+        sample_size=4,
+        strata_rules={"general": "general", "exact_value": "exact value"},
+        models=[
+            {
+                "model": "shared-model",
+                "reasoning_effort": "low",
+                "model_base_url": "http://127.0.0.1:11434",
+            },
+            {
+                "model": "shared-model",
+                "reasoning_effort": "high",
+                "model_base_url": "http://127.0.0.1:11434",
+            },
+        ],
+        pooling="equal-weight pooling across reasoning effort settings",
+        stop_at={"kind": "sample_size", "held_out_pairs": 4},
+        bootstrap_resamples=100,
+    )
+    spec["arms"] = build_arms_section(arms)
+    reg = freeze_registration(exp_home, run_id, spec, created_at="2026-10-10T00:00:00Z")
+
+    # Populate all 3 arms for both reasoning_effort settings on h-1 and h-2.
+    # low:  no_memory F,F; memory T,T (+1.0); raw_event_rag T,F (+0.5)
+    # high: no_memory T,F; memory T,T (+0.5); raw_event_rag T,T (+0.5)
+    outcomes = {
+        "low": {
+            "h-1": {"no_memory": False, "memory": True, "raw_event_rag": True},
+            "h-2": {"no_memory": False, "memory": True, "raw_event_rag": False},
+        },
+        "high": {
+            "h-1": {"no_memory": True, "memory": True, "raw_event_rag": True},
+            "h-2": {"no_memory": False, "memory": True, "raw_event_rag": True},
+        },
+    }
+    for effort, by_task in outcomes.items():
+        for tid, by_arm in by_task.items():
+            for arm, passed in by_arm.items():
+                trial_id = f"{tid}__{effort}__{arm}"
+                _write_trial_record(
+                    store,
+                    trial_id=trial_id,
+                    task_id=tid,
+                    task_sha256=tm["tasks"][tid]["task_sha256"],
+                    arm=arm,
+                    model="shared-model",
+                    reasoning_effort=effort,
+                    registration_sha256=reg.registration_sha256,
+                    recall_accounting=_recall_accounting() if arm != "no_memory" else None,
+                )
+                record_grade(
+                    exp_home,
+                    run_id,
+                    trial_id,
+                    met_checks=passed,
+                    failure_category=None if passed else "ordinary_wrong_answer",
+                )
+    finalize_grades(exp_home, run_id)
+
+    res = build_report(exp_home, run_id, write=False)
+    low_key = "shared-model (reasoning_effort=low)"
+    high_key = "shared-model (reasoning_effort=high)"
+
+    by_model_primary = res.report["primary_endpoint"]["by_model"]
+    assert sorted(by_model_primary) == sorted([low_key, high_key])
+    assert by_model_primary[low_key]["difference"]["estimate"] == pytest.approx(1.0)
+    assert by_model_primary[high_key]["difference"]["estimate"] == pytest.approx(0.5)
+
+    by_model_contrasts = res.report["pairwise_contrasts"]["primary_endpoint"]["by_model"]
+    assert sorted(by_model_contrasts) == sorted([low_key, high_key])
+    low_map = {c["contrast_id"]: c for c in by_model_contrasts[low_key]}
+    high_map = {c["contrast_id"]: c for c in by_model_contrasts[high_key]}
+    assert low_map["raw_event_rag_vs_no_memory"]["difference"]["estimate"] == pytest.approx(0.5)
+    assert high_map["raw_event_rag_vs_no_memory"]["difference"]["estimate"] == pytest.approx(0.5)
+    assert low_map["memory_vs_raw_event_rag"]["difference"]["estimate"] == pytest.approx(0.5)
+    assert high_map["memory_vs_raw_event_rag"]["difference"]["estimate"] == pytest.approx(0.0)
+
+    assert "### Pairwise Success Contrasts by Model" in res.markdown
+    assert f"`{low_key}`: `memory` vs `no_memory`" in res.markdown
+    assert f"`{high_key}`: `raw_event_rag` vs `no_memory`" in res.markdown

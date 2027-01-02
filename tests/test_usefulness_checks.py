@@ -425,3 +425,95 @@ def test_cli_run_checks_command_end_to_end(
     assert payload["passed_count"] == 1
     assert payload["checks"][0]["name"] == "unit"
     assert "cli-pass" in payload["checks"][0]["stdout"]
+
+
+def test_checks_truncate_large_output_sigkill_sigterm_ignorer_and_handle_permission_error(
+    tmp_path: Path,
+) -> None:
+    """Checks cap large output, SIGKILL SIGTERM-ignoring checks, and report permission_denied."""
+    import time
+
+    from agent_memory.usefulness.checks import MAX_OUTPUT_BYTES
+
+    repo, commit = _make_repo(tmp_path)
+    exp_home = tmp_path / "exp"
+    pid_file = tmp_path / "check-ignorer.pid"
+    non_exec = tmp_path / "non-executable-check.sh"
+    non_exec.write_text("#!/bin/sh\necho nope\n", encoding="utf-8")
+    non_exec.chmod(0o644)
+
+    ignorer_code = (
+        "import os, pathlib, signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+        "time.sleep(30)"
+    )
+    large_out_code = (
+        "import sys; "
+        f"sys.stdout.write('A' * ({MAX_OUTPUT_BYTES} + 4096)); "
+        f"sys.stderr.write('B' * ({MAX_OUTPUT_BYTES} + 2048))"
+    )
+    commands: list[dict[str, object]] = [
+        {"name": "large_output", "command": [sys.executable, "-c", large_out_code]},
+        {
+            "name": "sigterm_ignorer",
+            "command": [sys.executable, "-c", ignorer_code],
+            "timeout_s": 0.5,
+        },
+    ]
+    if os.geteuid() != 0:
+        commands.append({"name": "non_exec", "command": [str(non_exec)]})
+
+    task_dir = _write_task(
+        exp_home / "tasks",
+        "t-edge-checks",
+        repo=repo,
+        commit=commit,
+        commands=commands,
+    )
+    run_trial(
+        exp_home,
+        "run-edge",
+        task_dir,
+        TrialConfig(
+            arm="no_memory",
+            model="local-model",
+            model_base_url="http://127.0.0.1:8080/v1",
+            trial_id="trial-edge-1",
+        ),
+        adapter=ScriptedHarnessAdapter(
+            lambda inv: HarnessResult(status="completed", last_reply="Done.")
+        ),
+    )
+
+    res = run_trial_checks(exp_home, "run-edge", "trial-edge-1", kill_grace_s=0.15)
+    by_name = {c.name: c for c in res.checks}
+
+    large = by_name["large_output"]
+    assert large.status == "passed"
+    assert large.stdout_truncated is True
+    assert large.stderr_truncated is True
+    assert large.stdout_bytes == MAX_OUTPUT_BYTES + 4096
+    assert large.stderr_bytes == MAX_OUTPUT_BYTES + 2048
+    assert len(large.stdout.encode("utf-8")) == MAX_OUTPUT_BYTES
+    assert len(large.stderr.encode("utf-8")) == MAX_OUTPUT_BYTES
+
+    ign = by_name["sigterm_ignorer"]
+    assert ign.status == "could_not_run"
+    assert ign.reason == "timeout"
+    assert pid_file.exists()
+    pid = int(pid_file.read_text("utf-8").strip())
+    for _ in range(20):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+    if os.geteuid() != 0:
+        perm = by_name["non_exec"]
+        assert perm.status == "could_not_run"
+        assert perm.reason == "permission_denied"
+        assert perm.exit_code is None
